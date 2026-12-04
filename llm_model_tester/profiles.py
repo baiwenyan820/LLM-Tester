@@ -39,7 +39,7 @@ class LastConfig:
     stall_timeout_s: int = 60
     max_duration_s: int = 300
     request_usage: bool = True
-    test_type: str = "latency"
+    test_type: str = "fingerprints"
     rounds: int = 1
     detection_timeout_s: int = 120
     selected_models: tuple[str, ...] = ()

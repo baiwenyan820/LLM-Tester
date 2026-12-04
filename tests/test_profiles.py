@@ -164,6 +164,7 @@ class LastConfigTests(unittest.TestCase):
         return Path(root) / "llm-model-tester" / "config.json"
 
     def test_missing_file_uses_defaults(self) -> None:
+        self.assertEqual(LastConfig().test_type, "fingerprints")
         with tempfile.TemporaryDirectory() as root:
             self.assertEqual(load_config(self._path(root)), LastConfig())
 
@@ -192,6 +193,33 @@ class LastConfigTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
             self.assertEqual(path.read_bytes()[-1:], b"\n")
+
+    def test_explicit_latency_is_restored(self) -> None:
+        config = LastConfig(
+            test_type="latency",
+            prompt="Kept prompt",
+            runs=3,
+            selected_models=("model-a",),
+        )
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            save_config(config, path)
+
+            self.assertEqual(load_config(path), config)
+
+    def test_invalid_test_type_uses_fingerprints_and_keeps_other_fields(self) -> None:
+        for mode in ("unknown", "", None, 1, True, ["latency"]):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                path = self._path(root)
+                path.parent.mkdir(parents=True)
+                path.write_text(
+                    json.dumps({"version": 1, "test_type": mode, "prompt": "Kept"}),
+                    encoding="utf-8",
+                )
+
+                self.assertEqual(
+                    load_config(path), LastConfig(test_type="fingerprints", prompt="Kept")
+                )
 
     def test_corrupt_or_non_object_files_use_defaults(self) -> None:
         cases = (
