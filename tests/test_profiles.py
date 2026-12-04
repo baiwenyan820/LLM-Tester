@@ -1,0 +1,380 @@
+import json
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+from llm_model_tester import profiles as profiles_module
+from llm_model_tester.profiles import (
+    Profile,
+    SecretStore,
+    SessionKeyStore,
+    load_profiles,
+    make_key_store,
+    new_profile,
+    save_profiles,
+    validate_base_url,
+)
+
+
+class ProfileFileTests(unittest.TestCase):
+    def _path(self, root: str) -> Path:
+        return Path(root) / "llm-model-tester" / "profiles.json"
+
+    def test_new_profile(self) -> None:
+        profile = new_profile()
+        self.assertRegex(profile.id, r"^[0-9a-f]{32}$")
+        self.assertEqual(profile.name, "New profile")
+        self.assertEqual(profile.base_url, "")
+
+    def test_round_trip_and_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            saved = [
+                Profile("a" * 32, "Local llama.cpp", "http://127.0.0.1:8080/v1"),
+                Profile("b" * 32, "Remote", "https://api.example.com/v1"),
+            ]
+            save_profiles(saved, path)
+
+            loaded, warning = load_profiles(path)
+            self.assertIsNone(warning)
+            self.assertEqual(loaded, saved)
+
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(set(data), {"version", "profiles"})
+            self.assertEqual(data["version"], 1)
+            self.assertEqual(
+                data["profiles"],
+                [
+                    {
+                        "id": "a" * 32,
+                        "name": "Local llama.cpp",
+                        "base_url": "http://127.0.0.1:8080/v1",
+                    },
+                    {
+                        "id": "b" * 32,
+                        "name": "Remote",
+                        "base_url": "https://api.example.com/v1",
+                    },
+                ],
+            )
+            self.assertEqual(path.read_bytes()[-1:], b"\n")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+
+    def test_missing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            loaded, warning = load_profiles(self._path(root))
+            self.assertEqual(loaded, [])
+            self.assertIsNone(warning)
+
+    def test_unknown_fields_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "extra": True,
+                        "profiles": [
+                            {
+                                "id": "c" * 32,
+                                "name": "Kept",
+                                "base_url": "https://example.com/v1",
+                                "api_key": "must-not-matter",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            loaded, warning = load_profiles(path)
+            self.assertIsNone(warning)
+            self.assertEqual(
+                loaded, [Profile("c" * 32, "Kept", "https://example.com/v1")]
+            )
+            self.assertEqual(list(path.parent.glob("*.corrupt-*")), [])
+
+    def test_corrupt_files_are_backed_up(self) -> None:
+        cases = {
+            "invalid json": b'{"version": 1, "profiles": [',
+            "wrong version": json.dumps({"version": 2, "profiles": []}).encode(),
+            "wrong shape": json.dumps(
+                {"version": 1, "profiles": [{"id": 1, "name": "x", "base_url": "y"}]}
+            ).encode(),
+            "not an object": b"[]",
+            "invalid utf-8": b'{"version": 1, "profiles": [], "name": "\xff"}',
+        }
+        for label, original in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as root:
+                path = self._path(root)
+                path.parent.mkdir(parents=True)
+                path.write_bytes(original)
+
+                loaded, warning = load_profiles(path)
+
+                self.assertEqual(loaded, [])
+                self.assertFalse(path.exists())
+                backups = list(path.parent.glob("profiles.json.corrupt-*"))
+                self.assertEqual(len(backups), 1)
+                self.assertEqual(backups[0].read_bytes(), original)
+                self.assertEqual(
+                    warning,
+                    f"Profiles file was corrupt; backed up to {backups[0]}.",
+                )
+
+    def test_load_os_error_propagates(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(IsADirectoryError):
+                load_profiles(Path(root))
+
+    def test_save_os_error_propagates_and_keeps_old_file(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            save_profiles([Profile("a" * 32, "Old", "http://old.example/v1")], path)
+            original = path.read_bytes()
+
+            with mock.patch.object(
+                profiles_module.os, "replace", side_effect=OSError("replace failed")
+            ):
+                with self.assertRaises(OSError):
+                    save_profiles(
+                        [Profile("b" * 32, "New", "http://new.example/v1")], path
+                    )
+
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual([entry.name for entry in path.parent.iterdir()], [path.name])
+
+
+class ValidateBaseUrlTests(unittest.TestCase):
+    def test_accepts_http_and_https(self) -> None:
+        self.assertIsNone(validate_base_url("http://127.0.0.1:8080/v1"))
+        self.assertIsNone(validate_base_url("https://api.example.com/v1"))
+        self.assertIsNone(validate_base_url("  https://api.example.com/v1  "))
+
+    def test_rejects_empty(self) -> None:
+        self.assertEqual(validate_base_url(""), "Base URL is required.")
+        self.assertEqual(validate_base_url("   "), "Base URL is required.")
+
+    def test_rejects_unsupported_or_hostless_urls(self) -> None:
+        expected = "Base URL must start with http:// or https:// and include a host."
+        for value in ("ftp://example.com/v1", "http://", "example.com/v1", "://host"):
+            with self.subTest(value):
+                self.assertEqual(validate_base_url(value), expected)
+
+
+class SessionKeyStoreTests(unittest.TestCase):
+    def test_set_get_clear_round_trip(self) -> None:
+        store = SessionKeyStore()
+        self.assertIsNone(store.get("profile-a"))
+
+        store.set("profile-a", "LLM Model Tester: A", "secret-a")
+        store.set("profile-b", "LLM Model Tester: B", "secret-b")
+        self.assertEqual(store.get("profile-a"), "secret-a")
+        self.assertEqual(store.get("profile-b"), "secret-b")
+
+        store.set("profile-a", "LLM Model Tester: A", "secret-a2")
+        self.assertEqual(store.get("profile-a"), "secret-a2")
+
+        store.clear("profile-a")
+        self.assertIsNone(store.get("profile-a"))
+        store.clear("profile-a")
+        self.assertIsNone(store.get("profile-a"))
+
+
+class KeyMutationQueueTests(unittest.TestCase):
+    def test_clear_runs_after_in_flight_save(self) -> None:
+        calls: list[str] = []
+        calls_lock = threading.Lock()
+
+        class BlockingStore(SessionKeyStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self.save_started = threading.Event()
+                self.release_save = threading.Event()
+
+            def set(self, profile_id: str, label: str, secret: str) -> None:
+                with calls_lock:
+                    calls.append("set")
+                self.save_started.set()
+                if not self.release_save.wait(5):
+                    raise TimeoutError("save was not released")
+                super().set(profile_id, label, secret)
+
+            def clear(self, profile_id: str) -> None:
+                with calls_lock:
+                    calls.append("clear")
+                super().clear(profile_id)
+
+        store = BlockingStore()
+        saved: list[str] = []
+        errors: list[str] = []
+        mutations = profiles_module._KeyMutationQueue(
+            lambda: store, saved.append, errors.append
+        )
+        mutations.set("profile-a", "LLM Model Tester: A", "secret-a")
+        self.assertTrue(store.save_started.wait(5), "save did not start")
+        mutations.clear("profile-a")
+        store.release_save.set()
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with calls_lock:
+                if len(calls) >= 2:
+                    break
+            time.sleep(0.01)
+
+        self.assertEqual(calls, ["set", "clear"])
+        self.assertIsNone(store.get("profile-a"))
+        self.assertEqual(saved, ["profile-a"])
+        self.assertEqual(errors, [])
+
+
+class SecretStoreTests(unittest.TestCase):
+    @staticmethod
+    def _fake_secret() -> tuple[
+        SimpleNamespace, dict[str, list[tuple[Any, ...]]], SimpleNamespace
+    ]:
+        calls: dict[str, list[tuple[Any, ...]]] = {
+            "schema": [],
+            "lookup": [],
+            "store": [],
+            "clear": [],
+        }
+        state = SimpleNamespace(lookup=None, store=True)
+
+        class FakeSchema:
+            @staticmethod
+            def new(name: str, flags: Any, attributes: Any) -> str:
+                calls["schema"].append((name, flags, attributes))
+                return "schema"
+
+        def lookup(schema: Any, attributes: Any, cancellable: Any) -> Any:
+            calls["lookup"].append((schema, attributes, cancellable))
+            return state.lookup
+
+        def store(
+            schema: Any,
+            attributes: Any,
+            collection: Any,
+            label: Any,
+            secret: Any,
+            cancellable: Any,
+        ) -> bool:
+            calls["store"].append(
+                (schema, attributes, collection, label, secret, cancellable)
+            )
+            return bool(state.store)
+
+        def clear(schema: Any, attributes: Any, cancellable: Any) -> bool:
+            calls["clear"].append((schema, attributes, cancellable))
+            return True
+
+        fake = SimpleNamespace(
+            Schema=FakeSchema,
+            SchemaFlags=SimpleNamespace(NONE=0),
+            SchemaAttributeType=SimpleNamespace(STRING="string"),
+            COLLECTION_DEFAULT="default",
+            password_lookup_sync=lookup,
+            password_store_sync=store,
+            password_clear_sync=clear,
+        )
+        return fake, calls, state
+
+    def test_schema_and_get(self) -> None:
+        fake, calls, state = self._fake_secret()
+        store = SecretStore(fake)
+        self.assertEqual(
+            calls["schema"],
+            [
+                (
+                    "com.devbulk.LlmModelTester.Profile",
+                    0,
+                    {"profile_id": "string"},
+                )
+            ],
+        )
+
+        state.lookup = "top-secret"
+        self.assertEqual(store.get("profile-a"), "top-secret")
+        self.assertEqual(
+            calls["lookup"], [("schema", {"profile_id": "profile-a"}, None)]
+        )
+
+        state.lookup = None
+        self.assertIsNone(store.get("profile-a"))
+        state.lookup = ""
+        self.assertIsNone(store.get("profile-a"))
+
+    def test_set_and_clear(self) -> None:
+        fake, calls, state = self._fake_secret()
+        store = SecretStore(fake)
+
+        store.set("profile-a", "LLM Model Tester: Local", "sk-test")
+        self.assertEqual(
+            calls["store"],
+            [
+                (
+                    "schema",
+                    {"profile_id": "profile-a"},
+                    "default",
+                    "LLM Model Tester: Local",
+                    "sk-test",
+                    None,
+                )
+            ],
+        )
+
+        state.store = False
+        with self.assertRaisesRegex(
+            RuntimeError, r"^Secret service rejected the key\.$"
+        ):
+            store.set("profile-a", "LLM Model Tester: Local", "sk-test")
+
+        store.clear("profile-a")
+        store.clear("profile-a")
+        self.assertEqual(
+            calls["clear"],
+            [("schema", {"profile_id": "profile-a"}, None)] * 2,
+        )
+
+
+class MakeKeyStoreTests(unittest.TestCase):
+    def test_falls_back_to_session_store_without_gi(self) -> None:
+        with mock.patch.dict(sys.modules, {"gi": None}):
+            store = make_key_store()
+        self.assertIsInstance(store, SessionKeyStore)
+
+    def test_uses_real_secret_store_when_available(self) -> None:
+        try:
+            import gi
+
+            gi.require_version("Secret", "1")
+            from gi.repository import Secret
+        except (ImportError, ValueError):
+            self.skipTest("Secret typelib is unavailable")
+        self.assertIsInstance(make_key_store(), SecretStore)
+
+    def test_importing_module_does_not_import_gi(self) -> None:
+        code = "import sys; import llm_model_tester.profiles; print('gi' in sys.modules)"
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(result.stdout.strip(), "False")
+
+
+if __name__ == "__main__":
+    unittest.main()

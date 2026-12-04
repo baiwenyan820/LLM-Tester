@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import queue
+import tempfile
+import threading
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import urlparse
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "llm-model-tester"
+PROFILES_PATH = CONFIG_DIR / "profiles.json"
+
+_SCHEMA_NAME = "com.devbulk.LlmModelTester.Profile"
+_CORRUPT_SUFFIX_FORMAT = "%Y%m%d-%H%M%S"
+_URL_ERROR = "Base URL must start with http:// or https:// and include a host."
+
+
+@dataclass
+class Profile:
+    id: str
+    name: str
+    base_url: str
+
+
+def new_profile(name: str = "New profile", base_url: str = "") -> Profile:
+    return Profile(uuid.uuid4().hex, name, base_url)
+
+
+def _parse_profiles(data: object) -> list[Profile]:
+    if not isinstance(data, dict):
+        raise ValueError("Profile file must be a JSON object.")
+    version = data.get("version")
+    if type(version) is not int or version != 1:
+        raise ValueError("Unsupported profile file version.")
+    entries = data.get("profiles")
+    if not isinstance(entries, list):
+        raise ValueError("Profile list is missing.")
+    profiles: list[Profile] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Profile entry must be an object.")
+        profile_id = entry.get("id")
+        name = entry.get("name")
+        base_url = entry.get("base_url")
+        if not (isinstance(profile_id, str) and isinstance(name, str) and isinstance(base_url, str)):
+            raise ValueError("Profile entry fields must be strings.")
+        profiles.append(Profile(profile_id, name, base_url))
+    return profiles
+
+
+def _backup_corrupt(path: Path) -> str:
+    stamp = datetime.now().strftime(_CORRUPT_SUFFIX_FORMAT)
+    backup = path.with_name(f"{path.name}.corrupt-{stamp}")
+    os.replace(path, backup)
+    return f"Profiles file was corrupt; backed up to {backup}."
+
+
+def load_profiles(path: Path = PROFILES_PATH) -> tuple[list[Profile], str | None]:
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return [], None
+    try:
+        profiles = _parse_profiles(json.loads(raw.decode("utf-8")))
+    except (ValueError, TypeError):
+        return [], _backup_corrupt(path)
+    return profiles, None
+
+
+def save_profiles(profiles: list[Profile], path: Path = PROFILES_PATH) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "profiles": [
+            {"id": profile.id, "name": profile.name, "base_url": profile.base_url}
+            for profile in profiles
+        ],
+    }
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, delete=False, encoding="utf-8"
+        ) as tmp:
+            tmp_name = tmp.name
+            json.dump(payload, tmp, indent=2)
+            tmp.write("\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+        raise
+
+
+def validate_base_url(text: str) -> str | None:
+    candidate = text.strip()
+    if not candidate:
+        return "Base URL is required."
+    parsed = urlparse(candidate)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return _URL_ERROR
+    return None
+
+
+class KeyStore(Protocol):
+    def get(self, profile_id: str) -> str | None: ...
+
+    def set(self, profile_id: str, label: str, secret: str) -> None: ...
+
+    def clear(self, profile_id: str) -> None: ...
+
+
+class _KeyMutationQueue:
+    def __init__(
+        self,
+        store: Callable[[], KeyStore],
+        on_saved: Callable[[str], None],
+        on_error: Callable[[str], None],
+    ) -> None:
+        self._store = store
+        self._on_saved = on_saved
+        self._on_error = on_error
+        self._queue: queue.Queue[tuple[str, tuple[str, ...]]] = queue.Queue()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def set(self, profile_id: str, label: str, secret: str) -> None:
+        self._queue.put(("set", (profile_id, label, secret)))
+
+    def clear(self, profile_id: str) -> None:
+        self._queue.put(("clear", (profile_id,)))
+
+    def _run(self) -> None:
+        while True:
+            action, args = self._queue.get()
+            try:
+                if action == "set":
+                    self._store().set(*args)
+                    self._on_saved(args[0])
+                else:
+                    self._store().clear(*args)
+            except Exception as exc:
+                self._on_error(str(exc) or type(exc).__name__)
+
+
+class SecretStore:
+    def __init__(self, secret: Any) -> None:
+        self._secret = secret
+        self._schema = secret.Schema.new(
+            _SCHEMA_NAME,
+            secret.SchemaFlags.NONE,
+            {"profile_id": secret.SchemaAttributeType.STRING},
+        )
+
+    def get(self, profile_id: str) -> str | None:
+        value = self._secret.password_lookup_sync(
+            self._schema, {"profile_id": profile_id}, None
+        )
+        return value if value else None
+
+    def set(self, profile_id: str, label: str, secret: str) -> None:
+        stored = self._secret.password_store_sync(
+            self._schema,
+            {"profile_id": profile_id},
+            self._secret.COLLECTION_DEFAULT,
+            label,
+            secret,
+            None,
+        )
+        if not stored:
+            raise RuntimeError("Secret service rejected the key.")
+
+    def clear(self, profile_id: str) -> None:
+        self._secret.password_clear_sync(self._schema, {"profile_id": profile_id}, None)
+
+
+class SessionKeyStore:
+    def __init__(self) -> None:
+        self._keys: dict[str, str] = {}
+
+    def get(self, profile_id: str) -> str | None:
+        return self._keys.get(profile_id) or None
+
+    def set(self, profile_id: str, label: str, secret: str) -> None:
+        self._keys[profile_id] = secret
+
+    def clear(self, profile_id: str) -> None:
+        self._keys.pop(profile_id, None)
+
+
+def make_key_store() -> KeyStore:
+    try:
+        import gi
+
+        gi.require_version("Secret", "1")
+        from gi.repository import Secret
+    except (ImportError, ValueError):
+        return SessionKeyStore()
+    return SecretStore(Secret)
