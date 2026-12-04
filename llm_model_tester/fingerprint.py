@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -106,12 +109,17 @@ def detector_problem() -> str | None:
     return None
 
 
-def build_command(config: DetectionConfig) -> list[str]:
-    return [
+def build_command(
+    config: DetectionConfig, output_path: Path | None = None
+) -> list[str]:
+    command = [
         "node", str(FPD_SCRIPT), "detect", "--api", "cc", "--count", "3",
         "--parallel", "1", "--repeat", str(config.rounds),
-        "--timeout", str(config.timeout_s), "--json", "--no-update-check",
+        "--timeout", str(config.timeout_s), "--no-update-check",
     ]
+    if output_path is not None:
+        command += ["--output", str(output_path)]
+    return command
 
 
 def build_env(
@@ -123,6 +131,29 @@ def build_env(
     env = dict(os.environ if base_env is None else base_env)
     env.update(BASE_URL=base_url, API_KEY=api_key, MODEL=model)
     return env
+
+
+_ROUND_PREFIX = re.compile(r"^\[(\d+)/(\d+)\]\s*")
+
+
+def _progress_message(line: str) -> str | None:
+    text = line.strip()
+    if not text:
+        return None
+    match = _ROUND_PREFIX.match(text)
+    if match:
+        remainder = text[match.end():]
+        if remainder[:1].isalpha():
+            remainder = remainder[:1].upper() + remainder[1:]
+        return f"Round {match.group(1)}/{match.group(2)}: {remainder}"
+    return text[:1].upper() + text[1:] if text[:1].isalpha() else text
+
+
+def _read_report(output_path: Path, stdout: str) -> str:
+    try:
+        return output_path.read_text(encoding="utf-8")
+    except OSError:
+        return stdout
 
 
 def _text(value: object, default: str = "") -> str:
@@ -195,10 +226,17 @@ def _parse_round(value: object, index: int) -> DetectionRound:
 
 
 def parse_report(
-    model: str, stdout: str, stderr: str, returncode: int, fallback_rounds: int
+    model: str,
+    stdout: str = "",
+    stderr: str = "",
+    returncode: int = 0,
+    fallback_rounds: int = 1,
+    *,
+    report_text: str | None = None,
 ) -> ModelDetection:
+    text = stdout if report_text is None else report_text
     try:
-        report = json.loads(stdout)
+        report = json.loads(text)
     except (ValueError, RecursionError):
         lines = [line.strip() for line in stderr.splitlines() if line.strip()]
         error = next((line.removeprefix("Error:").strip() for line in lines if line.startswith("Error:")), None)
@@ -287,6 +325,7 @@ class FingerprintSession:
         self._stop = threading.Event()
         self._process_lock = threading.Lock()
         self._process: subprocess.Popen[str] | None = None
+        self._current_model = ""
 
     @property
     def stopping(self) -> bool:
@@ -307,6 +346,7 @@ class FingerprintSession:
                 if self.stopping:
                     reason = "stopped"
                     break
+                self._current_model = model
                 self._emit(DetectionProgress(
                     "model_started", model=model.replace(self._api_key, "[REDACTED]"),
                     index=index, total=total, completed=completed, rounds=self.config.rounds,
@@ -348,6 +388,31 @@ class FingerprintSession:
         except OSError:
             pass
 
+    def _progress_report(self) -> Callable[[str], None]:
+        def report(line: str) -> None:
+            message = _progress_message(line)
+            if message is None:
+                return
+            model = self._current_model
+            if self._api_key:
+                message = message.replace(self._api_key, "[REDACTED]")
+                model = model.replace(self._api_key, "[REDACTED]")
+            self._emit(DetectionProgress(
+                "model_progress", model=model, total=len(self.models),
+                rounds=self.config.rounds, message=message,
+            ))
+        return report
+
+    @staticmethod
+    def _wait_for_exit(
+        process: subprocess.Popen[str],
+    ) -> tuple[str, str] | None:
+        try:
+            process.wait()
+        except AttributeError:
+            return process.communicate()
+        return None
+
     def stop(self) -> None:
         self._stop.set()
         with self._process_lock:
@@ -355,21 +420,69 @@ class FingerprintSession:
                 self._terminate(self._process)
 
     def _run_detector(self, model: str) -> ModelDetection:
-        process = self._popen(
-            build_command(self.config), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            encoding="utf-8", env=build_env(self.base_url, self._api_key, model),
-        )
-        with self._process_lock:
-            self._process = process
-            if self.stopping:
-                self._terminate(process)
+        temp_dir = tempfile.TemporaryDirectory(prefix="llm-model-tester-fpd-")
+        report_path = Path(temp_dir.name) / "report.json"
+        stderr_lines: list[str] = []
         try:
-            stdout, stderr = process.communicate()
-        except Exception:
-            self._terminate(process)
-            raise
-        finally:
+            process = self._popen(
+                build_command(self.config, report_path), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                encoding="utf-8", env=build_env(self.base_url, self._api_key, model),
+            )
             with self._process_lock:
-                self._process = None
-        return parse_report(model, stdout, stderr, process.returncode, self.config.rounds)
+                self._process = process
+                if self.stopping:
+                    self._terminate(process)
+            progress = self._progress_report()
+
+            def read_stderr() -> None:
+                stderr = getattr(process, "stderr", None)
+                if stderr is None or not hasattr(stderr, "readline"):
+                    return
+                reporting = True
+                try:
+                    for line in iter(stderr.readline, ""):
+                        stderr_lines.append(line)
+                        if not reporting:
+                            continue
+                        try:
+                            progress(line)
+                        except Exception:
+                            # A broken UI sink must not stop draining the pipe.
+                            reporting = False
+                except (OSError, ValueError):
+                    return
+
+            reader = threading.Thread(target=read_stderr, daemon=True)
+            reader.start()
+            try:
+                communicated = self._wait_for_exit(process)
+                reader.join(timeout=1)
+                stdout_pipe = getattr(process, "stdout", None)
+                try:
+                    stdout = stdout_pipe.read() if hasattr(stdout_pipe, "read") else ""
+                except (OSError, ValueError):
+                    stdout = ""
+                if communicated is not None:
+                    stdout = stdout or communicated[0]
+                    stderr_lines = [communicated[1]] if communicated[1] else stderr_lines
+                return parse_report(
+                    model, stdout, "".join(stderr_lines), process.returncode,
+                    self.config.rounds, report_text=_read_report(report_path, stdout),
+                )
+            except Exception:
+                self._terminate(process)
+                raise
+            finally:
+                with self._process_lock:
+                    self._process = None
+                for pipe in (
+                    getattr(process, "stdout", None),
+                    getattr(process, "stderr", None),
+                ):
+                    if pipe is not None and hasattr(pipe, "close"):
+                        with contextlib.suppress(OSError):
+                            pipe.close()
+        finally:
+            with contextlib.suppress(OSError):
+                temp_dir.cleanup()

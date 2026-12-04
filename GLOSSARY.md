@@ -24,6 +24,10 @@ _Avoid_: Endpoint, profile
 A sequential set of runs across selected models at one endpoint, sharing a prompt, token limit, repeat count, and measurement settings. Each repetition visits every selected model before the next repetition begins.
 _Avoid_: Run (for the whole comparison), quality evaluation, load test
 
+**Last configuration**:
+The selected endpoint profile and test settings restored when the application restarts; API keys and results are not part of it.
+_Avoid_: Session, saved results
+
 **Run**:
 One measured streaming chat request to one model within a comparison. Repeating a request creates another run even when the model and prompt are unchanged.
 _Avoid_: Comparison, session

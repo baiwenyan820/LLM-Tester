@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
+import sys
+import tempfile
 import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from llm_model_tester import fingerprint
 from llm_model_tester.fingerprint import (
@@ -61,11 +64,15 @@ def parsed(rounds: list | None = None, **fields) -> ModelDetection:
 class CommandTests(unittest.TestCase):
     def test_exact_command_keeps_credentials_out_of_argv(self) -> None:
         env = build_env("https://endpoint.test/v1", "secret-key", "selected-model", {})
-        command = build_command(CONFIG)
+        report_path = Path("/tmp/report.json")
+        command = build_command(CONFIG, report_path)
         self.assertEqual(command, [
             "node", str(fingerprint.FPD_SCRIPT), "detect", "--api", "cc", "--count", "3",
-            "--parallel", "1", "--repeat", "2", "--timeout", "120", "--json", "--no-update-check",
+            "--parallel", "1", "--repeat", "2", "--timeout", "120", "--no-update-check",
+            "--output", str(report_path),
         ])
+        self.assertNotIn("--json", command)
+        self.assertNotIn("secret-key", command)
         self.assertNotIn(env["API_KEY"], command)
         self.assertNotIn(env["BASE_URL"], command)
         self.assertNotIn(env["MODEL"], command)
@@ -327,6 +334,27 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result.confidence_status, "Not scored")
 
 
+class ProgressMessageTests(unittest.TestCase):
+    def test_rewrites_round_prefix_and_uppercases_first_letter(self) -> None:
+        self.assertEqual(
+            fingerprint._progress_message("[2/3] leading: candidate\n"),
+            "Round 2/3: Leading: candidate",
+        )
+        self.assertEqual(
+            fingerprint._progress_message("[1/2] Sample 1: streaming (30/300)"),
+            "Round 1/2: Sample 1: streaming (30/300)",
+        )
+
+    def test_blank_lines_are_ignored(self) -> None:
+        for line in ("", "  \n", "\t"):
+            with self.subTest(line=line):
+                self.assertIsNone(fingerprint._progress_message(line))
+
+    def test_non_round_lines_keep_their_text(self) -> None:
+        self.assertEqual(fingerprint._progress_message("warning: slow"), "Warning: slow")
+        self.assertEqual(fingerprint._progress_message("123 numbers"), "123 numbers")
+
+
 class BlockingProcess:
     def __init__(self) -> None:
         self.entered = threading.Event()
@@ -347,6 +375,40 @@ class BlockingProcess:
             raise RuntimeError("fake process was not terminated")
         self.returncode = 143
         return report([], cancelled=True), ""
+
+
+class CompletedProcess:
+    def __init__(
+        self, command: list[str], *, report_text: str | None = None,
+        stdout_text: str = "", stderr_text: str = "", returncode: int = 0,
+        stdout_pipe: object | None = None,
+    ) -> None:
+        self.returncode = returncode
+        self.stdout = stdout_pipe if stdout_pipe is not None else io.StringIO(stdout_text)
+        self.stderr = io.StringIO(stderr_text)
+        self.terminate_calls = 0
+        path = output_path(command)
+        if report_text is not None and path is not None:
+            path.write_text(report_text, encoding="utf-8")
+
+    def wait(self) -> int:
+        return self.returncode
+
+    def poll(self) -> int:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminate_calls += 1
+
+    def communicate(self) -> tuple[str, str]:
+        return self.stdout.getvalue(), self.stderr.getvalue()
+
+
+def output_path(command: list[str]) -> Path | None:
+    try:
+        return Path(command[command.index("--output") + 1])
+    except (ValueError, IndexError):
+        return None
 
 
 class SessionTests(unittest.TestCase):
@@ -404,9 +466,14 @@ class SessionTests(unittest.TestCase):
                 self.assert_done("completed", 2)
 
     def test_subprocess_oserror_is_per_model_failure_and_redacted(self) -> None:
-        process = Mock(returncode=0)
-        process.communicate.return_value = (report(), "")
-        popen = Mock(side_effect=[OSError("could not launch secret-key"), process])
+        launched: list[bool] = []
+
+        def popen(command, **_kwargs):
+            if not launched:
+                launched.append(True)
+                raise OSError("could not launch secret-key")
+            return CompletedProcess(command, report_text=report())
+
         session = FingerprintSession(["m1", "m2"], "url", "secret-key", CONFIG, self.events.append, popen=popen)
         session.run()
         failures = [event.result for event in self.events if event.kind == "model_finished"]
@@ -416,13 +483,18 @@ class SessionTests(unittest.TestCase):
         self.assert_done("completed", 2)
 
     def test_popen_contract(self) -> None:
-        process = Mock(returncode=0)
-        process.communicate.return_value = (report(), "")
-        popen = Mock(return_value=process)
+        calls: list[tuple[list[str], dict]] = []
+
+        def popen(command, **kwargs):
+            calls.append((command, kwargs))
+            return CompletedProcess(command, report_text=report())
+
         session = FingerprintSession(["m1"], "url", "secret-key", CONFIG, self.events.append, popen=popen)
         session.run()
-        args, kwargs = popen.call_args
-        self.assertEqual(args, (build_command(CONFIG),))
+        command, kwargs = calls[0]
+        self.assertEqual(command[:-2], build_command(CONFIG))
+        self.assertEqual(command[-2], "--output")
+        self.assertEqual(Path(command[-1]).name, "report.json")
         self.assertEqual({name: value for name, value in kwargs.items() if name != "env"}, {
             "stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
             "text": True, "encoding": "utf-8",
@@ -432,19 +504,24 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(kwargs["env"]["MODEL"], "m1")
         self.assert_done("completed", 1, 1)
 
-    def test_communicate_oserror_terminates_process_and_continues(self) -> None:
-        failed = Mock(returncode=None)
-        failed.poll.return_value = None
-        failed.communicate.side_effect = OSError("read failed secret-key")
-        successful = Mock(returncode=0)
-        successful.communicate.return_value = (report(), "")
+    def test_stdout_read_oserror_does_not_stop_queue(self) -> None:
+        class BrokenStdout:
+            def read(self):
+                raise OSError("read failed secret-key")
+
+        calls: list[list[str]] = []
+
+        def popen(command, **_kwargs):
+            calls.append(command)
+            if len(calls) == 1:
+                return CompletedProcess(command, stdout_pipe=BrokenStdout(), returncode=1)
+            return CompletedProcess(command, report_text=report())
+
         session = FingerprintSession(
-            ["m1", "m2"], "url", "secret-key", CONFIG, self.events.append,
-            popen=Mock(side_effect=[failed, successful]),
+            ["m1", "m2"], "url", "secret-key", CONFIG, self.events.append, popen=popen,
         )
         session.run()
-        failed.terminate.assert_called_once()
-        self.assertIn("read failed [REDACTED]", self.events[1].result.error)
+        self.assertEqual(self.events[1].result.error, "Detector exited with status 1.")
         self.assertEqual(self.events[3].result.scored_rounds, 1)
         self.assert_done("completed", 2)
 
@@ -505,13 +582,18 @@ class SessionTests(unittest.TestCase):
         self.assert_done("stopped", 1)
 
     def test_stop_after_completion_does_not_touch_cleared_process(self) -> None:
-        process = Mock(returncode=0)
-        process.communicate.return_value = (report(), "")
-        session = FingerprintSession(["m1"], "url", "key", CONFIG, self.events.append, popen=Mock(return_value=process))
+        processes: list[CompletedProcess] = []
+
+        def popen(command, **_kwargs):
+            process = CompletedProcess(command, report_text=report())
+            processes.append(process)
+            return process
+
+        session = FingerprintSession(["m1"], "url", "key", CONFIG, self.events.append, popen=popen)
         session.run()
         session.stop()
         session.stop()
-        process.terminate.assert_not_called()
+        self.assertEqual(processes[0].terminate_calls, 0)
         self.assert_done("completed", 1, 1)
 
     def test_blocking_process_is_terminated_and_session_stops(self) -> None:
@@ -543,13 +625,20 @@ class SessionTests(unittest.TestCase):
         for error in (OSError("already gone"), ProcessLookupError("already gone")):
             with self.subTest(error=error):
                 self.events.clear()
-                process = Mock(returncode=143)
-                process.poll.return_value = None
-                process.terminate.side_effect = error
-                process.communicate.return_value = (report([], cancelled=True), "")
-                def popen(*args, **kwargs):
+
+                def popen(command, **_kwargs):
                     session.stop()
+                    process = CompletedProcess(
+                        command, report_text=report([], cancelled=True), returncode=143,
+                    )
+                    process.poll = lambda: None
+
+                    def terminate() -> None:
+                        raise error
+
+                    process.terminate = terminate
                     return process
+
                 session = FingerprintSession(["m1"], "url", "key", CONFIG, self.events.append, popen=popen)
                 session.run()
                 self.assert_done("stopped", 1, 1)
@@ -562,24 +651,127 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.events[-1].message, "unexpected [REDACTED] failure")
         self.assertNotIn("secret-key", repr(self.events))
 
-    def test_unexpected_communicate_error_terminates_process(self) -> None:
-        process = Mock(returncode=None)
-        process.poll.return_value = None
-        process.communicate.side_effect = RuntimeError("unexpected secret-key failure")
-        session = FingerprintSession(["m1"], "url", "secret-key", CONFIG, self.events.append, popen=Mock(return_value=process))
+    def test_unexpected_stdout_error_terminates_process(self) -> None:
+        class BrokenStdout:
+            def read(self):
+                raise RuntimeError("unexpected secret-key failure")
+
+        processes: list[CompletedProcess] = []
+
+        def popen(command, **_kwargs):
+            process = CompletedProcess(command, stdout_pipe=BrokenStdout(), returncode=None)
+            processes.append(process)
+            return process
+
+        session = FingerprintSession(["m1"], "url", "secret-key", CONFIG, self.events.append, popen=popen)
         session.run()
-        process.terminate.assert_called_once()
+        self.assertEqual(processes[0].terminate_calls, 1)
         self.assert_done("error", 0, 1)
         self.assertNotIn("secret-key", repr(self.events))
         session.stop()
-        process.terminate.assert_called_once()
+        self.assertEqual(processes[0].terminate_calls, 1)
 
     def test_stderr_errors_are_redacted_after_parsing(self) -> None:
-        process = Mock(returncode=1)
-        process.communicate.return_value = ("invalid", "Error: key secret-key denied")
-        session = FingerprintSession(["m1"], "url", "secret-key", CONFIG, self.events.append, popen=Mock(return_value=process))
+        def popen(command, **_kwargs):
+            return CompletedProcess(
+                command, stderr_text="Error: key secret-key denied", returncode=1,
+            )
+
+        session = FingerprintSession(["m1"], "url", "secret-key", CONFIG, self.events.append, popen=popen)
         session.run()
-        self.assertEqual(self.events[1].result.error, "key [REDACTED] denied")
+        result = next(event.result for event in self.events if event.kind == "model_finished")
+        self.assertEqual(result.error, "key [REDACTED] denied")
+        self.assertNotIn("secret-key", repr(self.events))
+        self.assert_done("completed", 1, 1)
+
+    def test_broken_progress_sink_keeps_draining_stderr(self) -> None:
+        def popen(command, **_kwargs):
+            return CompletedProcess(
+                command,
+                stderr_text="[1/2] Sample 1: streaming\nError: key secret-key denied\n",
+                returncode=1,
+            )
+
+        def emit(event: DetectionProgress) -> None:
+            if event.kind == "model_progress":
+                raise RuntimeError("ui sink gone")
+            self.events.append(event)
+
+        session = FingerprintSession(["m1"], "url", "secret-key", CONFIG, emit, popen=popen)
+        session.run()
+        result = next(event.result for event in self.events if event.kind == "model_finished")
+        self.assertEqual(result.error, "key [REDACTED] denied")
+        self.assertEqual([event.kind for event in self.events],
+                         ["model_started", "model_finished", "queue_done"])
+        self.assert_done("completed", 1, 1)
+
+    def test_streamed_progress_and_output_report(self) -> None:
+        payload = report()
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root) / "fake_detector.py"
+            script.write_text(
+                "import argparse, sys, time\n"
+                "parser = argparse.ArgumentParser()\n"
+                "parser.add_argument('--output')\n"
+                "args, _ = parser.parse_known_args()\n"
+                "sys.stderr.write('[1/2] Sample 1: streaming (30/300)\\n')\n"
+                "sys.stderr.flush()\n"
+                "time.sleep(0.05)\n"
+                "sys.stderr.write('[1/2] Leading: candidate \\u00b7 75%\\n')\n"
+                "sys.stderr.flush()\n"
+                "time.sleep(0.05)\n"
+                f"open(args.output, 'w', encoding='utf-8').write({payload!r})\n",
+                encoding="utf-8",
+            )
+
+            def command(config, output_path=None):
+                return [sys.executable, str(script), "--output", str(output_path)]
+
+            with patch.object(fingerprint, "build_command", side_effect=command):
+                session = FingerprintSession(
+                    ["secret-key selected-model"], "https://endpoint.test/v1", "secret-key",
+                    DetectionConfig(rounds=2, timeout_s=5), self.events.append,
+                    popen=subprocess.Popen,
+                )
+                session.run()
+
+        messages = [event.message for event in self.events if event.kind == "model_progress"]
+        self.assertEqual(messages, [
+            "Round 1/2: Sample 1: streaming (30/300)",
+            "Round 1/2: Leading: candidate \u00b7 75%",
+        ])
+        progress_models = {event.model for event in self.events if event.kind == "model_progress"}
+        self.assertEqual(progress_models, {"[REDACTED] selected-model"})
+        kinds = [event.kind for event in self.events]
+        self.assertLess(kinds.index("model_progress"), kinds.index("model_finished"))
+        result = next(event.result for event in self.events if event.kind == "model_finished")
+        self.assertEqual(result.scored_rounds, 1)
+        self.assertNotIn("secret-key", repr(self.events))
+        self.assert_done("completed", 1, 1)
+
+    def test_missing_output_file_uses_stderr_error(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root) / "failing_detector.py"
+            script.write_text(
+                "import sys\n"
+                "sys.stderr.write('Error: key secret-key denied\\n')\n"
+                "sys.stderr.flush()\n"
+                "raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+
+            def command(config, output_path=None):
+                return [sys.executable, str(script)]
+
+            with patch.object(fingerprint, "build_command", side_effect=command):
+                session = FingerprintSession(
+                    ["m1"], "url", "secret-key", DetectionConfig(rounds=1, timeout_s=5),
+                    self.events.append, popen=subprocess.Popen,
+                )
+                session.run()
+
+        result = next(event.result for event in self.events if event.kind == "model_finished")
+        self.assertEqual(result.error, "key [REDACTED] denied")
         self.assertNotIn("secret-key", repr(self.events))
         self.assert_done("completed", 1, 1)
 

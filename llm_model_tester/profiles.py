@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "llm-model-tester"
 PROFILES_PATH = CONFIG_DIR / "profiles.json"
+CONFIG_PATH = CONFIG_DIR / "config.json"
 
 _SCHEMA_NAME = "com.devbulk.LlmModelTester.Profile"
 _CORRUPT_SUFFIX_FORMAT = "%Y%m%d-%H%M%S"
@@ -27,6 +28,21 @@ class Profile:
     id: str
     name: str
     base_url: str
+
+
+@dataclass(frozen=True)
+class LastConfig:
+    profile_id: str = ""
+    prompt: str = "Explain what a GPU is in 3 sentences."
+    runs: int = 5
+    max_tokens: int = 256
+    stall_timeout_s: int = 60
+    max_duration_s: int = 300
+    request_usage: bool = True
+    test_type: str = "latency"
+    rounds: int = 1
+    detection_timeout_s: int = 120
+    selected_models: tuple[str, ...] = ()
 
 
 def new_profile(name: str = "New profile", base_url: str = "") -> Profile:
@@ -95,6 +111,85 @@ def save_profiles(profiles: list[Profile], path: Path = PROFILES_PATH) -> None:
             os.fsync(tmp.fileno())
         os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, path)
+    except BaseException:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+        raise
+
+
+_CONFIG_TEST_TYPES = {"latency", "fingerprints"}
+
+
+def load_config(path: Path | None = None) -> LastConfig:
+    source = CONFIG_PATH if path is None else path
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return LastConfig()
+    if not isinstance(data, dict):
+        return LastConfig()
+    defaults = LastConfig()
+
+    def text(name: str) -> str:
+        value = data.get(name, getattr(defaults, name))
+        return value if isinstance(value, str) else getattr(defaults, name)
+
+    def integer(name: str) -> int:
+        value = data.get(name, getattr(defaults, name))
+        return value if type(value) is int else getattr(defaults, name)
+
+    test_type = text("test_type")
+    request_usage = data.get("request_usage", defaults.request_usage)
+    models = data.get("selected_models", defaults.selected_models)
+    return LastConfig(
+        profile_id=text("profile_id"),
+        prompt=text("prompt"),
+        runs=integer("runs"),
+        max_tokens=integer("max_tokens"),
+        stall_timeout_s=integer("stall_timeout_s"),
+        max_duration_s=integer("max_duration_s"),
+        request_usage=request_usage if type(request_usage) is bool else defaults.request_usage,
+        test_type=test_type if test_type in _CONFIG_TEST_TYPES else defaults.test_type,
+        rounds=integer("rounds"),
+        detection_timeout_s=integer("detection_timeout_s"),
+        selected_models=(
+            tuple(models)
+            if isinstance(models, list) and all(isinstance(item, str) for item in models)
+            else defaults.selected_models
+        ),
+    )
+
+
+def save_config(config: LastConfig, path: Path | None = None) -> None:
+    target = CONFIG_PATH if path is None else path
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "profile_id": config.profile_id,
+        "prompt": config.prompt,
+        "runs": config.runs,
+        "max_tokens": config.max_tokens,
+        "stall_timeout_s": config.stall_timeout_s,
+        "max_duration_s": config.max_duration_s,
+        "request_usage": config.request_usage,
+        "test_type": config.test_type,
+        "rounds": config.rounds,
+        "detection_timeout_s": config.detection_timeout_s,
+        "selected_models": list(config.selected_models),
+    }
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=target.parent, delete=False, encoding="utf-8"
+        ) as tmp:
+            tmp_name = tmp.name
+            json.dump(payload, tmp, indent=2)
+            tmp.write("\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, target)
     except BaseException:
         if tmp_name is not None:
             with contextlib.suppress(OSError):

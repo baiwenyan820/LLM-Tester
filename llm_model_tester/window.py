@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 import urllib.parse
 from typing import Any
 
@@ -21,12 +22,15 @@ from .fingerprint import (
     detector_problem,
 )
 from .profiles import (
+    LastConfig,
     Profile,
     SessionKeyStore,
     _KeyMutationQueue,
+    load_config,
     load_profiles,
     make_key_store,
     new_profile,
+    save_config,
     save_profiles,
     validate_base_url,
 )
@@ -97,6 +101,15 @@ class MainWindow(Gtk.ApplicationWindow):
             lambda profile_id: self._events.put(("key_saved", profile_id)),
             lambda message: self._events.put(("key_error", message)),
         )
+        self._last_config = LastConfig()
+        self._config_save_source = 0
+        self._config_save_pending = False
+        self._restoring_config = False
+        self._saved_models: tuple[str, ...] | None = None
+        self._restoring_models = False
+        self._detection_started: float | None = None
+        self._detection_activity = ""
+        self._detection_target = ""
 
         self._build_ui()
         self._install_focus_commits()
@@ -104,6 +117,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._update_controls()
         self.connect("close-request", self._on_close_request)
         GLib.timeout_add(100, self._drain_events)
+        GLib.timeout_add(1000, self._detection_tick)
 
     @property
     def _current_profile(self) -> Profile | None:
@@ -172,7 +186,9 @@ class MainWindow(Gtk.ApplicationWindow):
         profile_row.append(self._new_button)
         profile_row.append(self._delete_button)
         profile_section.append(profile_row)
-        profile_section.append(self._caption("Changes save automatically."))
+        profile_section.append(self._caption(
+            "Changes save automatically; the last configuration is restored at startup."
+        ))
         page.append(profile_section)
 
         connection_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -374,6 +390,20 @@ class MainWindow(Gtk.ApplicationWindow):
         action_section.append(self._run_status)
         page.append(action_section)
         self._test_type.connect("notify::selected", self._on_test_type_selected)
+        self._test_type.connect("notify::selected", lambda *_: self._schedule_config_save())
+        self._usage_check.connect("toggled", lambda *_: self._schedule_config_save())
+        for spin in (
+            self._runs_spin,
+            self._max_tokens_spin,
+            self._stall_spin,
+            self._duration_spin,
+            self._rounds_spin,
+            self._detection_timeout_spin,
+        ):
+            spin.connect("value-changed", lambda *_: self._schedule_config_save())
+        self._prompt_view.get_buffer().connect(
+            "changed", lambda *_: self._schedule_config_save()
+        )
 
         self._stack.add_titled(scroller, "setup", "Setup")
 
@@ -592,14 +622,30 @@ class MainWindow(Gtk.ApplicationWindow):
             lines.append("No rounds were returned.")
         self._fp_detail_buffer.set_text("\n".join(lines))
 
+    def _set_detection_status(self) -> None:
+        if self._detection_started is None:
+            return
+        elapsed = int(time.monotonic() - self._detection_started)
+        parts = (self._detection_target, f"{elapsed}s", self._detection_activity)
+        self._fp_status.set_text(" · ".join(part for part in parts if part))
+
+    def _detection_tick(self) -> bool:
+        if self._fingerprint_session is not None:
+            self._set_detection_status()
+            self._fp_progress.pulse()
+        return GLib.SOURCE_CONTINUE
+
     def _handle_detection_progress(self, progress: DetectionProgress) -> None:
         self._fp_progress.set_fraction(
             progress.completed / progress.total if progress.total else 0.0
         )
         if progress.kind == "model_started":
-            self._fp_status.set_text(
-                f"{progress.model}: detecting {progress.rounds} round(s)…"
-            )
+            self._detection_target = progress.model or ""
+            self._detection_activity = f"detecting {progress.rounds} round(s)"
+            self._set_detection_status()
+        elif progress.kind == "model_progress":
+            self._detection_activity = progress.message
+            self._set_detection_status()
         elif progress.kind == "model_finished":
             result = progress.result
             if result is not None:
@@ -607,6 +653,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 self._rebuild_fingerprints()
                 detail = (result.error or ("Stopped." if result.cancelled else
                           f"{result.scored_rounds}/{result.requested_rounds} rounds scored."))
+                self._detection_target = result.model
+                self._detection_activity = detail
                 self._fp_status.set_text(f"{result.model}: {detail}")
         elif progress.kind == "queue_done":
             self._queue_active = False
@@ -621,6 +669,8 @@ class MainWindow(Gtk.ApplicationWindow):
             else:
                 message = f"Finished: {progress.completed} models."
             self._fp_status.set_text(message)
+            self._detection_started = None
+            self._detection_activity = ""
 
     def _install_focus_commits(self) -> None:
         for widget in (self._name_entry, self._base_entry, self._key_entry):
@@ -631,7 +681,57 @@ class MainWindow(Gtk.ApplicationWindow):
     def _on_field_leave(self, _controller: Gtk.EventControllerFocus) -> None:
         self._commit_current_profile()
 
+    def _test_type_value(self) -> str:
+        return "fingerprints" if self._test_type.get_selected() == 1 else "latency"
+
+    def _current_config(self) -> LastConfig:
+        buffer = self._prompt_view.get_buffer()
+        profile = self._current_profile
+        return LastConfig(
+            profile_id=profile.id if profile is not None else "",
+            prompt=buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True),
+            runs=self._runs_spin.get_value_as_int(),
+            max_tokens=self._max_tokens_spin.get_value_as_int(),
+            stall_timeout_s=self._stall_spin.get_value_as_int(),
+            max_duration_s=self._duration_spin.get_value_as_int(),
+            request_usage=self._usage_check.get_active(),
+            test_type=self._test_type_value(),
+            rounds=self._rounds_spin.get_value_as_int(),
+            detection_timeout_s=self._detection_timeout_spin.get_value_as_int(),
+            selected_models=(
+                self._saved_models
+                if self._saved_models is not None
+                else tuple(self._checked_models())
+            ),
+        )
+
+    def _save_config(self) -> None:
+        if self._config_save_source:
+            GLib.source_remove(self._config_save_source)
+        self._config_save_source = 0
+        self._config_save_pending = False
+        self._last_config = self._current_config()
+        try:
+            save_config(self._last_config)
+        except OSError as exc:
+            self._connection_status.set_text(f"Could not save settings: {exc}")
+
+    def _schedule_config_save(self) -> None:
+        if self._restoring_config or self._config_save_pending:
+            return
+        self._config_save_pending = True
+        self._config_save_source = GLib.timeout_add(500, self._save_config_deferred)
+
+    def _save_config_deferred(self) -> bool:
+        self._config_save_source = 0
+        self._save_config()
+        return GLib.SOURCE_REMOVE
+
     def _load_initial_state(self) -> None:
+        config = load_config()
+        self._last_config = config
+        self._saved_models = config.selected_models
+        self._restoring_config = True
         messages: list[str] = []
         try:
             profiles, warning = load_profiles()
@@ -650,11 +750,37 @@ class MainWindow(Gtk.ApplicationWindow):
             messages.append(warning)
 
         self._profiles = profiles
-        self._current_profile_index = self._repopulate_profiles(profiles[0].id)
-        self._load_profile_fields(profiles[0])
+        selected = next(
+            (profile for profile in profiles if profile.id == config.profile_id), None
+        )
+        if selected is None:
+            selected = profiles[0]
+            if config.profile_id:
+                messages.append(
+                    "Last configuration restored; the saved profile no longer exists."
+                )
+            restored = ""
+        else:
+            restored = "Last configuration restored."
+        self._current_profile_index = self._repopulate_profiles(selected.id)
+        self._load_profile_fields(selected)
+        self._test_type.set_selected(1 if config.test_type == "fingerprints" else 0)
+        self._on_test_type_selected(self._test_type, None)
+        buffer = self._prompt_view.get_buffer()
+        buffer.set_text(config.prompt)
+        self._runs_spin.set_value(config.runs)
+        self._max_tokens_spin.set_value(config.max_tokens)
+        self._stall_spin.set_value(config.stall_timeout_s)
+        self._duration_spin.set_value(config.max_duration_s)
+        self._usage_check.set_active(config.request_usage)
+        self._rounds_spin.set_value(config.rounds)
+        self._detection_timeout_spin.set_value(config.detection_timeout_s)
         if messages:
             self._connection_status.set_text("\n".join(messages))
+        elif restored:
+            self._connection_status.set_text(restored)
 
+        self._restoring_config = False
         threading.Thread(target=self._load_keys_worker, daemon=True).start()
 
     def _repopulate_profiles(self, select_id: str | None) -> int:
@@ -725,6 +851,7 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         self._current_profile_index = index
         self._load_profile_fields(self._profiles[index])
+        self._schedule_config_save()
 
     def _commit_current_profile(self) -> bool:
         profile = self._current_profile
@@ -797,6 +924,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._profiles = candidate
         self._current_profile_index = self._repopulate_profiles(profile.id)
         self._load_profile_fields(profile)
+        self._schedule_config_save()
         self._base_entry.grab_focus()
 
     def _on_delete(self, _button: Gtk.Button) -> None:
@@ -846,6 +974,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._profiles[next_index].id
         )
         self._load_profile_fields(self._current_profile)
+        self._schedule_config_save()
         if fallback_error:
             self._connection_status.set_text(fallback_error)
 
@@ -896,23 +1025,34 @@ class MainWindow(Gtk.ApplicationWindow):
             child = next_child
         self._model_rows = []
         self._model_checkboxes = []
-        for model in models:
-            row = Gtk.ListBoxRow()
-            row.model_name = model
-            checkbox = Gtk.CheckButton(label=model)
-            checkbox.set_halign(Gtk.Align.START)
-            checkbox.connect("toggled", self._on_model_toggled)
-            row.set_child(checkbox)
-            self._models_list.append(row)
-            self._model_rows.append(row)
-            self._model_checkboxes.append(checkbox)
+        wanted = set(self._saved_models or ())
+        self._restoring_models = True
+        try:
+            for model in models:
+                row = Gtk.ListBoxRow()
+                row.model_name = model
+                checkbox = Gtk.CheckButton(label=model)
+                checkbox.set_halign(Gtk.Align.START)
+                checkbox.connect("toggled", self._on_model_toggled)
+                checkbox.set_active(model in wanted)
+                row.set_child(checkbox)
+                self._models_list.append(row)
+                self._model_rows.append(row)
+                self._model_checkboxes.append(checkbox)
+        finally:
+            self._restoring_models = False
         self._models_fetched = True
         self._search.set_text("")
         self._apply_model_filter()
-        if len(models) == 1:
+        matched = any(box.get_active() for box in self._model_checkboxes)
+        if len(models) == 1 and not matched:
             self._model_checkboxes[0].set_active(True)
         self._update_model_count()
         self._update_controls()
+        if not models:
+            return
+        self._saved_models = None
+        self._schedule_config_save()
 
     def _on_search_changed(self, _entry: Gtk.SearchEntry) -> None:
         self._apply_model_filter()
@@ -924,6 +1064,8 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _on_model_toggled(self, _checkbox: Gtk.CheckButton) -> None:
         self._update_model_count()
+        if not self._restoring_models:
+            self._schedule_config_save()
 
     def _update_model_count(self) -> None:
         if not self._models_fetched:
@@ -1024,7 +1166,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self._selected_detection_model = None
         self._fp_detail_buffer.set_text("")
         self._fp_progress.set_fraction(0.0)
-        self._fp_status.set_text("Starting…")
+        self._detection_started = time.monotonic()
+        self._detection_activity = "starting"
+        self._detection_target = ""
+        self._set_detection_status()
         self._queue_active = True
         self._stack.set_visible_child_name("fingerprints")
         self._rebuild_fingerprints()
@@ -1066,7 +1211,8 @@ class MainWindow(Gtk.ApplicationWindow):
     def _on_stop(self, _button: Gtk.Button) -> None:
         if self._fingerprint_session is not None:
             self._fingerprint_session.stop()
-            self._fp_status.set_text("Stopping…")
+            self._detection_activity = "stopping"
+            self._set_detection_status()
         else:
             self._stop_event.set()
             self._run_status.set_text("Stopping after the current chunk…")
@@ -1289,6 +1435,7 @@ class MainWindow(Gtk.ApplicationWindow):
     def _on_close_request(self, _window: Gtk.Window) -> bool:
         if not self._commit_current_profile():
             return True
+        self._save_config()
         self._stop_event.set()
         if self._fingerprint_session is not None:
             self._fingerprint_session.stop()

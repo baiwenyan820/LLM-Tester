@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -13,12 +14,15 @@ from unittest import mock
 
 from llm_model_tester import profiles as profiles_module
 from llm_model_tester.profiles import (
+    LastConfig,
     Profile,
     SecretStore,
     SessionKeyStore,
+    load_config,
     load_profiles,
     make_key_store,
     new_profile,
+    save_config,
     save_profiles,
     validate_base_url,
 )
@@ -150,6 +154,109 @@ class ProfileFileTests(unittest.TestCase):
                     save_profiles(
                         [Profile("b" * 32, "New", "http://new.example/v1")], path
                     )
+
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual([entry.name for entry in path.parent.iterdir()], [path.name])
+
+
+class LastConfigTests(unittest.TestCase):
+    def _path(self, root: str) -> Path:
+        return Path(root) / "llm-model-tester" / "config.json"
+
+    def test_missing_file_uses_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(load_config(self._path(root)), LastConfig())
+
+    def test_round_trip_and_permissions(self) -> None:
+        config = LastConfig(
+            profile_id="a" * 32,
+            prompt="Name three kinds of clouds.",
+            runs=3,
+            max_tokens=128,
+            stall_timeout_s=30,
+            max_duration_s=120,
+            request_usage=False,
+            test_type="fingerprints",
+            rounds=4,
+            detection_timeout_s=90,
+            selected_models=("model-b", "model-a", "model-b"),
+        )
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            save_config(config, path)
+
+            self.assertEqual(load_config(path), config)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["version"], 1)
+            self.assertEqual(data["selected_models"], ["model-b", "model-a", "model-b"])
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+            self.assertEqual(path.read_bytes()[-1:], b"\n")
+
+    def test_corrupt_or_non_object_files_use_defaults(self) -> None:
+        cases = (
+            b'{"version": 1',
+            b"[]",
+            b'"string"',
+            b"null",
+            b"\xff",
+        )
+        for original in cases:
+            with self.subTest(original=original), tempfile.TemporaryDirectory() as root:
+                path = self._path(root)
+                path.parent.mkdir(parents=True)
+                path.write_bytes(original)
+                self.assertEqual(load_config(path), LastConfig())
+
+    def test_malformed_fields_fall_back_independently(self) -> None:
+        payload = {
+            "version": 1,
+            "profile_id": 7,
+            "prompt": ["not", "text"],
+            "runs": True,
+            "max_tokens": "256",
+            "stall_timeout_s": 1.5,
+            "max_duration_s": None,
+            "request_usage": 1,
+            "test_type": "unknown",
+            "rounds": -2,
+            "detection_timeout_s": 0,
+            "selected_models": ["kept", 3],
+            "unknown": "ignored",
+        }
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+            loaded = load_config(path)
+
+            self.assertEqual(
+                loaded, replace(LastConfig(), rounds=-2, detection_timeout_s=0)
+            )
+
+    def test_missing_fields_use_defaults_and_unknown_fields_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                json.dumps({"version": 1, "prompt": "Kept", "extra": True}),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(load_config(path), replace(LastConfig(), prompt="Kept"))
+
+    def test_save_os_error_propagates_and_keeps_old_file(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            save_config(LastConfig(prompt="Old"), path)
+            original = path.read_bytes()
+
+            with mock.patch.object(
+                profiles_module.os, "replace", side_effect=OSError("replace failed")
+            ):
+                with self.assertRaises(OSError):
+                    save_config(LastConfig(prompt="New"), path)
 
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual([entry.name for entry in path.parent.iterdir()], [path.name])
