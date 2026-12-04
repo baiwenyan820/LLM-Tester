@@ -70,22 +70,27 @@ class ModelDetection:
         )
 
     @property
-    def confidence_status(self) -> str:
+    def calibrated_probability(self) -> float | None:
         latest = self.latest_scored_round
-        if latest is not None:
-            probability = latest.candidates[0].probability
-            if latest.label == "Calibrated ranking" and probability is not None:
-                return f"{probability:.0%}"
-            if latest.label in ("Partial sample ranking", "Partial ranking", "Partial"):
-                return "Partial"
-            if latest.label in ("Not like a language model reply", "Not a model reply"):
-                return "Not a model reply"
-            return "Uncalibrated"
-        if self.cancelled:
-            return "Stopped"
-        if self.error or any(round_.error or round_.sample_errors for round_ in self.rounds):
-            return "Failed"
-        return "Not scored"
+        if latest is None or latest.label != "Calibrated ranking":
+            return None
+        if latest.used_outputs != 3 or latest.sample_count != 3:
+            return None
+        probability = latest.candidates[0].probability
+        return probability if probability is not None and 0 <= probability <= 1 else None
+
+    @property
+    def evidence_status(self) -> str:
+        latest = self.latest_scored_round
+        if latest is None:
+            return "No ranking"
+        if self.calibrated_probability is not None:
+            return "Complete ranking"
+        if latest.label in ("Partial sample ranking", "Partial ranking", "Partial"):
+            return "Partial ranking"
+        if latest.label in ("Not like a language model reply", "Not a model reply"):
+            return "No identified reply"
+        return "Uncalibrated ranking"
 
 
 @dataclass(frozen=True)

@@ -28,6 +28,10 @@ _Avoid_: Run (for the whole comparison), quality evaluation, load test
 The selected endpoint profile and test settings restored when the application restarts; API keys and results are not part of it.
 _Avoid_: Session, saved results
 
+**Original test settings**:
+The endpoint profile, models, and measurement or detection inputs associated with a result set, fixed when that test starts. They are distinct from the editable last configuration, contain no API key, and last only for the current session.
+_Avoid_: Last configuration, saved results
+
 **Run**:
 One measured streaming chat request to one model within a comparison. Repeating a request creates another run even when the model and prompt are unchanged.
 _Avoid_: Comparison, session
@@ -85,7 +89,7 @@ _Avoid_: Token timing statistics, pooled gap p95 (for the model summary)
 ### Fingerprint detection
 
 **Fingerprint detection**:
-A separate workflow that asks the selected endpoint to generate number sequences and ranks the observed outputs against a fixed detector reference bank. Fingerprint detection is not a Comparison and does not measure streaming responsiveness.
+A separate workflow that asks the selected endpoint to generate number sequences and ranks the observed outputs against a fixed fingerprint library. Fingerprint detection is not a Comparison and does not measure streaming responsiveness.
 _Avoid_: Comparison, model verification, identity proof
 
 **Detection round**:
@@ -93,13 +97,21 @@ One group of three sequential number-generation prompts sent by the detector and
 _Avoid_: Run, comparison repetition
 
 **Detector candidate**:
-An entry in a scored round's returned ranking, carrying a bank model identifier, display name, family name, score, and optional probability. A candidate is not the selected endpoint model, and its presence does not establish that the endpoint serves that model.
+An entry in a scored round's returned ranking, carrying a fingerprint-library model identifier, display name, family name, score, and optional probability. A candidate is not the selected endpoint model, and its presence does not establish that the endpoint serves that model.
 _Avoid_: Model, endpoint profile
 
 **Confidence**:
-The calibrated closed-set probability of the top detector candidate within the reference bank. It is shown only when three valid samples produced a calibrated ranking, and it is not a general probability that the upstream model's identity is known.
-_Avoid_: Accuracy, identity proof
+The calibrated closed-set probability of the top detector candidate within the fingerprint library. It is shown as “Probability within the fingerprint library” only when three valid samples produced a calibrated ranking, and it is not a general probability that the upstream model's identity is known.
+_Avoid_: Accuracy, identity proof, evidence status
+
+**Fingerprint library**:
+The detector's fixed set of known model fingerprints used to rank observed outputs. A candidate's rank or probability is relative to the models represented in this library; a missing family or low score is not proof that the endpoint is not that family, and a ranking does not verify its identity.
+_Avoid_: Ground truth, model registry
 
 **Reference bank**:
-The fixed set of model outputs the detector ranks against. A ranking is relative to this bank; a missing family or low score is not proof that the endpoint is not that family.
-_Avoid_: Ground truth, model registry
+The detector's technical synonym for the fingerprint library, not a separate collection or concept.
+_Avoid_: Fingerprint library (when quoting detector terminology)
+
+**Evidence status**:
+A description of whether a candidate ranking is complete, partial, uncalibrated, unavailable, or unusable. It is distinct from candidate probability and execution outcomes such as Failed or Stopped; retained scored evidence can coexist with a later execution failure.
+_Avoid_: Confidence, probability, execution outcome

@@ -130,7 +130,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result.bank_models, 140)
         self.assertEqual(result.scored_rounds, 1)
         self.assertIs(type(result.scored_rounds), int)
-        self.assertEqual(result.confidence_status, "75%")
+        self.assertEqual(result.evidence_status, "Complete ranking")
+        self.assertEqual(result.calibrated_probability, 0.75)
         round_ = result.rounds[0]
         self.assertIsInstance(result.rounds, tuple)
         self.assertIsInstance(round_.candidates, tuple)
@@ -155,18 +156,23 @@ class ReportTests(unittest.TestCase):
         round_["analysis"]["used_outputs"] = 1
         round_["analysis"]["results"] = [candidate(probability=None)]
         result = parsed([round_])
-        self.assertEqual(result.confidence_status, "Partial")
+        self.assertEqual(result.evidence_status, "Partial ranking")
+        self.assertIsNone(result.calibrated_probability)
         self.assertEqual(result.rounds[0].used_outputs, 1)
         self.assertIsNone(result.rounds[0].candidates[0].probability)
 
     def test_uncalibrated_label_never_displays_probability(self) -> None:
         result = parsed([scored_round(label="Uncalibrated ranking")])
-        self.assertEqual(result.confidence_status, "Uncalibrated")
+        self.assertEqual(result.evidence_status, "Uncalibrated ranking")
+        self.assertIsNone(result.calibrated_probability)
+        self.assertEqual(result.rounds[0].candidates[0].probability, 0.75)
 
     def test_calibrated_label_without_probability_is_uncalibrated(self) -> None:
         round_ = scored_round()
         round_["analysis"]["results"] = [candidate(probability=None)]
-        self.assertEqual(parsed([round_]).confidence_status, "Uncalibrated")
+        result = parsed([round_])
+        self.assertEqual(result.evidence_status, "Uncalibrated ranking")
+        self.assertIsNone(result.calibrated_probability)
 
     def test_auth_sample_errors_are_preserved_without_status_field(self) -> None:
         for status in (401, 403):
@@ -179,7 +185,8 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(result.rounds[0].label, "Not scored")
                 self.assertEqual(result.rounds[0].reason, "No valid samples.")
                 self.assertTrue(result.auth_error)
-                self.assertEqual(result.confidence_status, "Failed")
+                self.assertEqual(result.evidence_status, "No ranking")
+                self.assertIsNone(result.calibrated_probability)
 
     def test_auth_detection_only_uses_sample_error_prefixes(self) -> None:
         result = parsed([{"samples": [{"error": "Unexpected HTTP 401"}], "error": "HTTP 403"}])
@@ -189,7 +196,8 @@ class ReportTests(unittest.TestCase):
         result = parse_report("model", report([], cancelled=True), "terminated", 143, 2)
         self.assertIsNone(result.error)
         self.assertTrue(result.cancelled)
-        self.assertEqual(result.confidence_status, "Stopped")
+        self.assertEqual(result.evidence_status, "No ranking")
+        self.assertIsNone(result.calibrated_probability)
 
     def test_valid_json_is_parsed_despite_exit_1(self) -> None:
         result = parse_report("model", report(), "Error: ignored", 1, 2)
@@ -203,8 +211,9 @@ class ReportTests(unittest.TestCase):
         ], requested_rounds=3)
         self.assertEqual(result.scored_rounds, 2)
         self.assertEqual(result.latest_scored_round.index, 2)
-        self.assertEqual(result.confidence_status, "Partial")
-        self.assertEqual(replace(result, cancelled=True).confidence_status, "Partial")
+        self.assertEqual(result.evidence_status, "Partial ranking")
+        self.assertIsNone(result.calibrated_probability)
+        self.assertEqual(replace(result, cancelled=True).evidence_status, "Partial ranking")
 
     def test_unscored_round_uses_explicit_unscored_contract(self) -> None:
         round_ = scored_round(label="Not like a language model reply")
@@ -214,13 +223,16 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result.rounds[0].label, "Not scored")
         self.assertEqual(result.rounds[0].reason, "No ranking was produced.")
         self.assertEqual(result.rounds[0].used_outputs, 2)
-        self.assertEqual(result.confidence_status, "Not scored")
+        self.assertEqual(result.evidence_status, "No ranking")
+        self.assertIsNone(result.calibrated_probability)
 
     def test_scored_not_model_evidence_status(self) -> None:
-        self.assertEqual(
-            parsed([scored_round(label="Not like a language model reply")]).confidence_status,
-            "Not a model reply",
-        )
+        for label in ("Not like a language model reply", "Not a model reply"):
+            with self.subTest(label=label):
+                result = parsed([scored_round(label=label)])
+                self.assertEqual(result.evidence_status, "No identified reply")
+                self.assertIsNone(result.calibrated_probability)
+                self.assertEqual(result.rounds[0].candidates[0].probability, 0.75)
 
     def test_invalid_json_uses_first_error_line(self) -> None:
         result = parse_report("model", "not json", "warning\n Error: permission denied \nError: other error\ntrailer", 1, 4)
@@ -274,7 +286,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result.rounds[0].used_outputs, 0)
         self.assertEqual(result.rounds[0].sample_errors, ())
         self.assertIsNone(result.rounds[0].error)
-        self.assertEqual(result.confidence_status, "Uncalibrated")
+        self.assertEqual(result.evidence_status, "Uncalibrated ranking")
+        self.assertIsNone(result.calibrated_probability)
 
     def test_malformed_candidate_entries_are_skipped_without_reordering(self) -> None:
         round_ = scored_round()
@@ -298,14 +311,19 @@ class ReportTests(unittest.TestCase):
                     "model": "kept", "score": 1, "display_name": [], "family_name": False,
                     "probability": probability,
                 }]
-                self.assertEqual(parsed([round_]).rounds[0].candidates, (Candidate("kept", "kept", "", 1.0, None),))
+                result = parsed([round_])
+                self.assertEqual(result.rounds[0].candidates, (Candidate("kept", "kept", "", 1.0, None),))
+                self.assertEqual(result.evidence_status, "Uncalibrated ranking")
+                self.assertIsNone(result.calibrated_probability)
 
     def test_probability_boundaries_are_retained(self) -> None:
-        for probability, expected in ((0, "0%"), (1, "100%")):
+        for probability in (0, 1):
             with self.subTest(probability=probability):
                 round_ = scored_round()
                 round_["analysis"]["results"] = [candidate(probability=probability)]
-                self.assertEqual(parsed([round_]).confidence_status, expected)
+                result = parsed([round_])
+                self.assertEqual(result.evidence_status, "Complete ranking")
+                self.assertEqual(result.calibrated_probability, probability)
 
     def test_all_malformed_candidates_produce_unscored_round(self) -> None:
         round_ = scored_round()
@@ -314,7 +332,8 @@ class ReportTests(unittest.TestCase):
         self.assertIsNone(result.error)
         self.assertEqual(result.rounds[0].candidates, ())
         self.assertEqual(result.rounds[0].label, "Not scored")
-        self.assertEqual(result.confidence_status, "Not scored")
+        self.assertEqual(result.evidence_status, "No ranking")
+        self.assertIsNone(result.calibrated_probability)
 
     def test_malformed_round_is_readable_model_failure(self) -> None:
         for round_ in (None, [], "secret-json", {"samples": None}, {"samples": [None]},
@@ -326,12 +345,73 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(result.rounds, ())
                 self.assertTrue(result.cancelled)
                 self.assertEqual(result.bank_models, 140)
+                self.assertEqual(result.evidence_status, "No ranking")
+                self.assertIsNone(result.calibrated_probability)
 
     def test_empty_report_is_not_scored(self) -> None:
         result = parsed([])
         self.assertIsNone(result.latest_scored_round)
         self.assertEqual(result.scored_rounds, 0)
-        self.assertEqual(result.confidence_status, "Not scored")
+        self.assertEqual(result.evidence_status, "No ranking")
+        self.assertIsNone(result.calibrated_probability)
+
+    def test_calibration_requires_exactly_three_valid_samples(self) -> None:
+        for used_outputs, sample_count in ((0, 3), (1, 3), (2, 3), (4, 3), (3, 0), (3, 2), (3, 4), (2, 2), (4, 4)):
+            with self.subTest(used_outputs=used_outputs, sample_count=sample_count):
+                round_ = scored_round()
+                round_["analysis"]["used_outputs"] = used_outputs
+                round_["samples"] = [{} for _ in range(sample_count)]
+                result = parsed([round_])
+                self.assertEqual(result.evidence_status, "Uncalibrated ranking")
+                self.assertIsNone(result.calibrated_probability)
+                self.assertEqual(result.rounds[0].candidates[0].probability, 0.75)
+
+    def test_partial_labels_never_expose_retained_probability(self) -> None:
+        for label in ("Partial", "Partial ranking", "Partial sample ranking"):
+            with self.subTest(label=label):
+                result = parsed([scored_round(label=label)])
+                self.assertEqual(result.evidence_status, "Partial ranking")
+                self.assertIsNone(result.calibrated_probability)
+                self.assertEqual(result.rounds[0].candidates[0].probability, 0.75)
+
+    def test_unknown_scored_label_is_uncalibrated(self) -> None:
+        result = parsed([scored_round(label="Future detector label")])
+        self.assertEqual(result.evidence_status, "Uncalibrated ranking")
+        self.assertIsNone(result.calibrated_probability)
+
+    def test_probability_is_from_latest_scored_round_not_earlier_calibration(self) -> None:
+        later = scored_round(2)
+        later["analysis"]["results"] = [candidate(probability=None)]
+        result = parsed([scored_round(), later])
+        self.assertEqual(result.latest_scored_round.index, 2)
+        self.assertEqual(result.evidence_status, "Uncalibrated ranking")
+        self.assertIsNone(result.calibrated_probability)
+
+    def test_complete_evidence_survives_later_failure_or_stop(self) -> None:
+        result = parsed([scored_round(), {"samples": [{"error": "Timed out."}], "error": "No ranking."}])
+        for execution in ({}, {"cancelled": True}, {"error": "Detector failed."}, {"cancelled": True, "error": "Detector failed."}):
+            with self.subTest(execution=execution):
+                retained = replace(result, **execution)
+                self.assertEqual(retained.evidence_status, "Complete ranking")
+                self.assertEqual(retained.calibrated_probability, 0.75)
+                self.assertEqual(retained.scored_rounds, 1)
+
+    def test_no_ranking_is_independent_of_execution_outcome(self) -> None:
+        for execution in ({}, {"cancelled": True}, {"error": "Detector failed."}, {"cancelled": True, "error": "Detector failed."}):
+            with self.subTest(execution=execution):
+                result = replace(parsed([]), **execution)
+                self.assertEqual(result.evidence_status, "No ranking")
+                self.assertIsNone(result.calibrated_probability)
+
+    def test_direct_nonfinite_or_out_of_range_probability_is_not_calibrated(self) -> None:
+        result = parsed()
+        round_ = result.rounds[0]
+        for probability in (float("nan"), float("inf"), float("-inf"), -0.1, 1.1):
+            with self.subTest(probability=probability):
+                candidate_ = replace(round_.candidates[0], probability=probability)
+                invalid = replace(result, rounds=(replace(round_, candidates=(candidate_,)),))
+                self.assertEqual(invalid.evidence_status, "Uncalibrated ranking")
+                self.assertIsNone(invalid.calibrated_probability)
 
 
 class ProgressMessageTests(unittest.TestCase):
