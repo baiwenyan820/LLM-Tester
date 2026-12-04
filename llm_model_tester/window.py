@@ -13,6 +13,13 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import GLib, Gtk, Pango  # noqa: E402
 
 from .api import fetch_models, measure_stream
+from .fingerprint import (
+    DetectionConfig,
+    DetectionProgress,
+    FingerprintSession,
+    ModelDetection,
+    detector_problem,
+)
 from .profiles import (
     Profile,
     SessionKeyStore,
@@ -78,6 +85,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self._records: list[RunRecord] = []
         self._selected_model: str | None = None
         self._result_rows: dict[str, Gtk.ListBoxRow] = {}
+        self._detection_results: list[ModelDetection] = []
+        self._selected_detection_model: str | None = None
+        self._detection_rows: dict[str, Gtk.ListBoxRow] = {}
+        self._fingerprint_session: FingerprintSession | None = None
         self._model_rows: list[Gtk.ListBoxRow] = []
         self._model_checkboxes: list[Gtk.CheckButton] = []
         self._stop_event = threading.Event()
@@ -119,6 +130,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
         self._build_setup_page()
         self._build_results_page()
+        self._build_fingerprints_page()
         self._stack.set_visible_child_name("setup")
 
     def _section_label(self, text: str) -> Gtk.Label:
@@ -260,6 +272,17 @@ class MainWindow(Gtk.ApplicationWindow):
 
         test_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         test_section.append(self._section_label("Test"))
+        type_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        type_label = Gtk.Label(label="Test type", xalign=0)
+        self._test_type = Gtk.DropDown(
+            model=Gtk.StringList.new(["Latency comparison", "Fingerprint detection"])
+        )
+        type_label.set_mnemonic_widget(self._test_type)
+        type_row.append(type_label)
+        type_row.append(self._test_type)
+        test_section.append(type_row)
+        self._test_stack = Gtk.Stack()
+        latency = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         prompt_label = Gtk.Label(label="Prompt", xalign=0)
         self._prompt_view = Gtk.TextView()
         self._prompt_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
@@ -273,8 +296,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self._prompt_view.get_buffer().set_text(
             "Explain what a GPU is in 3 sentences."
         )
-        test_section.append(prompt_label)
-        test_section.append(prompt_scroll)
+        latency.append(prompt_label)
+        latency.append(prompt_scroll)
 
         runs_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         runs_label = Gtk.Label(label="Runs per model", xalign=0)
@@ -282,8 +305,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._runs_spin.set_value(5)
         runs_row.append(runs_label)
         runs_row.append(self._runs_spin)
-        test_section.append(runs_row)
-        page.append(test_section)
+        latency.append(runs_row)
 
         self._advanced = Gtk.Expander(label="Advanced")
         self._advanced.set_expanded(False)
@@ -315,7 +337,30 @@ class MainWindow(Gtk.ApplicationWindow):
             self._caption("Needed for reported token counts and tokens/s."), 1, 4, 1, 1
         )
         self._advanced.set_child(advanced_grid)
-        page.append(self._advanced)
+        latency.append(self._advanced)
+        self._test_stack.add_named(latency, "latency")
+        fingerprints = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        detection_grid = Gtk.Grid(column_spacing=12, row_spacing=8)
+        self._rounds_spin = Gtk.SpinButton.new_with_range(1, 20, 1)
+        self._rounds_spin.set_value(1)
+        self._detection_timeout_spin = Gtk.SpinButton.new_with_range(5, 600, 5)
+        self._detection_timeout_spin.set_value(120)
+        for index, (title, widget) in enumerate((
+            ("Rounds", self._rounds_spin),
+            ("Timeout (s)", self._detection_timeout_spin),
+        )):
+            label = Gtk.Label(label=title, xalign=0)
+            label.set_mnemonic_widget(widget)
+            detection_grid.attach(label, 0, index, 1, 1)
+            detection_grid.attach(widget, 1, index, 1, 1)
+        fingerprints.append(detection_grid)
+        fingerprints.append(self._caption(
+            "Each round sends three sequential number-generation prompts. "
+            "Timeout applies to each response."
+        ))
+        self._test_stack.add_named(fingerprints, "fingerprints")
+        test_section.append(self._test_stack)
+        page.append(test_section)
 
         action_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self._start_button = Gtk.Button(label="Start test")
@@ -328,6 +373,7 @@ class MainWindow(Gtk.ApplicationWindow):
         action_section.append(self._progress)
         action_section.append(self._run_status)
         page.append(action_section)
+        self._test_type.connect("notify::selected", self._on_test_type_selected)
 
         self._stack.add_titled(scroller, "setup", "Setup")
 
@@ -399,6 +445,182 @@ class MainWindow(Gtk.ApplicationWindow):
         page.append(paned)
 
         self._stack.add_titled(page, "results", "Results")
+
+    def _on_test_type_selected(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
+        detection = self._test_type.get_selected() == 1
+        self._test_stack.set_visible_child_name("fingerprints" if detection else "latency")
+        self._stop_button.set_tooltip_text(
+            "Stop the detector and keep completed models." if detection
+            else "Stop after the current stream chunk."
+        )
+
+    def _build_fingerprints_page(self) -> None:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        page.set_margin_top(12)
+        page.set_margin_bottom(12)
+        page.set_margin_start(12)
+        page.set_margin_end(12)
+        page.append(self._caption(
+            "Rankings are relative to the detector's reference bank, not proof of "
+            "the upstream model's identity. Confidence requires three valid "
+            "samples and a calibrated ranking."
+        ))
+        self._fp_progress = Gtk.ProgressBar()
+        self._fp_status = self._caption("")
+        page.append(self._fp_progress)
+        page.append(self._fp_status)
+        self._fp_empty_label = self._caption(
+            "No fingerprint detection yet — configure a profile and click Start test."
+        )
+        page.append(self._fp_empty_label)
+        header = Gtk.Grid(column_spacing=8)
+        header.set_margin_start(6)
+        header.set_margin_end(6)
+        for column, (title, width) in enumerate((
+            ("Model", 0), ("Rounds", 8), ("Latest candidate", 24), ("Confidence", 18)
+        )):
+            label = Gtk.Label(label=title, xalign=0 if column == 0 else 1)
+            label.set_width_chars(width)
+            label.set_hexpand(column == 0)
+            header.attach(label, column, 0, 1, 1)
+        page.append(header)
+        self._fp_list = Gtk.ListBox()
+        self._fp_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self._fp_list.connect("row-selected", self._on_detection_selected)
+        results_scroll = Gtk.ScrolledWindow()
+        results_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        results_scroll.set_vexpand(True)
+        results_scroll.set_child(self._fp_list)
+        detail = Gtk.TextView()
+        detail.set_editable(False)
+        detail.set_cursor_visible(False)
+        detail.set_monospace(True)
+        detail.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        detail.set_top_margin(8)
+        detail.set_bottom_margin(8)
+        detail.set_left_margin(8)
+        detail.set_right_margin(8)
+        self._fp_detail_buffer = detail.get_buffer()
+        detail_scroll = Gtk.ScrolledWindow()
+        detail_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        detail_scroll.set_vexpand(True)
+        detail_scroll.set_has_frame(True)
+        detail_scroll.set_child(detail)
+        paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        paned.set_position(380)
+        paned.set_vexpand(True)
+        paned.set_start_child(results_scroll)
+        paned.set_end_child(detail_scroll)
+        page.append(paned)
+        self._stack.add_titled(page, "fingerprints", "Fingerprints")
+
+    def _rebuild_fingerprints(self) -> None:
+        previous = self._selected_detection_model
+        child = self._fp_list.get_first_child()
+        while child is not None:
+            next_child = child.get_next_sibling()
+            self._fp_list.remove(child)
+            child = next_child
+        self._detection_rows = {}
+        for result in self._detection_results:
+            row = Gtk.ListBoxRow()
+            row.model_name = result.model
+            grid = Gtk.Grid(column_spacing=8)
+            grid.set_margin_start(6)
+            grid.set_margin_end(6)
+            latest = result.latest_scored_round
+            values = (
+                result.model,
+                f"{result.scored_rounds}/{result.requested_rounds}",
+                latest.candidates[0].display_name if latest else DASH,
+                result.confidence_status,
+            )
+            for column, (value, width) in enumerate(zip(values, (0, 8, 24, 18))):
+                label = Gtk.Label(label=value, xalign=0 if column == 0 else 1)
+                if width:
+                    label.set_width_chars(width)
+                if column in (0, 2):
+                    label.set_ellipsize(Pango.EllipsizeMode.END)
+                    label.set_tooltip_text(value)
+                label.set_hexpand(column == 0)
+                grid.attach(label, column, 0, 1, 1)
+            row.set_child(grid)
+            self._detection_rows[result.model] = row
+            self._fp_list.append(row)
+        self._fp_empty_label.set_visible(not self._detection_rows)
+        if not self._detection_rows:
+            self._selected_detection_model = None
+            self._fp_detail_buffer.set_text("")
+            return
+        target = self._detection_rows.get(previous) if previous else None
+        self._fp_list.select_row(target or next(iter(self._detection_rows.values())))
+
+    def _on_detection_selected(
+        self, _list_box: Gtk.ListBox, row: Gtk.ListBoxRow | None
+    ) -> None:
+        if row is None:
+            return
+        self._selected_detection_model = row.model_name
+        result = next(item for item in self._detection_results if item.model == row.model_name)
+        lines = [
+            f"Model: {result.model}",
+            f"Reference bank: {result.bank_models if result.bank_models is not None else DASH} "
+            "models. Ranking is relative; it is not proof of the upstream model's identity.",
+        ]
+        if result.error:
+            lines.append(f"Error: {result.error}")
+        if result.cancelled:
+            lines.append("Detection was cancelled; completed rounds are retained.")
+        for round_result in result.rounds:
+            lines.extend((
+                "",
+                f"Round {round_result.index}: {round_result.label} "
+                f"({round_result.used_outputs}/{round_result.sample_count} valid samples)",
+                round_result.reason,
+            ))
+            for rank, candidate in enumerate(round_result.candidates, 1):
+                value = (f"{candidate.probability:.1%}" if candidate.probability is not None
+                         else f"score {candidate.score:.3f}")
+                lines.append(
+                    f"{rank}. {candidate.display_name} ({candidate.family_name}) — {value}"
+                )
+            if round_result.error:
+                lines.append(f"Error: {round_result.error}")
+            for index, error in round_result.sample_errors:
+                lines.append(f"Sample {index}: {error}")
+        if not result.rounds:
+            lines.append("No rounds were returned.")
+        self._fp_detail_buffer.set_text("\n".join(lines))
+
+    def _handle_detection_progress(self, progress: DetectionProgress) -> None:
+        self._fp_progress.set_fraction(
+            progress.completed / progress.total if progress.total else 0.0
+        )
+        if progress.kind == "model_started":
+            self._fp_status.set_text(
+                f"{progress.model}: detecting {progress.rounds} round(s)…"
+            )
+        elif progress.kind == "model_finished":
+            result = progress.result
+            if result is not None:
+                self._detection_results.append(result)
+                self._rebuild_fingerprints()
+                detail = (result.error or ("Stopped." if result.cancelled else
+                          f"{result.scored_rounds}/{result.requested_rounds} rounds scored."))
+                self._fp_status.set_text(f"{result.model}: {detail}")
+        elif progress.kind == "queue_done":
+            self._queue_active = False
+            self._fingerprint_session = None
+            self._update_controls()
+            if progress.reason == "auth":
+                message = "Stopped: authentication/authorization error."
+            elif progress.reason == "stopped":
+                message = "Stopped."
+            elif progress.reason == "error":
+                message = f"Detection failed: {progress.message}."
+            else:
+                message = f"Finished: {progress.completed} models."
+            self._fp_status.set_text(message)
 
     def _install_focus_commits(self) -> None:
         for widget in (self._name_entry, self._base_entry, self._key_entry):
@@ -748,6 +970,9 @@ class MainWindow(Gtk.ApplicationWindow):
             self._run_status.set_text("Select at least one model.")
             self._models_list.grab_focus()
             return
+        if self._test_type.get_selected() == 1:
+            self._start_detection(base_url.rstrip("/"), models)
+            return
         buffer = self._prompt_view.get_buffer()
         prompt = buffer.get_text(
             buffer.get_start_iter(), buffer.get_end_iter(), True
@@ -782,6 +1007,38 @@ class MainWindow(Gtk.ApplicationWindow):
             daemon=True,
         ).start()
 
+    def _start_detection(self, base_url: str, models: list[str]) -> None:
+        api_key = self._effective_key()
+        if not api_key:
+            self._run_status.set_text(
+                "Fingerprint detection requires an API key. "
+                "Enter one or use a profile with a stored key."
+            )
+            self._key_entry.grab_focus()
+            return
+        problem = detector_problem()
+        if problem:
+            self._run_status.set_text(problem)
+            return
+        self._detection_results = []
+        self._selected_detection_model = None
+        self._fp_detail_buffer.set_text("")
+        self._fp_progress.set_fraction(0.0)
+        self._fp_status.set_text("Starting…")
+        self._queue_active = True
+        self._stack.set_visible_child_name("fingerprints")
+        self._rebuild_fingerprints()
+        config = DetectionConfig(
+            rounds=self._rounds_spin.get_value_as_int(),
+            timeout_s=self._detection_timeout_spin.get_value_as_int(),
+        )
+        self._fingerprint_session = FingerprintSession(
+            models, base_url, api_key, config,
+            lambda progress: self._events.put(("detection_progress", progress)),
+        )
+        self._update_controls()
+        self._fingerprint_session.start()
+
     def _run_worker(
         self,
         models: list[str],
@@ -807,9 +1064,13 @@ class MainWindow(Gtk.ApplicationWindow):
             self._events.put(("queue_exit", None))
 
     def _on_stop(self, _button: Gtk.Button) -> None:
-        self._stop_event.set()
+        if self._fingerprint_session is not None:
+            self._fingerprint_session.stop()
+            self._fp_status.set_text("Stopping…")
+        else:
+            self._stop_event.set()
+            self._run_status.set_text("Stopping after the current chunk…")
         self._stop_button.set_sensitive(False)
-        self._run_status.set_text("Stopping after the current chunk…")
 
     def _make_result_row(self, summary: ModelSummary) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow()
@@ -1016,6 +1277,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 self._handle_models_error(payload)
             elif kind == "progress":
                 self._handle_progress(payload)
+            elif kind == "detection_progress":
+                self._handle_detection_progress(payload)
             elif kind == "queue_error":
                 self._handle_queue_error(payload)
             elif kind == "queue_exit":
@@ -1027,6 +1290,8 @@ class MainWindow(Gtk.ApplicationWindow):
         if not self._commit_current_profile():
             return True
         self._stop_event.set()
+        if self._fingerprint_session is not None:
+            self._fingerprint_session.stop()
         return False
 
     def _update_controls(self) -> None:
@@ -1048,6 +1313,9 @@ class MainWindow(Gtk.ApplicationWindow):
             self._stall_spin,
             self._duration_spin,
             self._usage_check,
+            self._test_type,
+            self._rounds_spin,
+            self._detection_timeout_spin,
         ):
             widget.set_sensitive(not busy)
         for checkbox in self._model_checkboxes:
@@ -1058,4 +1326,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self._start_button.set_sensitive(
             self._keys_loaded and not self._fetching and not busy
         )
-        self._stop_button.set_sensitive(busy and not self._stop_event.is_set())
+        stopping = (self._fingerprint_session.stopping if self._fingerprint_session
+                    else self._stop_event.is_set())
+        self._stop_button.set_sensitive(busy and not stopping)

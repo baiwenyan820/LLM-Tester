@@ -1,0 +1,101 @@
+# LLM Model Tester
+
+The language of comparing the streaming responsiveness of chat models exposed by OpenAI-compatible endpoints, together with the separate fingerprint detection workflow. A comparison measures responsiveness, not answer quality or parallel-load capacity.
+
+## Language
+
+### Connections and models
+
+**Endpoint**:
+An API location offering model discovery and streaming chat responses; it may be local or remote.
+_Avoid_: Provider (when referring to the API location rather than its operator)
+
+**Endpoint profile**:
+A named connection choice identifying an endpoint, with an optional associated API key. Two profiles may refer to the same endpoint without being the same profile.
+_Avoid_: Account, provider, model configuration
+
+**Model**:
+A chat model identified by the model ID advertised by the selected endpoint. The same ID at another endpoint does not establish that it is the same model offering.
+_Avoid_: Endpoint, profile
+
+### Comparisons and results
+
+**Comparison**:
+A sequential set of runs across selected models at one endpoint, sharing a prompt, token limit, repeat count, and measurement settings. Each repetition visits every selected model before the next repetition begins.
+_Avoid_: Run (for the whole comparison), quality evaluation, load test
+
+**Run**:
+One measured streaming chat request to one model within a comparison. Repeating a request creates another run even when the model and prompt are unchanged.
+_Avoid_: Comparison, session
+
+**Run result**:
+The outcome of an attempted run, including available measurements, content, reasoning, and error information. A result may be successful, failed, or cancelled; success describes the measurement outcome, not the quality of the answer.
+_Avoid_: Score, successful response (for results in general)
+
+**Model summary**:
+A per-model view of a comparison showing attempted and successful run counts, with median measurements from successful runs. Each median excludes missing values, and an unavailable measurement is not zero.
+_Avoid_: Average (when referring to these medians), quality score
+
+**Content**:
+The model's streamed answer text, distinct from any separately reported reasoning text.
+_Avoid_: Reasoning, complete response (when referring only to answer text)
+
+**Reasoning**:
+Text explicitly reported by the endpoint as reasoning, separate from answer content. It is observed output, not evidence of access to the model's complete internal thought process.
+_Avoid_: Content, internal thoughts
+
+### Responsiveness measurements
+
+**First-byte latency**:
+Elapsed time from the start of a run's request to receipt of the first non-empty response-body bytes. Those bytes need not contain answer or reasoning text.
+_Avoid_: Time to first text, time to first token
+
+**Time to first text (TTFT)**:
+Elapsed time from the start of a run's request to the first non-empty content or reasoning text. Reasoning arriving before answer content therefore determines TTFT.
+_Avoid_: Time to first token, time to first answer
+
+**Total duration**:
+Elapsed time from the start of a run's request until measurement ends, including the initial wait and streaming period. Failed and cancelled runs also have a total duration.
+_Avoid_: Generation time, decode duration
+
+**Completion token count**:
+The endpoint-reported number of completion tokens for a run, when available. It is not a locally inferred count of words, text events, or response chunks.
+_Avoid_: Word count, chunk count
+
+**Token throughput**:
+Completion token count divided by total duration, expressed as tokens per second. It is unavailable when the endpoint does not report a completion token count.
+_Avoid_: Decode throughput, stream-event rate
+
+**Decode throughput**:
+Completion token count divided by the time from first text until measurement ends, expressed as tokens per second. It is unavailable without a completion token count, first-text measurement, and positive interval.
+_Avoid_: Token throughput, exact token-generation rate
+
+**Stream gap**:
+The observed interval between consecutive text-bearing events, whether they contain content or reasoning. A stream gap is not an interval between individual tokens.
+_Avoid_: Token latency, inter-token gap
+
+**Stream-gap statistics**:
+The median (p50), 95th percentile (p95), and maximum stream gap within a run; no gaps means these statistics are unavailable. A model summary's gap p95 is the median of successful runs' individual p95 values, not a percentile pooled across runs.
+_Avoid_: Token timing statistics, pooled gap p95 (for the model summary)
+
+### Fingerprint detection
+
+**Fingerprint detection**:
+A separate workflow that asks the selected endpoint to generate number sequences and ranks the observed outputs against a fixed detector reference bank. Fingerprint detection is not a Comparison and does not measure streaming responsiveness.
+_Avoid_: Comparison, model verification, identity proof
+
+**Detection round**:
+One group of three sequential number-generation prompts sent by the detector and scored together. A model's detection may contain several rounds; progress and reports arrive per model, not per round.
+_Avoid_: Run, comparison repetition
+
+**Detector candidate**:
+An entry in a scored round's returned ranking, carrying a bank model identifier, display name, family name, score, and optional probability. A candidate is not the selected endpoint model, and its presence does not establish that the endpoint serves that model.
+_Avoid_: Model, endpoint profile
+
+**Confidence**:
+The calibrated closed-set probability of the top detector candidate within the reference bank. It is shown only when three valid samples produced a calibrated ranking, and it is not a general probability that the upstream model's identity is known.
+_Avoid_: Accuracy, identity proof
+
+**Reference bank**:
+The fixed set of model outputs the detector ranks against. A ranking is relative to this bank; a missing family or low score is not proof that the endpoint is not that family.
+_Avoid_: Ground truth, model registry

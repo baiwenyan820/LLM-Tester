@@ -1,0 +1,7 @@
+{
+  "name": "llm-model-tester",
+  "private": true,
+  "dependencies": {
+    "lmfpd": "0.0.1796327400986"
+  }
+}
