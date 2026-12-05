@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -27,6 +27,14 @@ from llm_model_tester.profiles import (
     save_profiles,
     validate_base_url,
 )
+from llm_model_tester.reasoning import (
+    ReasoningDeclaration,
+    ReasoningEligibility,
+    endpoint_scope,
+    lookup_reasoning_declaration,
+    resolve_reasoning_target,
+)
+from llm_model_tester.api import DiscoveredModel
 
 
 class ProfileFileTests(unittest.TestCase):
@@ -345,6 +353,114 @@ class LastConfigTests(unittest.TestCase):
 
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual([entry.name for entry in path.parent.iterdir()], [path.name])
+
+    def test_reasoning_round_trip_scope_and_permissions(self) -> None:
+        declaration = ReasoningDeclaration(
+            "profile-a", endpoint_scope("https://example.test/v1"), CHAT_COMPLETIONS,
+            "model-a", "Provider documentation says off is supported",
+            '{"reasoning":{"effort":"none"}}', '{"reasoning":{"effort":"high"}}',
+        )
+        config = LastConfig(
+            test_type="reasoning", reasoning_max_tokens=8192, reasoning_timeout_s=180,
+            reasoning_declarations=(declaration,),
+        )
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            save_config(config, path)
+            self.assertEqual(load_config(path), config)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["version"], 1)
+            self.assertEqual(saved["reasoning_declarations"], [asdict(declaration)])
+            self.assertNotIn("https://example.test", path.read_text())
+            self.assertNotIn("results", saved)
+
+    def test_reasoning_limits_fall_back_independently(self) -> None:
+        for value in (None, True, "100", 1.5, -1, 0, 32769):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as root:
+                path = self._path(root)
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps({"reasoning_max_tokens": value, "reasoning_timeout_s": 600}))
+                loaded = load_config(path)
+                self.assertEqual(loaded.reasoning_max_tokens, 4096)
+                self.assertEqual(loaded.reasoning_timeout_s, 600)
+        for value in (None, False, "120", 1.5, -1, 4, 601):
+            with self.subTest(timeout=value), tempfile.TemporaryDirectory() as root:
+                path = self._path(root)
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps({"reasoning_max_tokens": 1, "reasoning_timeout_s": value}))
+                loaded = load_config(path)
+                self.assertEqual(loaded.reasoning_max_tokens, 1)
+                self.assertEqual(loaded.reasoning_timeout_s, 120)
+
+    def test_invalid_reasoning_entries_remain_visible_without_granting_eligibility(self) -> None:
+        declaration = ReasoningDeclaration(
+            "profile-a", endpoint_scope("https://example.test/v1"), CHAT_COMPLETIONS,
+            "model-a", "A sourced claim", '{"reasoning":{"effort":"low"}}',
+            '{"reasoning":{"effort":"high"}}',
+        )
+        entry = asdict(declaration)
+        bad_types = dict(entry, model="bad-types", source_note=7)
+        malformed_scope = dict(entry, endpoint_scope="not-a-digest")
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"reasoning_declarations": [entry, bad_types, malformed_scope, None]}))
+            loaded = load_config(path).reasoning_declarations
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(loaded[0], declaration)
+            self.assertEqual((loaded[1].source_note, loaded[1].off_json, loaded[1].on_json), ("", "", ""))
+            for item in loaded:
+                result = resolve_reasoning_target(DiscoveredModel(item.model), item, protocol=CHAT_COMPLETIONS)
+                self.assertIsNone(result.target)
+                self.assertEqual(result.status, "invalid")
+
+    def test_duplicate_declarations_collapse_or_conflict_only_in_exact_scope(self) -> None:
+        declaration = ReasoningDeclaration(
+            "profile-a", endpoint_scope("https://example.test/v1"), CHAT_COMPLETIONS,
+            "model-a", "A sourced claim", '{"enable_thinking":false}', '{"enable_thinking":true}',
+        )
+        different = replace(declaration, source_note="Another claim")
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            save_config(LastConfig(reasoning_declarations=(declaration, declaration, different)), path)
+            loaded = load_config(path).reasoning_declarations
+            self.assertEqual(loaded, (declaration, different))
+            scope = {name: getattr(declaration, name) for name in ("profile_id", "endpoint_scope", "protocol", "model")}
+            result = lookup_reasoning_declaration(loaded, **scope)
+            self.assertIsInstance(result, ReasoningEligibility)
+            self.assertEqual(result.status, "conflict")
+            for field, value in (("profile_id", "profile-b"), ("endpoint_scope", endpoint_scope("https://other.test/v1")), ("protocol", RESPONSES), ("model", "model-b")):
+                with self.subTest(field=field):
+                    self.assertIsNone(lookup_reasoning_declaration(loaded, **dict(scope, **{field: value})))
+            self.assertEqual(lookup_reasoning_declaration((declaration,), **scope), declaration)
+
+    def test_reasoning_save_failure_keeps_prior_bytes_and_other_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            config = LastConfig(prompt="Keep speed prompt", reasoning_max_tokens=4096)
+            save_config(config, path)
+            before = path.read_bytes()
+            with mock.patch.object(profiles_module.os, "replace", side_effect=OSError("disk unavailable")):
+                with self.assertRaisesRegex(OSError, "disk unavailable"):
+                    save_config(replace(config, reasoning_max_tokens=1), path)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(load_config(path), config)
+
+    def test_valid_controls_are_canonicalized_and_old_defaults_preserved(self) -> None:
+        declaration = ReasoningDeclaration(
+            "profile-a", endpoint_scope("https://example.test/v1/"), CHAT_COMPLETIONS,
+            "model-a", "", ' { "enable_thinking" : false } ', ' { "enable_thinking" : true } ',
+        )
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            save_config(LastConfig(reasoning_declarations=(declaration,)), path)
+            loaded = load_config(path)
+            self.assertEqual(loaded.reasoning_max_tokens, 4096)
+            self.assertEqual(loaded.reasoning_timeout_s, 120)
+            self.assertEqual(loaded.reasoning_declarations[0].off_json, '{"enable_thinking":false}')
+            self.assertEqual(loaded.reasoning_declarations[0].on_json, '{"enable_thinking":true}')
 
 
 class ValidateBaseUrlTests(unittest.TestCase):

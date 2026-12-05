@@ -1,6 +1,6 @@
 # LLM Model Tester
 
-The language of comparing the streaming responsiveness of chat models exposed by OpenAI-compatible endpoints, together with the separate fingerprint detection workflow. A comparison measures responsiveness, not answer quality or parallel-load capacity.
+The language of comparing the streaming responsiveness of chat models exposed by OpenAI-compatible endpoints, together with the separate fingerprint detection and reasoning-control check workflows. A comparison measures responsiveness, not answer quality or parallel-load capacity.
 
 ## Language
 
@@ -41,7 +41,7 @@ The selected endpoint profile and test settings restored when the application re
 _Avoid_: Session, saved results
 
 **Original test settings**:
-The endpoint profile, models, and measurement or detection inputs associated with a result set, fixed when that test starts. They are distinct from the editable last configuration, contain no API key, and last only for the current session.
+The endpoint profile, models, and measurement, detection, or reasoning-control inputs associated with a result set, fixed when that test starts. They are distinct from the editable last configuration, contain no API key, and last only for the current session.
 _Avoid_: Last configuration, saved results
 
 **Run**:
@@ -63,6 +63,36 @@ _Avoid_: Reasoning, complete response (when referring only to answer text)
 **Reasoning**:
 Text explicitly reported by the endpoint as reasoning, separate from answer content. It is observed output, not evidence of access to the model's complete internal thought process.
 _Avoid_: Content, internal thoughts
+
+### Reasoning controls
+
+**Reasoning-control check**:
+A separate workflow checking an endpoint model's advertised off/on controls, not a speed Comparison or Fingerprint detection.
+_Avoid_: Reasoning compliance proof, model-quality benchmark
+
+**Reasoning off**:
+An explicit request to disable reasoning; low/minimal effort is not off.
+_Avoid_: Low effort, hidden reasoning
+
+**Reasoning effort**:
+A positive requested amount of reasoning; a positive setting does not itself prove reasoning occurred.
+_Avoid_: Observed reasoning, reasoning off
+
+**Advertised capability**:
+A claim tied to a particular endpoint model and protocol, separate from observed behavior.
+_Avoid_: Verified capability, model-family inference
+
+**Observed reasoning**:
+Reasoning-specific response evidence, distinct from answer text and from the request's selected effort.
+_Avoid_: Internal thoughts, requested effort
+
+**Reasoning-token count**:
+The endpoint-reported number of tokens used for reasoning in one response. An omitted count is unavailable, not zero.
+_Avoid_: Completion token count, locally estimated reasoning
+
+**Inconclusive**:
+Insufficient or incomplete evidence, never a synonym for unsupported.
+_Avoid_: Unsupported, off observed
 
 ### Responsiveness measurements
 
@@ -141,5 +171,5 @@ The terminal status of a selected endpoint model's requested work: `Finished`, `
 _Avoid_: Evidence status, confidence, identity result
 
 **Queue history**:
-The per-model record of execution outcomes and completion details retained after a comparison or detection queue reaches a terminal state. It remains available for reviewing errors, stops, and unrun models without duplicating the result table's evidence or measurements.
+The per-model record of execution outcomes and completion details retained after a comparison, detection, or reasoning-control queue reaches a terminal state. It remains available for reviewing errors, stops, and unrun models without duplicating the result table's evidence or measurements.
 _Avoid_: Evidence result, model verification

@@ -8,13 +8,14 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from .api import CHAT_COMPLETIONS, PROTOCOLS
+from .reasoning import ReasoningDeclaration, validate_reasoning_controls
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "llm-model-tester"
 PROFILES_PATH = CONFIG_DIR / "profiles.json"
@@ -46,6 +47,9 @@ class LastConfig:
     rounds: int = 1
     detection_timeout_s: int = 120
     selected_models: tuple[str, ...] = ()
+    reasoning_max_tokens: int = 4096
+    reasoning_timeout_s: int = 120
+    reasoning_declarations: tuple[ReasoningDeclaration, ...] = ()
 
 
 def new_profile(name: str = "New profile", base_url: str = "") -> Profile:
@@ -129,7 +133,37 @@ def save_profiles(profiles: list[Profile], path: Path = PROFILES_PATH) -> None:
         raise
 
 
-_CONFIG_TEST_TYPES = {"latency", "fingerprints"}
+_CONFIG_TEST_TYPES = {"latency", "fingerprints", "reasoning"}
+
+
+def _parse_reasoning_declarations(value: object) -> tuple[ReasoningDeclaration, ...]:
+    if not isinstance(value, list):
+        return ()
+    declarations: list[ReasoningDeclaration] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        scope = tuple(entry.get(name) for name in ("profile_id", "endpoint_scope", "protocol", "model"))
+        if not all(isinstance(field, str) and field.strip() for field in scope):
+            continue
+        profile_id, endpoint_scope, protocol, model = scope
+        if protocol not in PROTOCOLS or len(endpoint_scope) != 64 or any(
+            char not in "0123456789abcdef" for char in endpoint_scope
+        ):
+            continue
+        source_note, off_json, on_json = (entry.get(name) for name in ("source_note", "off_json", "on_json"))
+        if not all(isinstance(field, str) for field in (source_note, off_json, on_json)):
+            source_note = off_json = on_json = ""
+        else:
+            try:
+                off_json, on_json = validate_reasoning_controls(off_json, on_json, protocol=protocol)
+            except ValueError:
+                # Keep invalid saved controls visible instead of enabling automatic defaults.
+                pass
+        declaration = ReasoningDeclaration(profile_id, endpoint_scope, protocol, model, source_note, off_json, on_json)
+        if declaration not in declarations:
+            declarations.append(declaration)
+    return tuple(declarations)
 
 
 def load_config(path: Path | None = None) -> LastConfig:
@@ -150,6 +184,10 @@ def load_config(path: Path | None = None) -> LastConfig:
         value = data.get(name, getattr(defaults, name))
         return value if type(value) is int else getattr(defaults, name)
 
+    def bounded_integer(name: str, minimum: int, maximum: int) -> int:
+        value = integer(name)
+        return value if minimum <= value <= maximum else getattr(defaults, name)
+
     test_type = text("test_type")
     request_usage = data.get("request_usage", defaults.request_usage)
     models = data.get("selected_models", defaults.selected_models)
@@ -164,6 +202,9 @@ def load_config(path: Path | None = None) -> LastConfig:
         test_type=test_type if test_type in _CONFIG_TEST_TYPES else defaults.test_type,
         rounds=integer("rounds"),
         detection_timeout_s=integer("detection_timeout_s"),
+        reasoning_max_tokens=bounded_integer("reasoning_max_tokens", 1, 32768),
+        reasoning_timeout_s=bounded_integer("reasoning_timeout_s", 5, 600),
+        reasoning_declarations=_parse_reasoning_declarations(data.get("reasoning_declarations")),
         selected_models=(
             tuple(models)
             if isinstance(models, list) and all(isinstance(item, str) for item in models)
@@ -188,6 +229,9 @@ def save_config(config: LastConfig, path: Path | None = None) -> None:
         "rounds": config.rounds,
         "detection_timeout_s": config.detection_timeout_s,
         "selected_models": list(config.selected_models),
+        "reasoning_max_tokens": config.reasoning_max_tokens,
+        "reasoning_timeout_s": config.reasoning_timeout_s,
+        "reasoning_declarations": [asdict(declaration) for declaration in config.reasoning_declarations],
     }
     tmp_name: str | None = None
     try:

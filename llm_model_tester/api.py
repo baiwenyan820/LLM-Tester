@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import httpx
@@ -18,6 +18,12 @@ RESPONSES_PATH = "/responses"
 
 class ApiError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class DiscoveredModel:
+    id: str
+    reasoning_claims: tuple[str, ...] = ()
 
 
 @dataclass
@@ -38,6 +44,10 @@ class StreamResult:
     finish_reason: str | None
     http_status: int | None
     error: str | None
+    reasoning_tokens: int | None = None
+    reasoning_signals: tuple[str, ...] = ()
+    stream_complete: bool = False
+    refused: bool = False
 
 
 def endpoint(base_url: str, path: str) -> str:
@@ -46,7 +56,7 @@ def endpoint(base_url: str, path: str) -> str:
 
 def fetch_models(
     client: httpx.Client, base_url: str, api_key: str, timeout: float = 30.0
-) -> list[str]:
+) -> list[DiscoveredModel]:
     headers = {"Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -64,12 +74,34 @@ def fetch_models(
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, list):
         raise ApiError("Invalid models response.")
-    ids = [
-        item["id"]
-        for item in data
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
-    ]
-    return sorted(set(ids))
+    claims: dict[str, set[str]] = {}
+    for item in data:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        model_claims = claims.setdefault(item["id"], set())
+        metadata = item.get("reasoning")
+        if not isinstance(metadata, dict):
+            continue
+        claim: dict[str, object] = {}
+        for key in ("supported_efforts", "default_effort", "default_enabled", "mandatory"):
+            if key not in metadata:
+                continue
+            value = metadata[key]
+            if key == "supported_efforts":
+                valid = value is None or (
+                    isinstance(value, list) and all(isinstance(effort, str) for effort in value)
+                )
+            elif key == "default_effort":
+                valid = isinstance(value, str)
+            else:
+                valid = type(value) is bool
+            if valid:
+                claim[key] = value
+            else:
+                claim["invalid"] = True
+        if claim:
+            model_claims.add(json.dumps(claim, sort_keys=True, separators=(",", ":")))
+    return [DiscoveredModel(model, tuple(sorted(claims[model]))) for model in sorted(claims)]
 
 
 class SSEDecoder:
@@ -129,6 +161,10 @@ def _build_result(
     finish_reason: str | None,
     http_status: int | None,
     error: str | None,
+    reasoning_tokens: int | None = None,
+    reasoning_signals: tuple[str, ...] = (),
+    stream_complete: bool = False,
+    refused: bool = False,
 ) -> StreamResult:
     total_ms = (time.monotonic() - t0) * 1000
     tps = tokens / (total_ms / 1000) if tokens is not None and total_ms > 0 else None
@@ -154,6 +190,10 @@ def _build_result(
         finish_reason=finish_reason,
         http_status=http_status,
         error=error,
+        reasoning_tokens=reasoning_tokens,
+        reasoning_signals=reasoning_signals,
+        stream_complete=stream_complete,
+        refused=refused,
     )
 
 
@@ -178,7 +218,11 @@ def measure_stream(
     max_duration_s: float,
     should_stop: Callable[[], bool] = lambda: False,
     protocol: str = CHAT_COMPLETIONS,
+    reasoning_fields: Mapping[str, object] | None = None,
 ) -> StreamResult:
+    allowed = {"reasoning", "reasoning_effort", "thinking", "enable_thinking", "chat_template_kwargs"}
+    if reasoning_fields and not set(reasoning_fields).issubset(allowed):
+        raise ValueError("Only reasoning-related request fields are allowed.")
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
@@ -199,11 +243,13 @@ def measure_stream(
         body = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
+            "max_completion_tokens" if reasoning_fields else "max_tokens": max_tokens,
             "stream": True,
-            "max_tokens": max_tokens,
         }
         if request_usage:
             body["stream_options"] = {"include_usage": True}
+    if reasoning_fields:
+        body.update(reasoning_fields)
 
     t0 = time.monotonic()
     status = "error"
@@ -227,6 +273,46 @@ def measure_stream(
         if previous_text_time is not None:
             gaps_ms.append((now - previous_text_time) * 1000)
         previous_text_time = now
+    reasoning_tokens: int | None = None
+    reasoning_signals: list[str] = []
+    stream_complete = False
+    refused = False
+
+    def nonblank(value: object) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
+    def signal(source: str) -> None:
+        if source not in reasoning_signals:
+            reasoning_signals.append(source)
+
+    def note_reasoning_usage(usage: object, details_key: str) -> None:
+        nonlocal reasoning_tokens
+        if not isinstance(usage, dict):
+            return
+        details = usage.get(details_key)
+        value = details.get("reasoning_tokens") if isinstance(details, dict) else None
+        if type(value) is int and value >= 0:
+            reasoning_tokens = value if reasoning_tokens is None else max(reasoning_tokens, value)
+
+    def note_response_item(item: object) -> None:
+        nonlocal refused
+        if not isinstance(item, dict):
+            return
+        for key in ("content", "summary"):
+            parts = item.get(key)
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "refusal" and nonblank(part.get("refusal")):
+                    refused = True
+                if item.get("type") == "reasoning" and nonblank(part.get("text")):
+                    signal("response.reasoning." + key)
+        if item.get("type") == "reasoning":
+            for key in ("signature", "encrypted_content"):
+                if nonblank(item.get(key)):
+                    signal("response.reasoning." + key)
 
     try:
         with client.stream(
@@ -269,6 +355,8 @@ def measure_stream(
                     break
                 for payload in decoder.feed(chunk):
                     if payload == "[DONE]":
+                        if protocol == CHAT_COMPLETIONS:
+                            stream_complete = True
                         done = True
                         break
                     try:
@@ -283,6 +371,16 @@ def measure_stream(
                         response = obj.get("response")
                         if not isinstance(response, dict):
                             response = {}
+                        note_reasoning_usage(response.get("usage"), "output_tokens_details")
+                        output = response.get("output")
+                        if isinstance(output, list):
+                            for item in output:
+                                note_response_item(item)
+                        if event_type in ("response.output_item.added", "response.output_item.done"):
+                            note_response_item(obj.get("item"))
+                        if event_type in ("response.refusal.delta", "response.refusal.done"):
+                            if nonblank(obj.get("delta")) or nonblank(obj.get("refusal")):
+                                refused = True
                         if event_type == "response.output_text.delta":
                             text = obj.get("delta")
                             if isinstance(text, str) and text:
@@ -296,9 +394,12 @@ def measure_stream(
                             if isinstance(thought, str) and thought:
                                 reasoning.append(thought)
                                 note_text(now)
+                                if nonblank(thought):
+                                    signal(event_type)
                         elif event_type in ("response.completed", "response.incomplete"):
                             if event_type == "response.completed":
                                 finish_reason = "stop"
+                                stream_complete = True
                             else:
                                 details = response.get("incomplete_details")
                                 reason = (
@@ -337,6 +438,7 @@ def measure_stream(
                             break
                         continue
                     usage = obj.get("usage")
+                    note_reasoning_usage(usage, "completion_tokens_details")
                     if isinstance(usage, dict):
                         has_usage = True
                         completion_tokens = usage.get("completion_tokens")
@@ -354,6 +456,22 @@ def measure_stream(
                     delta = choice.get("delta")
                     if not isinstance(delta, dict):
                         continue
+                    if nonblank(delta.get("refusal")):
+                        refused = True
+                    details = delta.get("reasoning_details")
+                    if isinstance(details, list):
+                        for detail in details:
+                            if not isinstance(detail, dict):
+                                continue
+                            kind = detail.get("type")
+                            if kind == "reasoning.text" and (
+                                nonblank(detail.get("text")) or nonblank(detail.get("signature"))
+                            ):
+                                signal(kind)
+                            elif kind == "reasoning.summary" and nonblank(detail.get("summary")):
+                                signal(kind)
+                            elif kind == "reasoning.encrypted" and nonblank(detail.get("data")):
+                                signal(kind)
                     event_text = False
                     text = delta.get("content")
                     if isinstance(text, str) and text:
@@ -364,6 +482,8 @@ def measure_stream(
                         if isinstance(thought, str) and thought:
                             reasoning.append(thought)
                             event_text = True
+                            if nonblank(thought):
+                                signal(key)
                     if event_text:
                         note_text(now)
                 if done:
@@ -371,7 +491,7 @@ def measure_stream(
         if status == "error" and error is None:
             if parsed_events == 0:
                 error = "Empty or invalid response stream."
-            elif not (content or reasoning or finish_reason is not None or has_usage):
+            elif not (content or reasoning or reasoning_signals or refused or finish_reason is not None or has_usage or reasoning_tokens is not None):
                 error = "Empty response stream."
             else:
                 status = "ok"
@@ -396,4 +516,8 @@ def measure_stream(
         finish_reason=finish_reason,
         http_status=http_status,
         error=error,
+        reasoning_tokens=reasoning_tokens,
+        reasoning_signals=tuple(reasoning_signals),
+        stream_complete=stream_complete,
+        refused=refused,
     )

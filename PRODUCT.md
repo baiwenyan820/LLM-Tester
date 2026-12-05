@@ -16,7 +16,7 @@ Their primary job is to investigate which model an endpoint might serve using fi
 
 ## Product Purpose
 
-LLM Model Tester helps users run fingerprint detection against selected endpoint models and understand the returned evidence and its limits. It also compares models' streaming responsiveness using repeatable requests.
+LLM Model Tester helps users run fingerprint detection against selected endpoint models and understand the returned evidence and its limits. It also compares models' streaming responsiveness using repeatable requests and checks advertised reasoning-off/on controls as a separate workflow.
 
 Success means a beginner can choose models, start the intended test, recognize progress or failure, and understand what the result does and does not establish without needing power-user knowledge.
 
@@ -24,15 +24,20 @@ Success means a beginner can choose models, start the intended test, recognize p
 
 Users receive a connection address and key, create or select an endpoint profile, load available models, select models, and start a test. They inspect progress and results and can stop an active test.
 
-Fingerprint detection and latency comparison are separate workflows. Existing workflow details live in `memory-bank/productContext.md`; domain meanings and measurement definitions live in `GLOSSARY.md`. Existing technical constraints, persistence behavior, and commands live in `memory-bank/techContext.md` rather than being duplicated here.
+Fingerprint detection, latency comparison, and reasoning-control checks are separate workflows. Existing workflow details live in `memory-bank/productContext.md`; domain meanings and measurement definitions live in `GLOSSARY.md`. Existing technical constraints, persistence behavior, and commands live in `memory-bank/techContext.md` rather than being duplicated here.
 
 ## Capabilities and Constraints
 
-- Keep both fingerprint detection and latency comparison; prioritize fingerprint detection in future beginner-facing UX decisions.
+- Keep fingerprint detection, latency comparison, and reasoning-control checks; prioritize fingerprint detection in future beginner-facing UX decisions.
 - Preserve credential handling and session-only results. Restoring the last configuration must not be presented as restoring previous results.
 - A fingerprint ranking is evidence relative to a fixed reference bank, not proof of the upstream model's identity. Confidence must not be described as certainty or general accuracy.
 - Response-speed measurements are not answer-quality scores. Missing measurements are unavailable, not zero.
 - Preserve the native desktop workflow; initialization does not authorize replacing the stack, changing detector behavior, or removing existing functionality.
+- Reasoning checks send requests only to models explicitly advertised as supporting off, through endpoint metadata or a user-entered source note. A model name is not capability evidence; conflicting or invalid claims cannot be overridden.
+- Make exact off/on controls visible with guided presets and validated Advanced JSON. Low/minimal is on; excluding or hiding reasoning is not off. Each eligible model receives three fixed prompts in both directions, up to six sequential requests, with independent output-token and response-time limits.
+- Report off and on findings separately. Positive reasoning evidence survives incomplete work; negative findings require three complete explicit zero-token responses with answers and no reasoning evidence. Missing usage is Inconclusive, not zero. No response proves hidden internal state, and an accepted request is not proof the control was honored.
+- Rejecting a request with HTTP 400/422 skips that direction's remaining probes while other work continues. Authentication failure stops the queue; completed and partial evidence remains available.
+- Saved declarations and controls apply only to the exact profile, endpoint, protocol, and model. ID-only discovery needs a sourced declaration. Preserve session-only results and immutable original claims/settings.
 
 ## Product Principles
 

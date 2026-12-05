@@ -1,0 +1,401 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+
+import httpx
+
+from .api import CHAT_COMPLETIONS, PROTOCOLS, RESPONSES, DiscoveredModel, StreamResult, measure_stream
+
+POSITIVE_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+PROMPT_SUITE = "reasoning-controls-v1"
+PROMPTS: tuple[str, ...] = (
+    "Compute 739 * 863 + 587 * 419 - 268 * 347. Return only the integer.",
+    "Five people A, B, C, D, and E occupy seats 1 through 5, one per seat. A is left of C. B is immediately right of D. E is not in an end seat. C is in seat 5. D is not in seat 1. List every valid left-to-right ordering, one per line, and nothing else.",
+    "Find the minimum-cost path from S to T in this directed graph: S->A costs 4; S->B costs 2; B->A costs 1; A->C costs 5; B->C costs 8; B->D costs 10; C->D costs 2; D->T costs 3; C->T costs 6; A->T costs 15. Return only the total cost and the path.",
+)
+REJECTION_SKIP_REASON = "Advertised request rejected earlier in this direction"
+
+
+@dataclass(frozen=True)
+class ReasoningDeclaration:
+    profile_id: str
+    endpoint_scope: str
+    protocol: str
+    model: str
+    source_note: str
+    off_json: str
+    on_json: str
+
+
+@dataclass(frozen=True)
+class ReasoningTarget:
+    model: str
+    claim_source: str
+    claim_json: str
+    off_json: str
+    on_json: str
+
+
+@dataclass(frozen=True)
+class ReasoningEligibility:
+    status: str
+    reason: str
+    target: ReasoningTarget | None = None
+
+
+@dataclass(frozen=True)
+class ReasoningConfig:
+    max_tokens: int = 4096
+    timeout_s: float = 120.0
+    protocol: str = CHAT_COMPLETIONS
+
+
+@dataclass(frozen=True)
+class ReasoningAttempt:
+    model: str
+    prompt_index: int
+    mode: str
+    result: StreamResult | None = None
+    skip_reason: str = ""
+
+
+@dataclass(frozen=True)
+class ReasoningProgress:
+    kind: str
+    model: str | None = None
+    prompt_index: int | None = None
+    mode: str | None = None
+    completed: int = 0
+    total: int = 0
+    attempt: ReasoningAttempt | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class ReasoningSummary:
+    model: str
+    off_status: str
+    on_status: str
+    attempted: int
+    resolved: int
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value: str) -> object:
+    raise ValueError(f"Non-finite JSON value is not allowed: {value}")
+
+
+def _parse_object(text: str, field: str) -> dict[str, object]:
+    if not isinstance(text, str):
+        raise ValueError(f"{field}: enter a JSON object")
+    try:
+        value = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{field}: invalid JSON ({exc})") from exc
+    if not isinstance(value, dict) or not value:
+        raise ValueError(f"{field}: enter a nonempty JSON object")
+    return value
+
+
+def validate_reasoning_controls(off_json: str, on_json: str, *, protocol: str) -> tuple[str, str]:
+    if protocol not in PROTOCOLS:
+        raise ValueError("Protocol: choose Chat Completions or Responses")
+    fields = (_parse_object(off_json, "Off controls"), _parse_object(on_json, "On controls"))
+    roots: list[str] = []
+    toggles: list[str] = []
+    for mode, value in zip(("Off", "On"), fields):
+        if len(value) != 1:
+            raise ValueError(f"{mode} controls: use exactly one reasoning control root")
+        root = next(iter(value))
+        setting = value[root]
+        enabled = mode == "On"
+        roots.append(root)
+        if root not in ("reasoning_effort", "reasoning", "thinking", "enable_thinking", "chat_template_kwargs"):
+            raise ValueError(f"{mode} controls: unsupported field {root}")
+        if protocol == RESPONSES and root != "reasoning":
+            raise ValueError(f"{mode} controls: {root} is only supported with Chat Completions")
+        if root == "reasoning_effort":
+            toggles.append("effort")
+            valid = isinstance(setting, str) and (setting in POSITIVE_EFFORTS if enabled else setting == "none")
+        elif root == "enable_thinking":
+            toggles.append(root)
+            valid = type(setting) is bool and setting is enabled
+        elif not isinstance(setting, dict):
+            valid = False
+        elif root == "reasoning":
+            if "enabled" in setting:
+                toggles.append("enabled")
+                valid = (
+                    set(setting) <= ({"enabled", "effort"} if enabled else {"enabled"})
+                    and type(setting["enabled"]) is bool and setting["enabled"] is enabled
+                    and ("effort" not in setting or isinstance(setting["effort"], str) and setting["effort"] in POSITIVE_EFFORTS)
+                )
+            else:
+                toggles.append("effort")
+                effort = setting.get("effort")
+                valid = set(setting) == {"effort"} and isinstance(effort, str) and (effort in POSITIVE_EFFORTS if enabled else effort == "none")
+        elif root == "thinking":
+            toggles.append("type")
+            valid = setting == {"type": "enabled" if enabled else "disabled"}
+        else:
+            toggle = next(iter(setting), "")
+            toggles.append(toggle)
+            valid = len(setting) == 1 and toggle in ("enable_thinking", "thinking") and type(setting[toggle]) is bool and setting[toggle] is enabled
+        if not valid:
+            expected = "an explicit disabled/none control" if not enabled else "an enabled control or positive effort"
+            raise ValueError(f"{mode} controls: {root} must contain only {expected}")
+    if roots[0] != roots[1] or toggles[0] != toggles[1]:
+        raise ValueError("On controls: use the same control root and toggle key as Off controls")
+    return _canonical(fields[0]), _canonical(fields[1])
+
+
+def endpoint_scope(base_url: str) -> str:
+    return hashlib.sha256(base_url.strip().rstrip("/").encode("utf-8")).hexdigest()
+
+
+def lookup_reasoning_declaration(
+    declarations: Sequence[ReasoningDeclaration], *, profile_id: str, endpoint_scope: str,
+    protocol: str, model: str,
+) -> ReasoningDeclaration | ReasoningEligibility | None:
+    matches = set(
+        declaration for declaration in declarations
+        if (declaration.profile_id, declaration.endpoint_scope, declaration.protocol, declaration.model)
+        == (profile_id, endpoint_scope, protocol, model)
+    )
+    if len(matches) > 1:
+        return ReasoningEligibility("conflict", "Conflicting claims")
+    return next(iter(matches), None)
+
+
+def _metadata_claim(text: str) -> tuple[dict[str, object], bool]:
+    try:
+        claim = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except (ValueError, TypeError, RecursionError):
+        return {"invalid": True}, True
+    if not isinstance(claim, dict):
+        return {"invalid": True}, True
+    invalid = bool(claim.get("invalid")) or bool(set(claim) - {"supported_efforts", "default_effort", "default_enabled", "mandatory", "invalid"})
+    for key, value in claim.items():
+        if key == "supported_efforts":
+            invalid |= value is not None and (not isinstance(value, list) or any(not isinstance(effort, str) for effort in value))
+        elif key == "default_effort":
+            invalid |= not isinstance(value, str)
+        elif key in ("default_enabled", "mandatory"):
+            invalid |= type(value) is not bool
+    return claim, invalid
+
+
+def resolve_reasoning_target(
+    model: DiscoveredModel, declaration: ReasoningDeclaration | None, *, protocol: str,
+) -> ReasoningEligibility:
+    claims = [_metadata_claim(text) for text in dict.fromkeys(model.reasoning_claims)]
+    sourced = declaration is not None and isinstance(declaration.source_note, str) and bool(declaration.source_note.strip())
+    mandatory = any(claim.get("mandatory") is True for claim, _ in claims)
+    metadata_off = any(
+        claim.get("mandatory") is False
+        or isinstance(claim.get("supported_efforts"), list) and "none" in claim["supported_efforts"]
+        for claim, _ in claims
+    )
+    if len(claims) > 1 or mandatory and (metadata_off or sourced):
+        return ReasoningEligibility("conflict", "Conflicting claims")
+    if mandatory:
+        return ReasoningEligibility("ineligible", "Reasoning is advertised as mandatory")
+    if any(invalid for _, invalid in claims):
+        return ReasoningEligibility("invalid", "Invalid capability metadata")
+    claim = claims[0][0] if claims else {}
+    ladder = claim.get("supported_efforts")
+    if declaration is not None:
+        try:
+            off_json, on_json = validate_reasoning_controls(declaration.off_json, declaration.on_json, protocol=protocol)
+        except ValueError:
+            return ReasoningEligibility("invalid", "Invalid reasoning controls")
+        if isinstance(ladder, list):
+            for fields in (json.loads(off_json), json.loads(on_json)):
+                effort = fields.get("reasoning_effort")
+                if isinstance(fields.get("reasoning"), dict):
+                    effort = fields["reasoning"].get("effort")
+                if effort is not None and effort not in ladder:
+                    return ReasoningEligibility("conflict", "Conflicting claims")
+    elif metadata_off:
+        positives = [effort for effort in POSITIVE_EFFORTS if isinstance(ladder, list) and effort in ladder]
+        effort = "high" if "high" in positives else positives[-1] if positives else None
+        if isinstance(ladder, list) and "none" in ladder and effort is not None:
+            off, on = {"effort": "none"}, {"effort": effort}
+        else:
+            off, on = {"enabled": False}, {"enabled": True}
+            if effort is not None:
+                on["effort"] = effort
+        try:
+            off_json, on_json = validate_reasoning_controls(_canonical({"reasoning": off}), _canonical({"reasoning": on}), protocol=protocol)
+        except ValueError:
+            return ReasoningEligibility("invalid", "Invalid reasoning controls")
+    else:
+        return ReasoningEligibility("ineligible", "No advertised off capability")
+    if not metadata_off and not sourced:
+        return ReasoningEligibility("ineligible", "No advertised off capability")
+    source = "Endpoint metadata + sourced declaration" if metadata_off and sourced else "Endpoint metadata" if metadata_off else "Sourced declaration"
+    evidence: dict[str, object] = {}
+    if claim:
+        evidence["metadata"] = claim
+    if sourced and declaration is not None:
+        evidence["source_note"] = declaration.source_note
+    return ReasoningEligibility("eligible", "Advertised off capability", ReasoningTarget(model.id, source, _canonical(evidence), off_json, on_json))
+
+
+def reasoning_presets(protocol: str) -> tuple[str, ...]:
+    if protocol == RESPONSES:
+        return ("OpenAI effort", "Reasoning effort", "Reasoning enabled", "Advanced JSON")
+    if protocol == CHAT_COMPLETIONS:
+        return ("OpenAI effort", "Reasoning effort", "Reasoning enabled", "Thinking type", "Template thinking", "Advanced JSON")
+    raise ValueError("Protocol: choose Chat Completions or Responses")
+
+
+def reasoning_preset_controls(preset: str, *, protocol: str, effort: str = "high") -> tuple[str, str]:
+    if preset not in reasoning_presets(protocol) or preset == "Advanced JSON":
+        raise ValueError("Preset: choose a protocol-compatible guided preset")
+    if effort not in POSITIVE_EFFORTS:
+        raise ValueError("On effort: choose a positive reasoning effort")
+    if preset == "OpenAI effort" and protocol == CHAT_COMPLETIONS:
+        off, on = {"reasoning_effort": "none"}, {"reasoning_effort": effort}
+    elif preset in ("OpenAI effort", "Reasoning effort"):
+        off, on = {"reasoning": {"effort": "none"}}, {"reasoning": {"effort": effort}}
+    elif preset == "Reasoning enabled":
+        off, on = {"reasoning": {"enabled": False}}, {"reasoning": {"enabled": True}}
+    elif preset == "Thinking type":
+        off, on = {"thinking": {"type": "disabled"}}, {"thinking": {"type": "enabled"}}
+    else:
+        off, on = {"chat_template_kwargs": {"enable_thinking": False}}, {"chat_template_kwargs": {"enable_thinking": True}}
+    return validate_reasoning_controls(_canonical(off), _canonical(on), protocol=protocol)
+
+
+def matching_reasoning_preset(off_json: str, on_json: str, *, protocol: str) -> str:
+    try:
+        controls = validate_reasoning_controls(off_json, on_json, protocol=protocol)
+    except ValueError:
+        return "Advanced JSON"
+    for preset in reasoning_presets(protocol):
+        if preset != "Advanced JSON" and any(controls == reasoning_preset_controls(preset, protocol=protocol, effort=effort) for effort in POSITIVE_EFFORTS):
+            return preset
+    return "Advanced JSON"
+
+
+def classify_reasoning_result(result: StreamResult) -> str:
+    if result.http_status == 200:
+        if (type(result.reasoning_tokens) is int and result.reasoning_tokens > 0) or result.reasoning.strip() or result.reasoning_signals:
+            return "observed"
+        if (
+            result.status == "ok" and result.stream_complete and result.finish_reason == "stop"
+            and result.content.strip() and not result.refused
+            and type(result.reasoning_tokens) is int and result.reasoning_tokens == 0
+        ):
+            return "zero"
+    if result.http_status in (400, 422):
+        return "rejected"
+    return "unknown"
+
+
+def _redact_result(result: StreamResult, api_key: str) -> StreamResult:
+    if not api_key or not any(api_key in text for text in (result.error, result.content, result.reasoning) if text is not None):
+        return result
+    return replace(
+        result,
+        error=result.error.replace(api_key, "[REDACTED]") if result.error is not None else None,
+        content=result.content.replace(api_key, "[REDACTED]"),
+        reasoning=result.reasoning.replace(api_key, "[REDACTED]"),
+    )
+
+
+def run_reasoning_queue(
+    client: httpx.Client, targets: Sequence[ReasoningTarget], *, base_url: str, api_key: str,
+    config: ReasoningConfig, emit: Callable[[ReasoningProgress], None], stop: threading.Event,
+) -> None:
+    # Validate the entire frozen selection before any model can receive traffic.
+    controls = [
+        tuple(json.loads(fields) for fields in validate_reasoning_controls(target.off_json, target.on_json, protocol=config.protocol))
+        for target in targets
+    ]
+    total = len(targets) * 6
+    completed = 0
+
+    def done(reason: str) -> None:
+        emit(ReasoningProgress("queue_done", completed=completed, total=total, reason=reason))
+
+    for target, pair in zip(targets, controls):
+        if stop.is_set():
+            done("stopped")
+            return
+        emit(ReasoningProgress("model_started", model=target.model, completed=completed, total=total))
+        rejected: set[str] = set()
+        for prompt_index, prompt in enumerate(PROMPTS, 1):
+            for mode, fields in zip(("off", "on"), pair):
+                if stop.is_set():
+                    done("stopped")
+                    return
+                if mode in rejected:
+                    attempt = ReasoningAttempt(target.model, prompt_index, mode, skip_reason=REJECTION_SKIP_REASON)
+                else:
+                    emit(ReasoningProgress("probe_started", target.model, prompt_index, mode, completed, total))
+                    if stop.is_set():
+                        done("stopped")
+                        return
+                    result = measure_stream(
+                        client, base_url=base_url, api_key=api_key, model=target.model,
+                        protocol=config.protocol, prompt=prompt, max_tokens=config.max_tokens,
+                        request_usage=True, stall_timeout_s=config.timeout_s, max_duration_s=config.timeout_s,
+                        should_stop=stop.is_set, reasoning_fields=fields,
+                    )
+                    attempt = ReasoningAttempt(target.model, prompt_index, mode, _redact_result(result, api_key))
+                    if result.http_status in (400, 422):
+                        rejected.add(mode)
+                completed += 1
+                emit(ReasoningProgress("probe_finished", target.model, prompt_index, mode, completed, total, attempt))
+                if attempt.result is not None and attempt.result.http_status in (401, 403):
+                    done("auth")
+                    return
+                if stop.is_set() or attempt.result is not None and attempt.result.status == "cancelled":
+                    done("stopped")
+                    return
+    done("stopped" if stop.is_set() else "completed")
+
+
+def summarize_reasoning(attempts: Sequence[ReasoningAttempt], models: Sequence[str]) -> list[ReasoningSummary]:
+    grouped: dict[str, list[ReasoningAttempt]] = {model: [] for model in models}
+    for attempt in attempts:
+        if attempt.model in grouped:
+            grouped[attempt.model].append(attempt)
+    summaries = []
+    for model in models:
+        records = grouped[model]
+        statuses: list[str] = []
+        for mode in ("off", "on"):
+            direction = [attempt for attempt in records if attempt.mode == mode]
+            evidence = [classify_reasoning_result(attempt.result) for attempt in direction if attempt.result is not None]
+            if "observed" in evidence:
+                status = "Reasoning observed despite off" if mode == "off" else "Reasoning observed"
+            elif "rejected" in evidence:
+                status = "Advertised request rejected"
+            elif all(any(attempt.prompt_index == index and attempt.result is not None and classify_reasoning_result(attempt.result) == "zero" for attempt in direction) for index in (1, 2, 3)):
+                status = "Off observed" if mode == "off" else "Enabled reasoning not observed"
+            else:
+                status = "Inconclusive"
+            statuses.append(status)
+        attempted = sum(attempt.result is not None for attempt in records)
+        resolved = sum(attempt.result is not None or attempt.skip_reason == REJECTION_SKIP_REASON for attempt in records)
+        summaries.append(ReasoningSummary(model, statuses[0], statuses[1], attempted, resolved))
+    return summaries

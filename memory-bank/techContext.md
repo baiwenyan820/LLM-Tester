@@ -16,7 +16,7 @@ Run from the project root:
 - All tests: `python3 -m unittest discover -s tests -v`
 - Focused fingerprint tests: `python3 -m unittest tests.test_fingerprint -v`
 - GTK restore tests (requires a display): `python3 -m unittest tests.test_ui -v`
-- Other focused tests: `python3 -m unittest tests.test_api tests.test_runner tests.test_profiles -v`
+- Other focused tests (isolated `XDG_CONFIG_HOME` before imports; loopback `NO_PROXY`): `python3 -B -m unittest tests.test_api tests.test_runner tests.test_profiles tests.test_reasoning -v`
 - Compile check: `python3 -m py_compile llm_model_tester/*.py`
 - Arch HTTP dependency (requires approval for privileged installation): `sudo pacman -S python-httpx`
 

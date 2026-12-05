@@ -24,7 +24,11 @@ else:
 
 if Gtk is not None and Gdk.Display.get_default() is not None:
     from llm_model_tester import window
-    from llm_model_tester.api import StreamResult
+    from llm_model_tester.api import CHAT_COMPLETIONS, RESPONSES, DiscoveredModel, StreamResult
+    from llm_model_tester.reasoning import (
+        PROMPTS, ReasoningAttempt, ReasoningProgress, ReasoningDeclaration,
+        reasoning_preset_controls, summarize_reasoning,
+    )
     from llm_model_tester.fingerprint import DetectionProgress
     from llm_model_tester.profiles import LastConfig, Profile, SessionKeyStore
     from llm_model_tester.runner import Progress, RunRecord
@@ -196,6 +200,9 @@ class UITestCase(unittest.TestCase):
 
     @staticmethod
     def _dispose_window(win) -> None:
+        dialog = getattr(win, "_capability_dialog", None)
+        if dialog is not None:
+            dialog.close()
         with contextlib.suppress(Exception):
             win.destroy()
 
@@ -239,7 +246,7 @@ class UITestCase(unittest.TestCase):
         if key is not None:
             win._keys[win._current_profile.id] = key
             win._show_key_status()
-        win._test_type.set_selected(0 if mode == "fingerprints" else 1)
+        win._test_type.set_selected(next(i for i, (value, _) in enumerate(window.TEST_OPTIONS) if value == mode))
         win._prompt_view.get_buffer().set_text(prompt)
         win._update_controls()
         return win
@@ -733,7 +740,7 @@ class ReadinessTests(UITestCase):
             with mock.patch.object(win, "_reveal_models") as reveal, mock.patch.object(
                 window.GLib, "idle_add"
             ) as idle:
-                win._handle_models_ok(["model-a"])
+                win._handle_models_ok([DiscoveredModel(model) for model in ["model-a"]], win._discovery_scope())
             idle.assert_called_once_with(reveal)
 
             win._rebuild_models(["model-a", "model-b"])
@@ -809,7 +816,7 @@ class ReadinessTests(UITestCase):
             lambda: win.get_width() == 820 and win.get_height() == 600,
             "reduced viewport size",
         )
-        win._handle_models_ok([f"model-{index}" for index in range(8)])
+        win._handle_models_ok([DiscoveredModel(model) for model in [f"model-{index}" for index in range(8)]], win._discovery_scope())
 
         def section_at_top() -> bool:
             found, bounds = win._models_section.compute_bounds(win._setup_scroller)
@@ -832,7 +839,7 @@ class ReadinessTests(UITestCase):
         with self.patches(state):
             _app, win = self.make_window(state)
             win._handle_keys_loaded(({}, None))
-            win._handle_models_ok(["only-model"])
+            win._handle_models_ok([DiscoveredModel(model) for model in ["only-model"]], win._discovery_scope())
             self.assertEqual(
                 win._models_status.get_text(),
                 "1 model found. Focus moved to the first model; press Space to toggle it.",
@@ -844,7 +851,7 @@ class ReadinessTests(UITestCase):
             self.assertEqual(win._models_status.get_text(), "1 model found.")
             self.assertFalse(win._fetch_focus_hint)
 
-            win._handle_models_ok(["alpha", "beta"])
+            win._handle_models_ok([DiscoveredModel(model) for model in ["alpha", "beta"]], win._discovery_scope())
             self.assertEqual(
                 win._models_status.get_text(),
                 "2 models found. Focus moved to the first model; press Space to toggle it.",
@@ -868,14 +875,14 @@ class ReadinessTests(UITestCase):
         with self.patches(state):
             _app, win = self.make_window(state)
             win._handle_keys_loaded(({}, None))
-            win._handle_models_ok(["alpha", "beta"])
+            win._handle_models_ok([DiscoveredModel(model) for model in ["alpha", "beta"]], win._discovery_scope())
             win._search.set_text("alpha")
             self.pump_until(
                 lambda: win._models_count.get_text() == "1 shown",
                 "initial filter application",
             )
 
-            win._handle_models_ok(["alpha", "beta"])
+            win._handle_models_ok([DiscoveredModel(model) for model in ["alpha", "beta"]], win._discovery_scope())
             hint = "2 models found. Focus moved to the first model; press Space to toggle it."
             self.assertEqual(win._models_status.get_text(), hint)
             win._on_search_changed(win._search)
@@ -1001,7 +1008,7 @@ class ReadinessTests(UITestCase):
                 win._focus_requirement()
             focus.assert_called_once()
             win._fetching = True
-            win._handle_models_ok([])
+            win._handle_models_ok([DiscoveredModel(model) for model in []], win._discovery_scope())
             self.assertTrue(win._models_fetched)
             self.assertEqual(win._models_status.get_text(),
                 "No models returned. Check the Base URL and API key, then try Fetch models again.")
@@ -1010,7 +1017,7 @@ class ReadinessTests(UITestCase):
             with mock.patch.object(win._fetch_button, "grab_focus") as focus:
                 win._focus_requirement()
             focus.assert_called_once()
-            win._handle_models_ok(["only-model"])
+            win._handle_models_ok([DiscoveredModel(model) for model in ["only-model"]], win._discovery_scope())
             self.assertEqual(
                 win._models_status.get_text(),
                 "1 model found. Focus moved to the first model; press Space to toggle it.",
@@ -2643,8 +2650,8 @@ class LayoutAndAccessibilityTests(UITestCase):
             self.assertIsNotNone(self.find_label(sections[4], "Models"))
             self.assertIsNotNone(self.find_label(sections[5], "Test settings"))
             self.assertFalse(win._test_stack.get_vhomogeneous())
-            self.assertEqual([win._stack.get_pages().get_item(index).get_name() for index in range(3)],
-                             ["setup", "fingerprints", "results"])
+            self.assertEqual([win._stack.get_pages().get_item(index).get_name() for index in range(4)],
+                             ["setup", "fingerprints", "results", "reasoning"])
             self.assertNotIn(win._setup_scroller, list(self.ancestors(win._start_button)))
             self.assertNotIn(win._setup_scroller, list(self.ancestors(win._start_hint)))
             self.assertIs(
@@ -3464,5 +3471,556 @@ class LoopbackUiTests(UITestCase):
         self.assertIn("no runs have finished yet", win._speed_interpretation.get_text())
 
 
+@unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
+class ReasoningWorkflowTests(UITestCase):
+    def ready_reasoning(self, *, claims=None, key="reasoning-test-key", config=None):
+        win = self.ready_window(mode="reasoning", key=key, config=config)
+        if claims is None:
+            claims = {"model-a": ('{"mandatory":false,"supported_efforts":["none","high"]}',), "model-b": ()}
+        win._handle_models_ok([DiscoveredModel(model, value) for model, value in claims.items()], win._discovery_scope())
+        for box in win._model_checkboxes:
+            box.set_active(True)
+        return win
+
+    def start_without_worker(self, win):
+        patcher = mock.patch.object(win, "_run_reasoning_worker")
+        worker = patcher.start()
+        self.addCleanup(patcher.stop)
+        win._start_button.emit("clicked")
+        self.pump_until(lambda: worker.called, "reasoning worker start")
+        return worker
+
+    @staticmethod
+    def evidence(*, tokens=0, content="Answer", reasoning="", status="ok", http=200,
+                 complete=True, finish="stop", refused=False, signals=(), error=None):
+        return replace(stream_result(status, http_status=http, error=error),
+            content=content, reasoning=reasoning, reasoning_tokens=tokens,
+            stream_complete=complete, finish_reason=finish, refused=refused, reasoning_signals=signals)
+
+    def complete(self, win, *, off=0, on=8, reason="completed"):
+        for index in range(1, 4):
+            for mode, tokens in (("off", off), ("on", on)):
+                attempt = ReasoningAttempt("model-a", index, mode,
+                    self.evidence(tokens=tokens, reasoning="Reported reasoning" if tokens else ""))
+                win._handle_reasoning_progress(ReasoningProgress("probe_finished", "model-a", index, mode,
+                    (index - 1) * 2 + (1 if mode == "off" else 2), 6, attempt))
+        win._handle_reasoning_progress(ReasoningProgress("queue_done", completed=6, total=6, reason=reason))
+
+    def test_three_modes_restore_and_independent_limits(self):
+        config = LastConfig(profile_id="a" * 32, test_type="reasoning", reasoning_max_tokens=8192,
+                            reasoning_timeout_s=240, max_tokens=333, max_duration_s=420)
+        win = self.ready_reasoning(config=config)
+        self.assertEqual(win._test_type.get_selected(), 2)
+        self.assertEqual(win._test_stack.get_visible_child_name(), "reasoning")
+        self.assertEqual(win._start_button.get_label(), "Start reasoning check")
+        self.assertEqual(win._reasoning_max_tokens_spin.get_value_as_int(), 8192)
+        self.assertEqual(win._reasoning_timeout_spin.get_value_as_int(), 240)
+        win._reasoning_max_tokens_spin.set_value(5000)
+        win._reasoning_timeout_spin.set_value(200)
+        saved = win._current_config()
+        self.assertEqual((saved.max_tokens, saved.max_duration_s), (333, 420))
+        self.assertEqual((saved.reasoning_max_tokens, saved.reasoning_timeout_s), (5000, 200))
+        self.assertEqual(self.buffer_text(win._prompt_view.get_buffer()), "Hi")
+        self.assertFalse(win._reasoning_prompts.get_expanded())
+        self.assertEqual(win._reasoning_prompts.get_child().get_text(), "\n\n".join(PROMPTS))
+        self.assertFalse(win._snapshots["reasoning"])
+
+    def test_eligible_subset_footer_accessibility_and_mode_separation(self):
+        with self.accessible_calls() as calls:
+            win = self.ready_reasoning()
+            win._update_controls()
+        self.assertTrue(win._start_button.get_sensitive())
+        self.assertIn("1 eligible of 2 selected · up to 6 requests", win._start_hint.get_text())
+        self.assertIn("1 skipped", win._start_hint.get_text())
+        description = self.accessible_value(calls, win._start_button, Gtk.AccessibleProperty.DESCRIPTION)
+        self.assertIn("model-a, model-b", description)
+        self.assertIn("model-b: No advertised off capability", description)
+        row = win._model_rows[0]
+        self.assertEqual(row.reasoning_annotation.get_text(), "Advertised off capability")
+        self.assertTrue(row.capability_button.get_sensitive())
+        self.assertIn("Advertised off capability", self.accessible_value(calls, row, Gtk.AccessibleProperty.LABEL))
+        self.assertTrue(win._reasoning_list.has_css_class(win._selection_class))
+        win._test_type.set_selected(1)
+        self.assertFalse(row.capability_button.get_visible())
+        self.assertFalse(row.reasoning_annotation.get_visible())
+        self.assertEqual(win._checked_models(), ["model-a", "model-b"])
+
+    def test_unknown_conflicting_and_mandatory_models_never_start(self):
+        win = self.ready_reasoning(claims={
+            "model-a": ('{"mandatory":true}',),
+            "model-b": ('{"mandatory":false}', '{"mandatory":true}'),
+            "unknown": (),
+        })
+        self.assertFalse(win._start_button.get_sensitive())
+        self.assertEqual(win._start_requirement(), "No selected model advertises reasoning off. Add a sourced claim in Models.")
+        self.assertEqual([row.reasoning_annotation.get_text() for row in win._model_rows],
+                         ["Reasoning is advertised as mandatory", "Conflicting claims", "No advertised off capability"])
+        with mock.patch.object(win, "_run_reasoning_worker") as worker:
+            win._on_start(win._start_button)
+            worker.assert_not_called()
+        self.assertIsNone(win._snapshots["reasoning"])
+
+    def test_scope_changes_during_and_after_fetch_block_claims_and_start(self):
+        win = self.ready_reasoning()
+        old_scope = win._discovery_scope()
+        win._fetching = True
+        win._base_entry.set_text("https://changed.test/v1")
+        win._handle_models_ok([DiscoveredModel("foreign", ('{"mandatory":false}',))], old_scope)
+        self.assertFalse(win._fetching)
+        self.assertEqual(win._models_status.get_text(), "Connection changed; fetch models again")
+        self.assertNotIn("foreign", win._model_discovery)
+        self.assertEqual(win._start_requirement(), "Fetch models for this endpoint and protocol before checking reasoning")
+        self.assertFalse(win._model_rows[0].capability_button.get_sensitive())
+        win._open_capability("model-a")
+        self.assertIsNone(win._capability_dialog)
+        win._base_entry.set_text("https://first.test/v1")
+        self.assertIsNone(win._start_requirement())
+        win._protocol_dropdown.set_selected(1)
+        self.assertIn("Fetch models", win._start_requirement())
+        win._handle_models_ok([DiscoveredModel("model-a", ('{"mandatory":false}',))], win._discovery_scope())
+        self.assertIsNone(win._start_requirement())
+
+    def test_capability_cancel_save_remove_and_exact_scope_preservation(self):
+        win = self.ready_reasoning()
+        win._open_capability("model-b")
+        dialog = win._capability_dialog
+        self.assertTrue(dialog.get_modal())
+        self.assertIs(dialog.get_transient_for(), win)
+        self.assertEqual(dialog.source_entry.get_text(), "")
+        dialog.source_entry.set_text("Uncommitted source")
+        dialog.close()
+        self.assertEqual(win._reasoning_declarations, ())
+        win._open_capability("model-b")
+        dialog = win._capability_dialog
+        win._save_capability(dialog)
+        self.assertIn("source is required", dialog.error_label.get_text())
+        self.assertIs(win._capability_dialog, dialog)
+        dialog.source_entry.set_text("Vendor documentation note")
+        other = ReasoningDeclaration("b" * 32, win._discovery_scope()[1], win._protocol_value(), "model-b", "Other", '{"reasoning":{"enabled":false}}', '{"reasoning":{"enabled":true}}')
+        win._reasoning_declarations = (other,)
+        win._save_capability(dialog)
+        self.assertIsNone(win._capability_dialog)
+        self.assertEqual(len(win._reasoning_declarations), 2)
+        self.assertEqual(dict(win._editable_reasoning(["model-b"]))["model-b"].target.claim_source, "Sourced declaration")
+        win._open_capability("model-b")
+        self.assertEqual(win._capability_dialog.source_entry.get_text(), "Vendor documentation note")
+        win._save_capability(win._capability_dialog, remove=True)
+        self.assertEqual(win._reasoning_declarations, (other,))
+        self.assertIsNone(dict(win._editable_reasoning(["model-b"]))["model-b"].target)
+
+    def test_invalid_saved_controls_and_duplicate_claims_require_explicit_repair(self):
+        win = self.ready_reasoning()
+        profile, scope, protocol = win._discovery_scope()
+        invalid = ReasoningDeclaration(profile, scope, protocol, "model-a", "Saved source", "{}", "{}")
+        win._reasoning_declarations = (invalid,)
+        win._update_controls()
+        self.assertFalse(win._start_button.get_sensitive())
+        self.assertEqual(win._model_rows[0].reasoning_annotation.get_text(), "Invalid reasoning controls")
+        win._open_capability("model-a")
+        dialog = win._capability_dialog
+        self.assertEqual(dialog.preset_names[dialog.preset_dropdown.get_selected()], "Advanced JSON")
+        self.assertEqual(self.buffer_text(dialog.off_view.get_buffer()), "{}")
+        dialog.close()
+        off, on = reasoning_preset_controls("Reasoning enabled", protocol=protocol)
+        first = replace(invalid, off_json=off, on_json=on)
+        second = replace(first, source_note="Different source")
+        win._reasoning_declarations = (first, second)
+        win._update_controls()
+        self.assertEqual(win._model_rows[0].reasoning_annotation.get_text(), "Conflicting claims")
+        win._open_capability("model-a")
+        dialog = win._capability_dialog
+        self.assertIsNotNone(self.find_label(dialog, "Conflicting saved claims:\n" +
+            "\n".join(f"{item.source_note}\nOff: {item.off_json}\nOn: {item.on_json}" for item in (first, second))))
+        win._save_capability(dialog)
+        self.assertEqual(win._reasoning_declarations, (first,))
+        self.assertTrue(win._start_button.get_sensitive())
+        win._handle_models_ok([DiscoveredModel("model-a", ('{"mandatory":true}',))], win._discovery_scope())
+        self.assertEqual(win._model_rows[0].reasoning_annotation.get_text(), "Conflicting claims")
+        self.assertFalse(win._start_button.get_sensitive())
+
+    def test_save_remove_failure_and_scope_changes_cannot_activate_unsaved_controls(self):
+        win = self.ready_reasoning()
+        win._open_capability("model-a")
+        dialog = win._capability_dialog
+        dialog.source_entry.set_text("Keep scoped declaration")
+        win._save_capability(dialog)
+        saved = win._reasoning_declarations
+        win._open_capability("model-a")
+        dialog = win._capability_dialog
+        with mock.patch.object(window, "save_config", side_effect=OSError("remove failed")):
+            win._save_capability(dialog, remove=True)
+        self.assertEqual(win._reasoning_declarations, saved)
+        self.assertIs(win._capability_dialog, dialog)
+        self.assertIn("remove failed", dialog.error_label.get_text())
+        win._base_entry.set_text("https://other.test/v1")
+        self.assertFalse(dialog.save_button.get_sensitive())
+        self.assertFalse(dialog.remove_button.get_sensitive())
+        win._save_capability(dialog, remove=True)
+        self.assertEqual(win._reasoning_declarations, saved)
+        dialog.close()
+        win._base_entry.set_text("https://first.test/v1")
+        win._handle_models_ok([DiscoveredModel("model-a")], win._discovery_scope())
+        self.assertIsNotNone(dict(win._editable_reasoning(["model-a"]))["model-a"].target)
+        win._reasoning_declarations = (replace(saved[0], source_note=""),)
+        win._update_controls()
+        self.assertFalse(win._start_button.get_sensitive())
+
+    def test_reasoning_uses_optional_key_fixed_prompts_and_existing_gate_priority(self):
+        win = self.ready_reasoning(key=None)
+        win._prompt_view.get_buffer().set_text("")
+        with mock.patch.object(window, "detector_problem", return_value="Detector unavailable"):
+            self.assertIsNone(win._start_requirement())
+        win._keys_loaded = False
+        win._fetching = True
+        win._queue_active = True
+        self.assertEqual(win._start_requirement(), CHECKING_KEYS)
+        win._keys_loaded = True
+        self.assertEqual(win._start_requirement(), FETCHING_MODELS)
+        win._fetching = False
+        self.assertEqual(win._start_requirement(), ACTIVE_QUEUE)
+        win._queue_active = False
+        win._base_entry.set_text("bad-url")
+        self.assertEqual(win._start_requirement(), URL_ERROR)
+        win._base_entry.set_text("https://first.test/v1")
+        for box in win._model_checkboxes:
+            box.set_active(False)
+        self.assertEqual(win._start_requirement(), NO_MODELS)
+
+    def test_worker_receives_exact_advanced_pair_without_mutating_other_results(self):
+        win = self.ready_reasoning()
+        win._open_capability("model-a")
+        dialog = win._capability_dialog
+        dialog.preset_dropdown.set_selected(dialog.preset_names.index("Advanced JSON"))
+        off = '{"chat_template_kwargs":{"thinking":false}}'
+        on = '{"chat_template_kwargs":{"thinking":true}}'
+        dialog.off_view.get_buffer().set_text(off)
+        dialog.on_view.get_buffer().set_text(on)
+        win._save_capability(dialog)
+        win._detection_results = [ModelDetection("old-detection", 1)]
+        detections = win._detection_results
+        win._capture_snapshot("fingerprints", "https://first.test/v1", ["old-detection"], (("Rounds", 1),))
+        fingerprint_snapshot = win._snapshots["fingerprints"]
+        worker = self.start_without_worker(win)
+        target = worker.call_args.args[0][0]
+        self.assertEqual((target.off_json, target.on_json), (off, on))
+        self.complete(win)
+        self.assertIs(win._detection_results, detections)
+        self.assertIs(win._snapshots["fingerprints"], fingerprint_snapshot)
+        win._setup_workflow("latency")
+        win._records = [RunRecord("model-a", 1, stream_result())]
+        win._rebuild_results()
+        self.assertTrue(win._has_results("latency"))
+        self.assertTrue(win._has_results("fingerprints"))
+        self.assertTrue(win._has_results("reasoning"))
+        self.assertEqual(win._reasoning_rows["model-a"].summary.on_status, "Reasoning observed")
+    def test_capability_validation_and_failed_save_roll_back_every_active_value(self):
+        win = self.ready_reasoning()
+        win._open_capability("model-a")
+        dialog = win._capability_dialog
+        self.assertEqual(dialog.efforts, ("high",))
+        dialog.preset_dropdown.set_selected(dialog.preset_names.index("Advanced JSON"))
+        dialog.off_view.get_buffer().set_text('{"reasoning":{"effort":"low"}}')
+        dialog.on_view.get_buffer().set_text('{"reasoning":{"effort":"high"}}')
+        before = win._reasoning_declarations
+        previous_config = win._last_config
+        win._save_capability(dialog)
+        self.assertTrue(dialog.error_label.get_text())
+        self.assertEqual(win._reasoning_declarations, before)
+        dialog.off_view.get_buffer().set_text('{"reasoning":{"effort":"none"}}')
+        dialog.source_entry.set_text("reasoning-test-key")
+        win._save_capability(dialog)
+        self.assertEqual(dialog.error_label.get_text(), "Do not include API keys in capability notes or controls")
+        self.assertEqual(win._reasoning_declarations, before)
+        dialog.source_entry.set_text("Sourced claim")
+        with mock.patch.object(window, "save_config", side_effect=OSError("disk full")):
+            win._save_capability(dialog)
+        self.assertIs(win._capability_dialog, dialog)
+        self.assertIn("disk full", dialog.error_label.get_text())
+        self.assertEqual(win._reasoning_declarations, before)
+        self.assertIs(win._last_config, previous_config)
+        self.assertEqual(dialog.source_entry.get_text(), "Sourced claim")
+        win._save_capability(dialog)
+        self.assertIsNone(win._capability_dialog)
+        self.assertEqual(win._reasoning_declarations[0].source_note, "Sourced claim")
+
+    def test_presets_protocol_choices_and_busy_editor_guards(self):
+        win = self.ready_reasoning()
+        win._open_capability("model-a")
+        dialog = win._capability_dialog
+        for preset in dialog.preset_names:
+            dialog.preset_dropdown.set_selected(dialog.preset_names.index(preset))
+            if preset != "Advanced JSON":
+                self.assertEqual((self.buffer_text(dialog.off_view.get_buffer()), self.buffer_text(dialog.on_view.get_buffer())),
+                                 reasoning_preset_controls(preset, protocol=win._protocol_value()))
+        for attr in ("_fetching", "_replacement_pending", "_queue_active"):
+            setattr(win, attr, True)
+            win._update_controls()
+            self.assertFalse(dialog.editors.get_sensitive())
+            self.assertFalse(dialog.save_button.get_sensitive())
+            win._save_capability(dialog)
+            self.assertEqual(win._reasoning_declarations, ())
+            setattr(win, attr, False)
+        dialog.close()
+        win._protocol_dropdown.set_selected(1)
+        win._handle_models_ok([DiscoveredModel("model-a", ('{"mandatory":false}',))], win._discovery_scope())
+        win._open_capability("model-a")
+        self.assertEqual(win._capability_dialog.preset_names,
+                         ("OpenAI effort", "Reasoning effort", "Reasoning enabled", "Advanced JSON"))
+        win._capability_dialog.close()
+
+    def test_frozen_redacted_provenance_worker_config_and_details(self):
+        key = "reasoning-test-key"
+        win = self.ready_reasoning()
+        win._name_entry.set_text("Profile " + key)
+        win._open_capability("model-a")
+        win._capability_dialog.source_entry.set_text("Saved claim")
+        win._save_capability(win._capability_dialog)
+        declaration = win._reasoning_declarations[0]
+        win._reasoning_declarations = (replace(declaration, source_note="Saved claim " + key),)
+        win._reasoning_max_tokens_spin.set_value(8192)
+        win._reasoning_timeout_spin.set_value(180)
+        worker = self.start_without_worker(win)
+        targets, _, actual_key, config = worker.call_args.args
+        self.assertEqual(actual_key, key)
+        self.assertEqual((config.max_tokens, config.timeout_s), (8192, 180))
+        self.assertEqual(len(targets), 1)
+        snapshot = win._snapshots["reasoning"]
+        self.assertNotIn(key, repr(snapshot))
+        self.assertNotIn(key, repr(win._reasoning_eligibility))
+        self.assertEqual(dict(snapshot.settings)["Requests per eligible model"], 6)
+        self.assertIn("model-b skipped", dict(snapshot.settings))
+        win._handle_reasoning_progress(ReasoningProgress("probe_finished", "model-a", 1, "off", 1, 6,
+            ReasoningAttempt("model-a", 1, "off", self.evidence(tokens=None, content=key, reasoning="", error=key))))
+        text = win._reasoning_detail_label.get_text()
+        self.assertIn("Reasoning-token count: Unavailable", text)
+        self.assertIn("Prompt 3 · on", text)
+        self.assertIn("Not run", text)
+        self.assertNotIn(key, text)
+        self.assertNotIn(key, win._reasoning_technical_label.get_text())
+        win._reasoning_declarations = ()
+        win._model_discovery = {}
+        win._reasoning_max_tokens_spin.set_value(1)
+        win._render_reasoning_detail("model-a")
+        self.assertIs(win._snapshots["reasoning"], snapshot)
+        self.assertIn("Saved claim [redacted]", win._reasoning_technical_label.get_text())
+        self.assertEqual(win._progress.get_fraction(), 0)
+        win._handle_reasoning_progress(ReasoningProgress("queue_done", completed=1, total=6, reason="stopped"))
+
+    def test_findings_counts_all_slots_and_skipped_history(self):
+        win = self.ready_reasoning()
+        self.start_without_worker(win)
+        self.complete(win, off=0, on=0)
+        summary = win._reasoning_rows["model-a"].summary
+        self.assertEqual((summary.off_status, summary.on_status), ("Off observed", "Enabled reasoning not observed"))
+        self.assertEqual(summary.attempted, 6)
+        self.assertIn("Possible ignored enable control", win._reasoning_interpretation.get_text())
+        self.assertIn("Reasoning-token count: 0", win._reasoning_detail_label.get_text())
+        self.assertIn("zero: 3", win._reasoning_detail_label.get_text())
+        self.assertIn("6 of 6 checks resolved · 6 requests sent · 0 skipped", win._reasoning_progress_count.get_text())
+        self.assertEqual(win._waiting_states["reasoning"]["model-b"], "Not run · No advertised off capability")
+        self.assertTrue(win._waiting_states["reasoning"]["model-a"].startswith("Finished ·"))
+        self.assertFalse(win._queue_disclosures["reasoning"].get_expanded())
+        self.assertFalse(win._reasoning_technical.get_expanded())
+        self.assertEqual(win._reasoning_content_stack.get_visible_child_name(), "content")
+
+    def test_stop_auth_error_retention_and_worker_exception_redaction(self):
+        for terminal in ("stopped", "auth", "error"):
+            with self.subTest(terminal=terminal):
+                win = self.ready_reasoning()
+                self.start_without_worker(win)
+                attempt = ReasoningAttempt("model-a", 1, "off", self.evidence(tokens=8))
+                win._handle_reasoning_progress(ReasoningProgress("probe_finished", "model-a", 1, "off", 1, 6, attempt))
+                if terminal == "stopped":
+                    old_speed_status = win._run_status.get_text()
+                    win._on_stop(win._stop_button)
+                    self.assertTrue(win._stop_event.is_set())
+                    self.assertEqual(win._run_status.get_text(), old_speed_status)
+                    self.assertIn("Stopping", win._reasoning_status.get_text())
+                if terminal == "error":
+                    win._events.put(("reasoning_error", "worker failed"))
+                    win._drain_events()
+                else:
+                    win._handle_reasoning_progress(ReasoningProgress("queue_done", completed=1, total=6, reason=terminal))
+                self.assertFalse(win._queue_active)
+                self.assertEqual(len(win._reasoning_attempts), 1)
+                self.assertEqual(win._reasoning_rows["model-a"].summary.off_status, "Reasoning observed despite off")
+                self.assertEqual(win._reasoning_rows["model-a"].summary.on_status, "Inconclusive")
+                if terminal == "auth":
+                    self.assertEqual(win._reasoning_status.get_text(), AUTH_TEXT)
+                win.destroy()
+        win = self.ready_reasoning()
+        with mock.patch.object(window, "run_reasoning_queue", side_effect=RuntimeError("echo secret-value")):
+            win._run_reasoning_worker((), "https://first.test/v1", "secret-value", window.ReasoningConfig())
+        events = []
+        while not win._events.empty():
+            events.append(win._events.get_nowait())
+        self.assertIn(("reasoning_error", "echo [redacted]"), events)
+        self.assertIn(("reasoning_exit", win._queue_generation), events)
+
+    def test_stale_worker_exit_cannot_clear_a_newer_queue(self):
+        win = self.ready_reasoning()
+        win._queue_active = True
+        stale = win._queue_generation
+        win._queue_generation += 1
+        win._events.put(("reasoning_exit", stale))
+        win._events.put(("queue_exit", stale))
+        win._drain_events()
+        self.assertTrue(win._queue_active)
+        win._events.put(("reasoning_exit", win._queue_generation))
+        win._drain_events()
+        self.assertFalse(win._queue_active)
+
+    def test_rejection_skips_unknown_and_zero_remain_distinct(self):
+        win = self.ready_reasoning()
+        self.start_without_worker(win)
+        attempts = [ReasoningAttempt("model-a", 1, "off", self.evidence(status="http_error", http=400, tokens=None)),
+                    ReasoningAttempt("model-a", 2, "off", skip_reason="Advertised request rejected earlier in this direction"),
+                    ReasoningAttempt("model-a", 3, "off", skip_reason="Advertised request rejected earlier in this direction")]
+        attempts += [ReasoningAttempt("model-a", index, "on", self.evidence(tokens=None)) for index in range(1, 4)]
+        for index, attempt in enumerate(attempts, 1):
+            win._handle_reasoning_progress(ReasoningProgress("probe_finished", "model-a", attempt.prompt_index,
+                                                            attempt.mode, index, 6, attempt))
+        win._handle_reasoning_progress(ReasoningProgress("queue_done", completed=6, total=6, reason="completed"))
+        summary = win._reasoning_rows["model-a"].summary
+        self.assertEqual((summary.off_status, summary.on_status), ("Advertised request rejected", "Inconclusive"))
+        self.assertEqual((summary.attempted, summary.resolved), (4, 6))
+        self.assertIn("4 requests sent · 2 skipped", win._reasoning_progress_count.get_text())
+        self.assertIn("Skipped: Advertised request rejected earlier", win._reasoning_detail_label.get_text())
+        self.assertIn("unknown: 3", win._reasoning_detail_label.get_text())
+        self.assertTrue(win._waiting_states["reasoning"]["model-a"].startswith("Finished with errors"))
+
+    def test_replacement_cancel_and_replace_preserve_other_workflows(self):
+        win = self.ready_reasoning()
+        self.start_without_worker(win)
+        self.complete(win)
+        snapshot = win._snapshots["reasoning"]
+        attempts = list(win._reasoning_attempts)
+        speed = RunRecord("model-a", 1, stream_result())
+        win._records = [speed]
+        win._capture_snapshot("latency", "https://first.test/v1", ["model-a"], (("Prompt", "Hi"),))
+        speed_snapshot = win._snapshots["latency"]
+        calls = self.open_replacement(win)
+        dialog, callback = calls[0]
+        self.assertEqual(dialog.get_message(), "Replace the reasoning results from this session?")
+        self.assertEqual(dialog.get_detail(), "Starting another reasoning check clears these results. They cannot be recovered.")
+        self.assertEqual(dialog.get_default_button(), 0)
+        self.assertTrue(win._replacement_pending)
+        self.answer_replacement(dialog, callback, 0)
+        self.assertEqual(win._reasoning_attempts, attempts)
+        self.assertIs(win._snapshots["reasoning"], snapshot)
+        calls = self.open_replacement(win)
+        self.answer_replacement(*calls[0], 1)
+        self.assertEqual(win._reasoning_attempts, [])
+        self.assertIsNot(win._snapshots["reasoning"], snapshot)
+        self.assertEqual(win._records, [speed])
+        self.assertIs(win._snapshots["latency"], speed_snapshot)
+        win._handle_reasoning_progress(ReasoningProgress("queue_done", total=6, reason="stopped"))
+        self.assertTrue(win._has_results("reasoning"))
+        self.assertEqual(len(self.open_replacement(win)), 1)
+        win._replacement_pending = False
+
+    def test_result_actions_and_shortcuts_select_exact_mode(self):
+        win = self.ready_reasoning()
+        self.start_without_worker(win)
+        self.complete(win)
+        snapshot = win._snapshots["reasoning"]
+        win._activate_result_shortcut("models")
+        self.assertEqual(win._stack.get_visible_child_name(), "setup")
+        self.assertEqual(win._test_type_value(), "reasoning")
+        win._stack.set_visible_child_name("reasoning")
+        with mock.patch.object(win, "_on_start") as start:
+            win._activate_result_shortcut("run")
+            start.assert_called_once()
+        self.assertIs(win._snapshots["reasoning"], snapshot)
+        win._setup_workflow("fingerprints")
+        self.assertEqual(win._test_type.get_selected(), 0)
+        win._setup_workflow("latency")
+        self.assertEqual(win._test_type.get_selected(), 1)
+        win._setup_workflow("reasoning")
+        self.assertEqual(win._test_type.get_selected(), 2)
+
+    def loopback_reasoning(self, protocol, behavior, *, metadata=True, state=None):
+        server, base_url = start_server(reasoning_behavior=behavior, reasoning_metadata=metadata)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        proxy = mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"})
+        proxy.start()
+        self.addCleanup(proxy.stop)
+        if state is None:
+            state = FakeState([Profile("c" * 32, "Reasoning loopback", base_url, protocol)],
+                              LastConfig(profile_id="c" * 32, test_type="reasoning"))
+        _app, win = self.patched_window(state)
+        self.pump_until(lambda: win._keys_loaded, "reasoning saved keys")
+        win._key_entry.set_text("test-key")
+        win._fetch_button.emit("clicked")
+        self.pump_until(lambda: win._models_fetched and not win._fetching, "reasoning model discovery")
+        for box in win._model_checkboxes:
+            box.set_active(True)
+        return server, win, state
+
+    def assert_loopback_result(self, server, win, protocol, behavior):
+        expected = {
+            "honor": ("Off observed", "Reasoning observed"),
+            "ignore-off": ("Reasoning observed despite off", "Reasoning observed"),
+            "ignore-on": ("Off observed", "Enabled reasoning not observed"),
+            "no-usage": ("Inconclusive", "Inconclusive"),
+        }
+        win._start_button.emit("clicked")
+        self.pump_until(lambda: not win._queue_active and len(win._reasoning_attempts) == 6,
+                        f"{protocol} {behavior} reasoning completion")
+        self.assertEqual(len(server.request_log), 6)
+        self.assertEqual({body["model"] for body in server.request_log}, {"mock-fast"})
+        for index, body in enumerate(server.request_log):
+            self.assertEqual(body["reasoning"], {"effort": "none" if index % 2 == 0 else "high"})
+            self.assertEqual(body["max_completion_tokens" if protocol == CHAT_COMPLETIONS else "max_output_tokens"], 4096)
+            self.assertNotIn("max_tokens", body)
+            self.assertTrue(body["stream"])
+            if protocol == CHAT_COMPLETIONS:
+                self.assertEqual(body["messages"], [{"role": "user", "content": PROMPTS[index // 2]}])
+                self.assertEqual(body["stream_options"], {"include_usage": True})
+            else:
+                self.assertEqual(body["input"], PROMPTS[index // 2])
+        summary = win._reasoning_rows["mock-fast"].summary
+        self.assertEqual((summary.off_status, summary.on_status), expected[behavior])
+        self.assertEqual((summary.attempted, summary.resolved), (6, 6))
+        self.assertEqual(win._waiting_states["reasoning"]["mock-slow"], "Not run · No advertised off capability")
+        self.assertNotIn("test-key", repr(win._snapshots["reasoning"]))
+        self.assertNotIn("test-key", repr(win._reasoning_eligibility))
+        self.assertNotIn("test-key", win._reasoning_detail_label.get_text())
+        self.assertNotIn("test-key", win._reasoning_technical_label.get_text())
+
+    def test_real_loopback_matrix_both_protocols_all_behaviors(self):
+        for protocol in (CHAT_COMPLETIONS, RESPONSES):
+            for behavior in ("honor", "ignore-off", "ignore-on", "no-usage"):
+                with self.subTest(protocol=protocol, behavior=behavior):
+                    server, win, _state = self.loopback_reasoning(protocol, behavior)
+                    self.assertEqual(win._checked_models(), ["mock-fast", "mock-slow"])
+                    self.assertTrue(win._start_button.get_sensitive())
+                    self.assert_loopback_result(server, win, protocol, behavior)
+                    win.destroy()
+
+    def test_real_loopback_id_only_saved_declaration_reopens_without_metadata(self):
+        server, win, state = self.loopback_reasoning(CHAT_COMPLETIONS, "honor", metadata=False)
+        self.assertFalse(win._start_button.get_sensitive())
+        win._open_capability("mock-fast")
+        dialog = win._capability_dialog
+        dialog.source_entry.set_text("Endpoint documentation supplied by operator")
+        dialog.preset_dropdown.set_selected(dialog.preset_names.index("Reasoning effort"))
+        win._save_capability(dialog)
+        self.assertTrue(win._start_button.get_sensitive())
+        win._save_config()
+        win.destroy()
+        _app, reopened = self.make_window(state)
+        self.pump_until(lambda: reopened._keys_loaded, "reopened saved keys")
+        reopened._key_entry.set_text("test-key")
+        reopened._fetch_button.emit("clicked")
+        self.pump_until(lambda: reopened._models_fetched and not reopened._fetching, "ID-only rediscovery")
+        self.assertEqual(reopened._model_discovery["mock-fast"].reasoning_claims, ())
+        self.assertEqual(reopened._checked_models(), ["mock-fast", "mock-slow"])
+        self.assertEqual(dict(reopened._editable_reasoning(["mock-fast"]))["mock-fast"].target.claim_source, "Sourced declaration")
+        reopened._open_capability("mock-fast")
+        self.assertEqual(reopened._capability_dialog.source_entry.get_text(), "Endpoint documentation supplied by operator")
+        reopened._capability_dialog.close()
+        self.assert_loopback_result(server, reopened, CHAT_COMPLETIONS, "honor")
 if __name__ == "__main__":
     unittest.main()

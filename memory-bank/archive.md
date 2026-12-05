@@ -6,6 +6,7 @@ investigating a specific past decision.
 ## 2026-12-05
 - Quarantined the harness-generated local config rather than guessing its original contents.
 - Added focused regressions and updated terminology/provenance/rerun documentation.
+- Implemented the approved critique fixes across fingerprint evidence, speed summaries, result provenance/actions, setup discovery, accessibility, and selection contrast.
 
 ## 2026-12-04
 - Replaced placeholder memory-bank content with source-grounded project documentation.

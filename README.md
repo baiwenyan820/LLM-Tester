@@ -5,8 +5,8 @@ exposed by OpenAI-compatible Chat Completions or Responses endpoints, with a
 separate fingerprint detection workflow that ranks model outputs against a
 fixed fingerprint library. Profiles (name, base URL, and protocol) are saved to
 `$XDG_CONFIG_HOME/llm-model-tester/profiles.json`; API keys are stored in the
-desktop Secret Service. Test results, including detection reports, exist only
-for the current session.
+desktop Secret Service. Test results, including detection reports and reasoning-control
+checks, exist only for the current session.
 
 ## Requirements
 
@@ -44,6 +44,15 @@ Fingerprint detection tests alone:
 
 ```bash
 python3 -m unittest tests.test_fingerprint -v
+```
+
+Focused networking, queue, saved-settings, and reasoning-control checks (run
+these from this directory; isolate configuration before importing the application):
+
+```bash
+isolation=$(mktemp -d)
+XDG_CONFIG_HOME="$isolation" PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3 -B -m unittest tests.test_api tests.test_runner tests.test_profiles tests.test_reasoning -v
+XDG_CONFIG_HOME="$isolation" PYTHONDONTWRITEBYTECODE=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3 -B -m unittest tests.test_ui -v
 ```
 
 ## Speed comparison
@@ -122,13 +131,64 @@ upstream model's identity. Confidence is the calibrated closed-set probability
 of the top candidate within that library, shown only when three valid samples
 produced a calibrated ranking; it is not general accuracy or identity certainty.
 
+## Reasoning controls
+
+Choose `Reasoning controls` to check whether an endpoint honors its advertised
+off/on controls. Only selected models with an explicit advertised off capability
+receive requests. The app recognizes supported-off endpoint metadata, not model
+names or family catalogs. Unknown, on-only, invalid, and conflicting models are
+skipped with visible reasons; fresh mandatory-reasoning claims cannot be overridden.
+Fetch models again after changing the endpoint or protocol.
+
+For ID-only discovery, open `Capability…` beside a model and enter an
+`Advertisement source (documentation URL or note)` declaring that this offering
+supports off. This is your sourced assertion, not verified documentation; the app
+does not fetch the note's URL. Guided presets show exact off/on JSON before Start;
+`Advanced JSON` accepts only validated reasoning controls. Low/minimal is positive
+on effort, never off; exclude/hide settings only suppress display and are not off.
+Settings can be saved without a source for metadata-qualified models, but do not
+grant eligibility if that metadata disappears.
+
+Each eligible model receives three fixed reasoning-demanding prompts, once off
+and once on, in prompt order: up to six sequential requests per model. These are
+stimuli, not answer-quality scores or requests for private thoughts. Independent
+limits default to 4,096 output tokens and 120 seconds per response; usage is always
+requested. There are no retries, dialect substitutions, or extra baseline calls.
+
+The result table keeps off and on findings separate:
+
+- Positive reported reasoning tokens, separately reported reasoning, or structured
+  reasoning evidence yields `Reasoning observed despite off` / `Reasoning observed`.
+  Evidence remains meaningful even if that response later stops or truncates.
+- `Off observed` requires all three off responses to complete successfully with
+  answers, explicit zero reasoning tokens, and no reasoning evidence.
+- `Enabled reasoning not observed` requires the same three explicit zeros for on.
+  Possible ignored enable control; all three completed on requests reported zero
+  reasoning tokens. Adaptive reasoning or provider telemetry may also explain this.
+- Missing telemetry, incomplete streams, refusals, length/filter limits, missing
+  answers, failures, or unrun work are `Inconclusive`, not proof of zero reasoning.
+
+An HTTP 400/422 means `Advertised request rejected`, not proof that a particular
+field caused it. The first rejection skips the two remaining requests in that
+direction; the opposite direction and other models continue. HTTP 401/403 stops
+the whole queue. Stop and errors retain completed and partial responses. Details
+show all six planned slots, `Unavailable` versus `0` counters, signals, and exact
+controls/source claims under `Technical details`. No live-provider finding proves
+hidden internal state or verifies differences between positive effort magnitudes.
+
+Declarations and canonical controls are saved with the last configuration for the
+exact profile ID, normalized endpoint scope, protocol, and model ID. Profile rename
+preserves scope; another endpoint/protocol/profile/model does not inherit claims.
+Removing a declaration affects only that offering. Results and frozen provenance
+stay session-only; later edits cannot relabel an existing check.
+
 ## Results and next actions
 
 Each workflow keeps its own results and immutable original test settings for
 the current session. Its result page shows the originating profile and safe
 endpoint summary, plus a collapsed `Original test settings` disclosure with the
-original selected models and measurement or detection settings, including the
-full speed prompt. Later Setup or profile edits do not relabel old results.
+original selected models and measurement, detection, or reasoning-control settings,
+including the full speed prompt. Later Setup or profile edits do not relabel old results.
 These settings contain no API key; endpoint user information, query, and
 fragment are omitted. Results and their original settings disappear when the
 app closes and are not exported or restored. Profiles and the editable last
@@ -137,7 +197,7 @@ configuration save automatically, while keys use the storage described above.
 Starting another test in the same workflow asks you to confirm replacing its
 existing results. Cancel keeps those results and original settings; Replace
 clears only that workflow's results after the new test passes validation. The
-other workflow's results and original settings remain intact.
+other workflows' results and original settings remain intact.
 
 Completed result pages offer `Run again`, `Change models`, and `Back to Setup`.
 `Run again` uses the current Setup settings, not the original test settings,
