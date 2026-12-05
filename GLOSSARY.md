@@ -121,7 +121,7 @@ An entry in a scored round's returned ranking, carrying a fingerprint-library mo
 _Avoid_: Model, endpoint profile
 
 **Confidence**:
-The calibrated closed-set probability of the top detector candidate within the fingerprint library. It is shown as “Probability within the fingerprint library” only when three valid samples produced a calibrated ranking, and it is not a general probability that the upstream model's identity is known.
+The calibrated closed-set probability of the top detector candidate within the fingerprint library. It appears as the table's `Probability within library` column, read in full as “Probability within the fingerprint library”, and is present only when three valid samples produced a calibrated ranking. It is not a general probability that the upstream model's identity is known.
 _Avoid_: Accuracy, identity proof, evidence status
 
 **Fingerprint library**:
@@ -135,3 +135,11 @@ _Avoid_: Fingerprint library (when quoting detector terminology)
 **Evidence status**:
 A description of whether a candidate ranking is complete, partial, uncalibrated, unavailable, or unusable. A complete ranking is complete for its scored round, even when fewer than all requested rounds scored. It is distinct from candidate probability and execution outcomes such as Failed or Stopped; retained scored evidence can coexist with a later execution failure.
 _Avoid_: Confidence, probability, execution outcome
+
+**Execution outcome**:
+The terminal status of a selected endpoint model's requested work: `Finished`, `Finished with errors`, `Stopped`, or `Not run`. It describes what happened during execution, not whether fingerprint evidence is valid or whether a candidate is correct.
+_Avoid_: Evidence status, confidence, identity result
+
+**Queue history**:
+The per-model record of execution outcomes and completion details retained after a comparison or detection queue reaches a terminal state. It remains available for reviewing errors, stops, and unrun models without duplicating the result table's evidence or measurements.
+_Avoid_: Evidence result, model verification

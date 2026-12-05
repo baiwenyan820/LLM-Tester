@@ -764,47 +764,67 @@ class ReadinessTests(UITestCase):
         watch.assert_called_once()
         idle.assert_called_once_with(win._ensure_models_visible)
 
-    def test_ensure_models_visible_only_advances_for_a_row_below_the_viewport(self) -> None:
+    def test_ensure_models_visible_aligns_the_models_section(self) -> None:
         win = self.ready_window()
         adjustment = mock.Mock()
+        adjustment.get_lower.return_value = 0
         adjustment.get_value.return_value = 40
         adjustment.get_page_size.return_value = 200
         adjustment.get_upper.return_value = 600
-        row = win._model_rows[0]
-        placeholder = win._models_placeholder
+        section = win._models_section
 
-        def rect(y: float, height: float):
+        def rect(y: float):
             bounds = mock.Mock()
             bounds.get_y.return_value = y
-            bounds.get_height.return_value = height
             return bounds
 
-        def run(y: float, height: float) -> None:
+        def run(found: bool, y: float = 0) -> None:
             with mock.patch.object(win._setup_scroller, "get_vadjustment", return_value=adjustment), \
-                    mock.patch.object(win._setup_scroller, "get_height", return_value=200), \
-                    mock.patch.object(row, "compute_bounds", return_value=(True, rect(y, height))), \
-                    mock.patch.object(placeholder, "compute_bounds", return_value=(True, rect(y, height))):
+                    mock.patch.object(section, "compute_bounds",
+                                      return_value=(found, rect(y) if found else None)):
                 win._ensure_models_visible()
 
-        run(220, 40)
-        value = adjustment.set_value.call_args.args[0]
-        self.assertGreater(value, 40)
-        self.assertGreaterEqual(value + 200, 260)
-        self.assertLessEqual(value, 400)
-
-        adjustment.reset_mock()
+        run(True, 220)
+        self.assertEqual(adjustment.set_value.call_args.args[0], 252)
+        adjustment.set_value.reset_mock()
         adjustment.get_value.return_value = 40
-        adjustment.get_page_size.return_value = 200
-        adjustment.get_upper.return_value = 600
-        run(10, 30)
+        run(True, 8)
         adjustment.set_value.assert_not_called()
-
-        adjustment.reset_mock()
+        adjustment.set_value.reset_mock()
         adjustment.get_value.return_value = 40
-        adjustment.get_page_size.return_value = 200
-        adjustment.get_upper.return_value = 600
-        run(800, 40)
+        run(True, 800)
         self.assertEqual(adjustment.set_value.call_args.args[0], 400)
+        adjustment.set_value.reset_mock()
+        win._watch_models_adjustment()
+        run(False)
+        adjustment.set_value.assert_not_called()
+        self.assertTrue(win._models_adjust_handler)
+        win.destroy()
+
+    def test_fetched_models_section_clears_the_autosave_caption(self) -> None:
+        win = self.ready_window()
+        win.set_default_size(820, 600)
+        win.present()
+        self.pump_until(
+            lambda: win.get_width() == 820 and win.get_height() == 600,
+            "reduced viewport size",
+        )
+        win._handle_models_ok([f"model-{index}" for index in range(8)])
+
+        def section_at_top() -> bool:
+            found, bounds = win._models_section.compute_bounds(win._setup_scroller)
+            return found and 0 <= bounds.get_y() <= 8
+
+        self.pump_until(section_at_top, "models section at the top of Setup")
+        found, section_bounds = win._models_section.compute_bounds(win._setup_scroller)
+        self.assertTrue(found)
+        self.assertGreaterEqual(section_bounds.get_y(), 0)
+        self.assertLessEqual(section_bounds.get_y(), 8)
+        found, caption_bounds = win._profile_caption.compute_bounds(win._setup_scroller)
+        self.assertTrue(found)
+        self.assertLessEqual(caption_bounds.get_y() + caption_bounds.get_height(), 0)
+        self.assertTrue(win._model_rows[0].get_visible())
+        self.assertNotIn(win._setup_scroller, list(self.ancestors(win._start_button)))
         win.destroy()
 
     def test_fetch_focus_hint_is_one_shot_and_keeps_errors(self) -> None:
@@ -1934,6 +1954,12 @@ class InterpretationTests(UITestCase):
         self.assertNotIn(win._fp_technical, self.ancestors(win._fp_failures))
         self.assertNotIn(win._fp_technical, self.ancestors(win._fp_interpretation))
 
+    def test_empty_failure_area_is_hidden(self) -> None:
+        win = self.ready_window(mode="fingerprints")
+        self.render_detection(win, parsed())
+        self.assertEqual(win._fp_failures.get_text(), "")
+        self.assertFalse(win._fp_failures.get_visible())
+
     def test_probability_boundaries_and_malformed_values_stay_separate_from_evidence(self) -> None:
         win = self.ready_window(mode="fingerprints")
         for probability, status, displayed in (
@@ -1986,8 +2012,8 @@ class InterpretationTests(UITestCase):
             "model-a: 1 of 1 attempted run succeeded. Median time to first text: 100.0 ms; "
             "median total duration: 0.500 s. Speed does not measure answer quality.",
         )
-        self.assertNotIn(interpretation, self.buffer_text(win._detail_buffer))
-        self.assertIn("Model: model-a", self.buffer_text(win._detail_buffer))
+        self.assertNotIn(interpretation, win._detail_label.get_text())
+        self.assertIn("Model: model-a", win._detail_label.get_text())
 
     def test_responses_speed_failure_offers_protocol_switch_and_summary_names_it(self) -> None:
         win = self.ready_window(mode="latency")
@@ -2040,12 +2066,13 @@ class ProgressAndStatusTests(UITestCase):
         win = self.ready_window(mode="latency")
         win._queue_active = True
         win._progress.set_fraction(0.0)
-        self.assertTrue(win._progress.get_show_text())
+        self.assertFalse(win._progress.get_show_text())
         win._handle_progress(
             Progress("run_started", model="model-a", run_index=1, completed=0, total=4)
         )
         self.assertEqual(win._progress.get_fraction(), 0.0)
         self.assertEqual(win._progress.get_text(), "0 of 4 runs")
+        self.assertEqual(win._progress_count.get_text(), "0 of 4 runs")
         self.assertEqual(
             win._run_status.get_text(),
             "model-a · run 1 · 0 of 4 runs finished. Waiting for the response…",
@@ -2064,6 +2091,11 @@ class ProgressAndStatusTests(UITestCase):
         )
         self.assertEqual(win._progress.get_fraction(), 0.25)
         self.assertEqual(win._progress.get_text(), "1 of 4 runs")
+        self.assertEqual(win._progress_count.get_text(), "1 of 4 runs")
+        win._progress.set_visible(True)
+        self.assertTrue(win._progress_count.get_visible())
+        win._progress.set_visible(False)
+        self.assertFalse(win._progress_count.get_visible())
 
     def test_speed_terminal_statuses_and_failure(self) -> None:
         win = self.ready_window(mode="latency")
@@ -2139,8 +2171,10 @@ class ProgressAndStatusTests(UITestCase):
         win._detection_activity = ""
         win._set_detection_status()
         self.assertTrue(win._fp_status.get_text().startswith("0 of 2 models finished"))
-        self.assertTrue(win._fp_progress.get_show_text())
+        self.assertFalse(win._fp_progress.get_show_text())
         self.assertEqual(win._fp_progress.get_text(), "0 of 2 models")
+        self.assertEqual(win._fp_progress_count.get_text(), "0 of 2 models")
+        self.assertTrue(win._fp_progress_count.get_visible())
 
         win._handle_detection_progress(
             DetectionProgress(
@@ -2189,9 +2223,13 @@ class ProgressAndStatusTests(UITestCase):
         queue = win._waiting_queues["fingerprints"]
         scroll = win._waiting_scrolls["fingerprints"]
         states = win._waiting_states["fingerprints"]
+        disclosure = win._queue_disclosures["fingerprints"]
         win._fp_progress.set_visible(True)
         self.assertTrue(scroll.get_visible())
-        self.assertIs(scroll.get_parent(), win._fp_waiting)
+        self.assertTrue(disclosure.get_expanded())
+        self.assertTrue(disclosure.get_visible())
+        self.assertIs(disclosure.get_child(), scroll)
+        self.assertIs(disclosure.get_parent(), win._fp_waiting)
         self.assertIs(win._waiting_rows["fingerprints"]["model-a"], queue.get_row_at_index(0))
         self.assertEqual([states["model-a"], states["model-b"]], ["Waiting", "Waiting"])
         row = win._waiting_rows["fingerprints"]["model-a"]
@@ -2233,11 +2271,12 @@ class ProgressAndStatusTests(UITestCase):
         self.assertEqual(
             win._fp_content_stack.get_visible_child_name(), "content"
         )
-        self.assertIs(scroll.get_parent(), win._result_contents["fingerprints"])
+        self.assertIs(disclosure.get_child(), scroll)
+        self.assertIs(disclosure.get_parent(), win._result_contents["fingerprints"])
         self.assertIs(
-            win._result_contents["fingerprints"].get_first_child(), scroll
+            win._result_contents["fingerprints"].get_first_child(), disclosure
         )
-        self.assertTrue(scroll.get_visible())
+        self.assertTrue(disclosure.get_visible())
 
         win._handle_detection_progress(
             DetectionProgress(
@@ -2245,18 +2284,28 @@ class ProgressAndStatusTests(UITestCase):
             )
         )
         self.assertEqual(states["model-b"], "Running · detecting 2 rounds")
-        win._handle_detection_progress(
-            DetectionProgress("queue_done", reason="stopped", completed=1, total=2)
-        )
+        with self.accessible_calls() as calls:
+            win._handle_detection_progress(
+                DetectionProgress("queue_done", reason="stopped", completed=1, total=2)
+            )
         self.assertEqual(states["model-a"], "Finished · 1/2 rounds produced a ranking.")
-        self.assertEqual(states["model-b"], "Stopped")
+        self.assertEqual(states["model-b"], "Stopped · No result returned; see status above.")
         self.assertFalse(win._fp_progress.get_visible())
         self.assertFalse(win._queue_active)
-        self.assertIs(scroll.get_parent(), win._result_contents["fingerprints"])
-        self.assertTrue(scroll.get_visible())
+        self.assertIs(disclosure.get_child(), scroll)
+        self.assertIs(disclosure.get_parent(), win._result_contents["fingerprints"])
+        self.assertIs(win._result_contents["fingerprints"].get_first_child(), disclosure)
+        self.assertFalse(disclosure.get_expanded())
+        summary = "Queue history — Finished: 1 · Stopped: 1"
+        self.assertEqual(disclosure.get_label_widget().get_text(), summary)
+        self.assertEqual(
+            self.accessible_value(calls, disclosure, Gtk.AccessibleProperty.LABEL),
+            summary,
+        )
 
     def test_detection_finished_queue_retains_the_evidence_count_with_the_error(self) -> None:
         win = self.ready_window(mode="fingerprints")
+        disclosure = win._queue_disclosures["fingerprints"]
         win._queue_active = True
         win._reset_waiting_queue("fingerprints", ["model-a"])
         win._handle_detection_progress(
@@ -2270,29 +2319,83 @@ class ProgressAndStatusTests(UITestCase):
         )
         self.assertEqual(
             win._waiting_states["fingerprints"]["model-a"],
-            "Finished · 0/2 rounds produced a ranking. connection reset",
+            "Finished with errors · 0/2 rounds produced a ranking. connection reset",
+        )
+        with self.accessible_calls() as calls:
+            win._handle_detection_progress(
+                DetectionProgress("queue_done", reason="error", completed=1, total=1)
+            )
+        summary = "Queue history — Finished with errors: 1"
+        self.assertEqual(disclosure.get_label_widget().get_text(), summary)
+        self.assertEqual(
+            self.accessible_value(calls, disclosure, Gtk.AccessibleProperty.LABEL),
+            summary,
         )
 
         win._detection_results = []
         win._reset_waiting_queue("fingerprints", ["model-a"])
+        win._queue_active = True
         win._handle_detection_progress(
             DetectionProgress(
                 "model_finished",
                 model="model-a",
                 completed=1,
                 total=1,
-                result=replace(parsed([], cancelled=True), model="model-a"),
+                result=replace(
+                    parsed([], cancelled=True),
+                    model="model-a",
+                    error="cancelled by user",
+                ),
             )
         )
         self.assertEqual(
             win._waiting_states["fingerprints"]["model-a"],
-            "Finished · 0/2 rounds produced a ranking. Stopped.",
+            "Stopped · 0/2 rounds produced a ranking. Detection stopped; completed rounds are retained.",
+        )
+        win._handle_detection_progress(
+            DetectionProgress("queue_done", reason="stopped", completed=1, total=1)
+        )
+        self.assertEqual(
+            disclosure.get_label_widget().get_text(),
+            "Queue history — Stopped: 1",
+        )
+
+        failed_round = scored_round(index=2)
+        failed_round["samples"][0]["error"] = "response timed out"
+        win._detection_results = []
+        win._reset_waiting_queue("fingerprints", ["model-a"])
+        win._queue_active = True
+        win._handle_detection_progress(
+            DetectionProgress(
+                "model_finished",
+                model="model-a",
+                completed=1,
+                total=1,
+                result=replace(
+                    parsed([failed_round], cancelled=True),
+                    model="model-a",
+                    error="cancelled by user",
+                ),
+            )
+        )
+        with self.accessible_calls() as calls:
+            win._handle_detection_progress(
+                DetectionProgress("queue_done", reason="stopped", completed=1, total=1)
+            )
+        summary = "Queue history — Stopped: 1 (1 with errors)"
+        self.assertEqual(disclosure.get_label_widget().get_text(), summary)
+        self.assertEqual(
+            self.accessible_value(calls, disclosure, Gtk.AccessibleProperty.LABEL),
+            summary,
         )
 
     def test_detection_stop_before_any_result_replaces_the_waiting_copy(self) -> None:
         win = self.ready_window(mode="fingerprints")
         win._queue_active = True
         win._reset_waiting_queue("fingerprints", ["model-a", "model-b"])
+        disclosure = win._queue_disclosures["fingerprints"]
+        self.assertTrue(disclosure.get_expanded())
+        self.assertTrue(disclosure.get_visible())
         win._handle_detection_progress(
             DetectionProgress(
                 "model_started", model="model-a", rounds=1, completed=0, total=2
@@ -2304,7 +2407,7 @@ class ProgressAndStatusTests(UITestCase):
         )
         self.assertFalse(win._fp_progress.get_visible())
         states = win._waiting_states["fingerprints"]
-        self.assertEqual(states["model-a"], "Stopped")
+        self.assertEqual(states["model-a"], "Stopped · No result returned; see status above.")
         self.assertEqual(states["model-b"], "Not run")
         self.assertEqual(win._fp_content_stack.get_visible_child_name(), "waiting")
         waiting = win._fp_content_stack.get_child_by_name("waiting")
@@ -2313,9 +2416,11 @@ class ProgressAndStatusTests(UITestCase):
         self.assertIsNotNone(
             self.find_label(
                 waiting,
-                "Review the queue and status above, then return to Setup to try again.",
+                "Open Queue history to review each model, or return to Setup to try again.",
             )
         )
+        self.assertFalse(disclosure.get_expanded())
+        self.assertTrue(disclosure.get_visible())
         self.assertTrue(win._waiting_scrolls["fingerprints"].get_visible())
 
         win._reset_waiting_queue("fingerprints", ["model-c"])
@@ -2328,7 +2433,10 @@ class ProgressAndStatusTests(UITestCase):
         win._handle_detection_progress(
             DetectionProgress("queue_done", reason="auth", completed=0, total=1)
         )
-        self.assertEqual(win._waiting_states["fingerprints"]["model-c"], "Stopped")
+        self.assertEqual(
+            win._waiting_states["fingerprints"]["model-c"],
+            "Finished with errors · No result returned; see status above.",
+        )
         self.assertEqual(win._fp_status.get_text(), AUTH_TEXT)
 
     def test_speed_queue_tracks_runs_and_retains_the_completed_final_detail(self) -> None:
@@ -2338,11 +2446,13 @@ class ProgressAndStatusTests(UITestCase):
         win._queue_active = True
         win._reset_waiting_queue("latency", ["model-a", "model-b"])
         scroll = win._waiting_scrolls["latency"]
+        disclosure = win._queue_disclosures["latency"]
         win._progress.set_visible(True)
         win._rebuild_results()
         self.assertEqual(win._results_content_stack.get_visible_child_name(), "waiting")
         self.assertTrue(scroll.get_visible())
-        self.assertIs(scroll.get_parent(), win._results_waiting)
+        self.assertIs(disclosure.get_child(), scroll)
+        self.assertIs(disclosure.get_parent(), win._results_waiting)
 
         win._handle_progress(
             Progress("run_started", model="model-a", run_index=1, completed=0, total=4)
@@ -2368,8 +2478,9 @@ class ProgressAndStatusTests(UITestCase):
         self.assertEqual(win._progress.get_fraction(), 0.25)
         self.assertEqual(win._progress.get_text(), "1 of 4 runs")
         self.assertEqual(win._results_content_stack.get_visible_child_name(), "content")
-        self.assertIs(scroll.get_parent(), win._result_contents["latency"])
-        self.assertIs(win._result_contents["latency"].get_first_child(), scroll)
+        self.assertIs(disclosure.get_child(), scroll)
+        self.assertIs(disclosure.get_parent(), win._result_contents["latency"])
+        self.assertIs(win._result_contents["latency"].get_first_child(), disclosure)
 
         win._handle_progress(
             Progress("run_started", model="model-a", run_index=2, completed=1, total=4)
@@ -2389,16 +2500,24 @@ class ProgressAndStatusTests(UITestCase):
                 record=RunRecord("model-a", 2, stream_result()),
             )
         )
-        win._handle_progress(
-            Progress("queue_done", reason="stopped", completed=2, total=4)
-        )
+        with self.accessible_calls() as calls:
+            win._handle_progress(
+                Progress("queue_done", reason="stopped", completed=2, total=4)
+            )
         self.assertEqual(
-            win._waiting_states["latency"]["model-a"], "Finished run 2 of 2"
+            win._waiting_states["latency"]["model-a"], "Finished · Finished run 2 of 2."
         )
         self.assertEqual(win._waiting_states["latency"]["model-b"], "Not run")
         self.assertFalse(win._progress.get_visible())
-        self.assertIs(scroll.get_parent(), win._result_contents["latency"])
-        self.assertTrue(scroll.get_visible())
+        self.assertIs(disclosure.get_child(), scroll)
+        self.assertIs(disclosure.get_parent(), win._result_contents["latency"])
+        self.assertFalse(disclosure.get_expanded())
+        summary = "Queue history — Finished: 1 · Not run: 1"
+        self.assertEqual(disclosure.get_label_widget().get_text(), summary)
+        self.assertEqual(
+            self.accessible_value(calls, disclosure, Gtk.AccessibleProperty.LABEL),
+            summary,
+        )
 
     def test_speed_queue_distinguishes_partial_running_and_unrun_models(self) -> None:
         win = self.ready_window(mode="latency", prompt="Ready")
@@ -2427,16 +2546,26 @@ class ProgressAndStatusTests(UITestCase):
             Progress("queue_done", reason="stopped", completed=1, total=9)
         )
         states = win._waiting_states["latency"]
-        self.assertEqual(states["model-a"], "Stopped · Finished run 1 of 3")
-        self.assertEqual(states["model-b"], "Stopped")
+        self.assertEqual(states["model-a"], "Stopped · Finished run 1 of 3.")
+        self.assertEqual(states["model-b"], "Stopped · No result returned; see status above.")
         self.assertEqual(states["model-c"], "Not run")
+        self.assertEqual(
+            win._queue_disclosures["latency"].get_label_widget().get_text(),
+            "Queue history — Stopped: 2 · Not run: 1",
+        )
 
     def test_starting_a_mode_resets_only_its_queue(self) -> None:
         win = self.ready_window()
         win._reset_waiting_queue("fingerprints", ["old-a", "old-b"])
         win._reset_waiting_queue("latency", ["old-a"])
+        latency_disclosure = win._queue_disclosures["latency"]
         with self.accessible_calls() as calls:
             win._reset_waiting_queue("fingerprints", ["new-a"])
+        disclosure = win._queue_disclosures["fingerprints"]
+        self.assertTrue(disclosure.get_expanded())
+        self.assertTrue(disclosure.get_visible())
+        self.assertTrue(latency_disclosure.get_expanded())
+        self.assertTrue(latency_disclosure.get_visible())
         self.assertEqual(
             list(win._waiting_states["fingerprints"]), ["new-a"]
         )
@@ -2450,6 +2579,31 @@ class ProgressAndStatusTests(UITestCase):
                 Gtk.AccessibleProperty.LABEL,
             ),
             "new-a: Waiting",
+        )
+
+    def test_terminal_queue_summary_counts_each_outcome_once(self) -> None:
+        win = self.ready_window(mode="latency", prompt="Ready")
+        win._speed_runs = 1
+        win._selected_models = ["model-a", "model-b", "model-c", "model-d"]
+        win._queue_active = True
+        win._reset_waiting_queue("latency", ["model-a", "model-b", "model-c", "model-d"])
+        win._records = [
+            RunRecord("model-a", 1, stream_result()),
+            RunRecord("model-b", 1, stream_result(status="error", error="HTTP 500", http_status=500)),
+        ]
+        for model in ("model-a", "model-b", "model-c"):
+            win._update_waiting_model("latency", model, "Running run 1 of 1")
+        win._finish_waiting_queue("latency", "stopped")
+        states = win._waiting_states["latency"]
+        self.assertEqual(states["model-a"], "Finished · Finished run 1 of 1.")
+        self.assertEqual(
+            states["model-b"], "Finished with errors · Finished run 1 of 1. 1 run failed."
+        )
+        self.assertEqual(states["model-c"], "Stopped · No result returned; see status above.")
+        self.assertEqual(states["model-d"], "Not run")
+        self.assertEqual(
+            win._queue_disclosures["latency"].get_label_widget().get_text(),
+            "Queue history — Finished: 1 · Finished with errors: 1 · Stopped: 1 · Not run: 1",
         )
 
     def test_terminal_outcomes_are_announced(self) -> None:
@@ -2549,20 +2703,31 @@ class LayoutAndAccessibilityTests(UITestCase):
                 win._result_panes_by_mode["fingerprints"].get_position(), expected
             )
 
-    def test_result_detail_scrollers_use_natural_heights_without_fixed_minimums(self) -> None:
+    def test_speed_reading_area_shares_one_scroller(self) -> None:
         win = self.ready_window()
-        speed_technical = win._speed_technical.get_child()
-        self.assertIsInstance(speed_technical, Gtk.ScrolledWindow)
-        self.assertTrue(speed_technical.get_propagate_natural_height())
-        self.assertEqual(speed_technical.get_max_content_height(), 180)
-        self.assertEqual(speed_technical.get_min_content_height(), -1)
-        self.assertFalse(speed_technical.get_vexpand())
+        scroller = win._speed_reading_scroll
+        policy = scroller.get_policy()
+        self.assertEqual(policy[0], Gtk.PolicyType.NEVER)
+        self.assertEqual(policy[1], Gtk.PolicyType.AUTOMATIC)
+        self.assertTrue(scroller.get_vexpand())
+        self.assertEqual(scroller.get_min_content_height(), 120)
+        reading = self.scroll_child(scroller)
+        self.assertIs(reading.get_first_child(), win._detail_label)
+        self.assertIs(win._detail_label.get_next_sibling(), win._speed_technical)
+        self.assertIs(win._speed_technical.get_child(), win._speed_technical_label)
+        for label in (win._detail_label, win._speed_technical_label):
+            self.assertTrue(label.get_wrap())
+            self.assertEqual(label.get_wrap_mode(), Pango.WrapMode.WORD_CHAR)
+            self.assertTrue(label.get_selectable())
+            self.assertTrue(label.has_css_class("monospace"))
 
-        speed_detail = win._detail_view.get_parent()
-        self.assertIsInstance(speed_detail, Gtk.ScrolledWindow)
-        self.assertTrue(speed_detail.get_vexpand())
-        self.assertFalse(speed_detail.get_propagate_natural_height())
-        self.assertEqual(speed_detail.get_min_content_height(), -1)
+        win._result_rows = {f"model-{index}": mock.Mock() for index in range(5)}
+        paned = win._result_panes_by_mode["latency"]
+        paned.set_position(250)
+        win._speed_technical.set_expanded(True)
+        with mock.patch.object(paned, "get_height", return_value=0):
+            win._fit_result_panes("latency")
+        self.assertEqual(paned.get_position(), 250)
 
         fp_technical = win._fp_technical.get_child()
         self.assertIsInstance(fp_technical, Gtk.ScrolledWindow)
@@ -2580,6 +2745,7 @@ class LayoutAndAccessibilityTests(UITestCase):
         self.assertEqual(evidence_scroll.get_max_content_height(), 320)
         self.assertEqual(evidence_scroll.get_min_content_height(), -1)
         self.assertFalse(evidence_scroll.get_vexpand())
+        self.assertFalse(evidence_scroll.get_has_frame())
 
     def test_expanded_technical_details_rebalance_and_clamp_result_panes(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -2621,49 +2787,6 @@ class LayoutAndAccessibilityTests(UITestCase):
         win._detection_rows = {}
         fit(True, 700)
         self.assertEqual(paned.get_position(), 10)
-
-    def test_speed_detail_reserve_latches_while_technical_is_expanded(self) -> None:
-        win = self.ready_window(mode="latency")
-        win._result_rows = {f"model-{index}": mock.Mock() for index in range(5)}
-        paned = win._result_panes_by_mode["latency"]
-        paned.set_position(250)
-        disclosure = mock.Mock()
-        disclosure.measure.return_value = (180, 180)
-        lower = mock.Mock()
-        lower.measure.return_value = (150, 150)
-        primary = win._detail_view.get_parent()
-
-        def fit(expanded: bool, height: int) -> None:
-            with mock.patch.object(
-                win._speed_technical, "get_expanded", return_value=expanded
-            ), mock.patch.object(
-                win._speed_technical, "get_child", return_value=disclosure
-            ), mock.patch.object(
-                paned, "get_width", return_value=800
-            ), mock.patch.object(
-                paned, "get_height", return_value=height
-            ), mock.patch.object(
-                paned, "get_end_child", return_value=lower
-            ), mock.patch.object(
-                primary, "get_mapped", return_value=True
-            ), mock.patch.object(
-                primary, "get_height", return_value=45
-            ):
-                win._fit_result_panes("latency")
-
-        fit(True, 368)
-        self.assertEqual(win._speed_detail_reserve, 45)
-        self.assertEqual(paned.get_position(), 25)
-        fit(True, 368)
-        self.assertEqual(paned.get_position(), 25)
-        fit(False, 700)
-        self.assertEqual(win._speed_detail_reserve, 0)
-        self.assertEqual(paned.get_position(), 250)
-
-        win._speed_detail_reserve = 45
-        win._result_rows = {}
-        fit(True, 368)
-        self.assertEqual(win._speed_detail_reserve, 0)
 
     def test_reduced_width_panes_share_horizontal_adjustment(self) -> None:
         state = FakeState(make_profiles())
@@ -2729,14 +2852,14 @@ class LayoutAndAccessibilityTests(UITestCase):
                 "Fingerprint detection progress",
             )
             self.assertEqual(
-                self.accessible_value(calls, win._detail_view, Gtk.AccessibleProperty.LABEL),
+                self.accessible_value(calls, win._detail_label, Gtk.AccessibleProperty.DESCRIPTION),
                 "Speed comparison details",
             )
             self.assertEqual(
                 self.accessible_value(
                     calls,
-                    win._speed_technical_view,
-                    Gtk.AccessibleProperty.LABEL,
+                    win._speed_technical_label,
+                    Gtk.AccessibleProperty.DESCRIPTION,
                 ),
                 "Speed comparison technical details",
             )
@@ -2822,12 +2945,14 @@ class LayoutAndAccessibilityTests(UITestCase):
                 win._fp_status,
                 win._speed_interpretation,
                 win._fp_interpretation,
+                win._models_placeholder.get_child(),
             ):
                 self.assertFalse(widget.has_css_class("dim-label"))
             win.destroy()
 
     def test_fingerprint_header_tooltips_and_long_value_tooltips(self) -> None:
-        win = self.ready_window(mode="fingerprints")
+        with self.accessible_calls() as calls:
+            win = self.ready_window(mode="fingerprints")
         content = win._fp_content_stack.get_child_by_name("content")
         self.assertEqual(
             self.find_label(content, "Rounds scored").get_tooltip_text(),
@@ -2837,9 +2962,17 @@ class LayoutAndAccessibilityTests(UITestCase):
             self.find_label(content, "Latest candidate").get_tooltip_text(),
             "First candidate in the latest scored round.",
         )
+        probability_header = self.find_label(content, "Probability\nwithin library")
+        self.assertIsNotNone(probability_header)
         self.assertEqual(
-            self.find_label(content, "Probability").get_tooltip_text(),
-            "Probability within the fingerprint library; unavailable without three valid samples and a calibrated ranking.",
+            probability_header.get_tooltip_text(),
+            "Probability within the fingerprint library; unavailable without three valid samples and a calibrated ranking. Calibration converts a candidate's score into a probability among the models in that library, not among all possible models.",
+        )
+        self.assertEqual(
+            self.accessible_value(
+                calls, probability_header, Gtk.AccessibleProperty.LABEL
+            ),
+            "Probability within the fingerprint library",
         )
 
         long_model = "m" * 160
@@ -2894,12 +3027,12 @@ class LayoutAndAccessibilityTests(UITestCase):
         win._rebuild_results()
         grid = win._results_list.get_row_at_index(0).get_child()
         self.assertIsNone(grid.get_child_at(4, 0))
-        detail = self.buffer_text(win._detail_buffer)
+        detail = win._detail_label.get_text()
         self.assertIn("response: Hello", detail)
         self.assertNotIn("decode tok/s", detail)
         self.assertNotIn("First byte", detail)
         self.assertFalse(win._speed_technical.get_expanded())
-        technical = self.buffer_text(win._speed_technical_buffer)
+        technical = win._speed_technical_label.get_text()
         for value in ("First byte 80.0 ms", "Time to first text 100.0 ms", "Tokens 3",
                       "decode tok/s 6.0", "Stream-gaps p50 20.0 ms, p95 20.0 ms, max 20.0 ms",
                       "finish_reason=stop"):
@@ -3203,7 +3336,9 @@ class SelectionContrastTests(UITestCase):
             "theme_selected_fg_color": (1.0, 1.0, 1.0),
             "theme_text_color": (0.0, 0.0, 0.0), "theme_base_color": (1.0, 1.0, 1.0),
         }
-        with mock.patch.object(win, "_theme_color", side_effect=colors.get), mock.patch.object(win._selection_provider, "load_from_string") as load:
+        with mock.patch.object(win, "_theme_color", side_effect=colors.get), \
+                mock.patch.object(win, "_active_theme_name", return_value="Adwaita"), \
+                mock.patch.object(win._selection_provider, "load_from_string") as load:
             win._refresh_selection_contrast()
             css = load.call_args.args[0]
             self.assertEqual(css, f".{win._selection_class} row:selected label {{ color: rgb(0, 0, 0); }}")
@@ -3220,6 +3355,22 @@ class SelectionContrastTests(UITestCase):
             win._refresh_selection_contrast()
             load.assert_called_with("")
 
+
+
+    def test_breeze_scrollbar_minimums_are_scoped_to_the_window(self) -> None:
+        win = self.ready_window()
+        self.assertTrue(win.has_css_class(win._window_css_class))
+        expected = (
+            f".{win._window_css_class} scrollbar.vertical slider {{ min-width: 8px; }}\n"
+            f".{win._window_css_class} scrollbar.horizontal slider {{ min-height: 8px; }}"
+        )
+        for theme in ("Breeze", "Breeze-Dark"):
+            with self.subTest(theme=theme), \
+                    mock.patch.object(win, "_active_theme_name", return_value=theme), \
+                    mock.patch.object(win, "_theme_color", return_value=None), \
+                    mock.patch.object(win._selection_provider, "load_from_string") as load:
+                win._refresh_selection_contrast()
+                load.assert_called_once_with(expected)
 
 
 @unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
@@ -3286,7 +3437,7 @@ class LoopbackUiTests(UITestCase):
             row = win._results_list.get_row_at_index(index)
             win._results_list.select_row(row)
             win._on_result_selected(win._results_list, row)
-            self.assertIn(row.model_name, self.buffer_text(win._detail_buffer))
+            self.assertIn(row.model_name, win._detail_label.get_text())
         self.assertIn("Speed does not measure answer quality", win._speed_interpretation.get_text())
 
     def test_speed_loopback_auth_failure_keeps_completed_records(self) -> None:
@@ -3306,7 +3457,7 @@ class LoopbackUiTests(UITestCase):
         first_row = win._results_list.get_row_at_index(0)
         win._results_list.select_row(first_row)
         win._on_result_selected(win._results_list, first_row)
-        self.assertIn("HTTP 401", self.buffer_text(win._detail_buffer))
+        self.assertIn("HTTP 401", win._detail_label.get_text())
         second_row = win._results_list.get_row_at_index(1)
         win._results_list.select_row(second_row)
         win._on_result_selected(win._results_list, second_row)

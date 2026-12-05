@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import time
@@ -12,7 +13,7 @@ import httpx
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from .api import CHAT_COMPLETIONS, RESPONSES, fetch_models, measure_stream
 from .fingerprint import (
@@ -145,7 +146,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self._model_filter_term = ""
         self._first_model_mapped = False
         self._models_adjust_handler = 0
-        self._speed_detail_reserve = 0
         self._selected_models: list[str] = []
         self._records: list[RunRecord] = []
         self._selected_model: str | None = None
@@ -185,6 +185,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._waiting_scrolls: dict[str, Gtk.ScrolledWindow] = {}
         self._waiting_boxes: dict[str, Gtk.Box] = {}
         self._waiting_copy: dict[str, tuple[Gtk.Label, Gtk.Label]] = {}
+        self._queue_disclosures: dict[str, Gtk.Expander] = {}
         self._result_contents: dict[str, Gtk.Box] = {}
         self._speed_runs = 0
         self._install_result_actions()
@@ -237,6 +238,18 @@ class MainWindow(Gtk.ApplicationWindow):
     def _caption(self, text: str) -> Gtk.Label:
         label = Gtk.Label(label=text, xalign=0)
         label.set_wrap(True)
+        return label
+
+    def _reading_label(self, description: str) -> Gtk.Label:
+        label = Gtk.Label(xalign=0)
+        label.set_wrap(True)
+        label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        label.set_selectable(True)
+        label.set_focusable(True)
+        label.add_css_class("monospace")
+        for side in ("top", "bottom", "start", "end"):
+            getattr(label, f"set_margin_{side}")(8)
+        label.update_property([Gtk.AccessibleProperty.DESCRIPTION], [description])
         return label
 
     def _protocol_value(self) -> str:
@@ -418,7 +431,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self._models_placeholder.set_selectable(False)
         self._models_placeholder.set_activatable(False)
         placeholder_label = self._caption("No models loaded yet. Fetch models to begin.")
-        placeholder_label.add_css_class("dim-label")
         for side in ("top", "bottom", "start", "end"):
             getattr(placeholder_label, f"set_margin_{side}")(8)
         self._models_placeholder.set_child(placeholder_label)
@@ -440,6 +452,7 @@ class MainWindow(Gtk.ApplicationWindow):
         models_actions.append(self._clear_models_button)
         models_actions.append(self._models_count)
         models_section.append(models_actions)
+        self._models_section = models_section
         page.append(models_section)
 
         test_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -585,11 +598,18 @@ class MainWindow(Gtk.ApplicationWindow):
         )
 
         self._progress = Gtk.ProgressBar()
-        self._progress.set_show_text(True)
+        self._progress.set_show_text(False)
         self._progress.set_visible(False)
         self._progress.update_property([Gtk.AccessibleProperty.LABEL], ["Speed comparison progress"])
+        self._progress_count = self._caption("")
+        self._progress_count.set_visible(False)
+        self._progress_bindings = [
+            self._progress.bind_property("text", self._progress_count, "label", GObject.BindingFlags.SYNC_CREATE),
+            self._progress.bind_property("visible", self._progress_count, "visible", GObject.BindingFlags.SYNC_CREATE),
+        ]
         self._run_status = self._caption("")
         self._run_status.set_focusable(True)
+        page.append(self._progress_count)
         page.append(self._progress)
         page.append(self._run_status)
         self._result_context(page, "latency")
@@ -636,52 +656,22 @@ class MainWindow(Gtk.ApplicationWindow):
         results_scroll.set_vexpand(True)
         results_scroll.set_child(self._results_list)
 
-        self._detail_view = Gtk.TextView()
-        self._detail_view.set_editable(False)
-        self._detail_view.set_cursor_visible(False)
-        self._detail_view.set_monospace(True)
-        self._detail_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        self._detail_view.set_top_margin(8)
-        self._detail_view.set_bottom_margin(8)
-        self._detail_view.set_left_margin(8)
-        self._detail_view.set_right_margin(8)
-        self._detail_buffer = self._detail_view.get_buffer()
-        self._detail_view.update_property([Gtk.AccessibleProperty.LABEL], ["Speed comparison details"])
-        detail_scroll = Gtk.ScrolledWindow()
-        detail_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        detail_scroll.set_vexpand(True)
-        detail_scroll.set_has_frame(True)
-        detail_scroll.set_child(self._detail_view)
-
-        self._speed_technical_view = Gtk.TextView()
-        self._speed_technical_view.set_editable(False)
-        self._speed_technical_view.set_cursor_visible(False)
-        self._speed_technical_view.set_monospace(True)
-        self._speed_technical_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        self._speed_technical_view.set_top_margin(8)
-        self._speed_technical_view.set_bottom_margin(8)
-        self._speed_technical_view.set_left_margin(8)
-        self._speed_technical_view.set_right_margin(8)
-        self._speed_technical_buffer = self._speed_technical_view.get_buffer()
-        self._speed_technical_view.update_property(
-            [Gtk.AccessibleProperty.LABEL], ["Speed comparison technical details"]
-        )
-        technical_scroll = Gtk.ScrolledWindow()
-        technical_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        technical_scroll.set_propagate_natural_height(True)
-        technical_scroll.set_max_content_height(180)
-        technical_scroll.set_has_frame(True)
-        technical_scroll.set_child(self._speed_technical_view)
+        self._detail_label = self._reading_label("Speed comparison details")
+        self._speed_technical_label = self._reading_label("Speed comparison technical details")
+        reading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        reading.append(self._detail_label)
         self._speed_technical = Gtk.Expander(label="Technical details")
-        self._speed_technical.set_child(technical_scroll)
-        self._speed_technical.connect("notify::expanded", lambda *_: self._fit_result_panes("latency"))
-        detail_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        detail_box.set_vexpand(True)
-        detail_box.append(detail_scroll)
-        detail_box.append(self._speed_technical)
+        self._speed_technical.set_child(self._speed_technical_label)
+        reading.append(self._speed_technical)
+        self._speed_reading_scroll = Gtk.ScrolledWindow()
+        self._speed_reading_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._speed_reading_scroll.set_vexpand(True)
+        self._speed_reading_scroll.set_min_content_height(120)
+        self._speed_reading_scroll.set_has_frame(True)
+        self._speed_reading_scroll.set_child(reading)
 
         self._speed_interpretation = self._caption("")
-        self._result_panes("latency", content, header_grid, results_scroll, detail_box, self._speed_interpretation)
+        self._result_panes("latency", content, header_grid, results_scroll, self._speed_reading_scroll, self._speed_interpretation)
         self._results_content_stack.set_visible_child_name("empty")
         self._stack.add_titled(page, "results", "Speed results")
 
@@ -710,16 +700,24 @@ class MainWindow(Gtk.ApplicationWindow):
         page.set_margin_start(12)
         page.set_margin_end(12)
         page.append(self._caption(
-            "Rankings compare replies with a fixed fingerprint library of known model fingerprints. "
-            "They do not verify the endpoint's identity. A probability is available only with "
-            "three valid samples and a calibrated ranking."
+            "Rankings compare replies with a fixed fingerprint library of known model fingerprints; "
+            "they do not verify the endpoint's identity. A probability needs three valid samples and "
+            "a calibrated ranking. Calibration converts a candidate's score into a probability among "
+            "the models in that library, not among all possible models."
         ))
         self._fp_progress = Gtk.ProgressBar()
-        self._fp_progress.set_show_text(True)
+        self._fp_progress.set_show_text(False)
         self._fp_progress.set_visible(False)
         self._fp_progress.update_property([Gtk.AccessibleProperty.LABEL], ["Fingerprint detection progress"])
+        self._fp_progress_count = self._caption("")
+        self._fp_progress_count.set_visible(False)
+        self._fp_progress_bindings = [
+            self._fp_progress.bind_property("text", self._fp_progress_count, "label", GObject.BindingFlags.SYNC_CREATE),
+            self._fp_progress.bind_property("visible", self._fp_progress_count, "visible", GObject.BindingFlags.SYNC_CREATE),
+        ]
         self._fp_status = self._caption("")
         self._fp_status.set_focusable(True)
+        page.append(self._fp_progress_count)
         page.append(self._fp_progress)
         page.append(self._fp_status)
         self._result_context(page, "fingerprints")
@@ -736,7 +734,7 @@ class MainWindow(Gtk.ApplicationWindow):
         header.set_margin_start(6)
         header.set_margin_end(6)
         for column, (title, width) in enumerate((
-            ("Model", 0), ("Rounds scored", 12), ("Latest candidate", 24), ("Evidence status", 28), ("Probability", 12)
+            ("Model", 0), ("Rounds scored", 12), ("Latest candidate", 24), ("Evidence status", 28), ("Probability\nwithin library", 12)
         )):
             label = Gtk.Label(label=title, xalign=0 if column == 0 else 1)
             label.set_width_chars(width)
@@ -746,8 +744,10 @@ class MainWindow(Gtk.ApplicationWindow):
             tooltips = ("Endpoint model being tested.", "Rounds producing a ranking / requested rounds.",
                         "First candidate in the latest scored round.",
                         "Whether the retained ranking is complete, partial, or unsuitable for a probability.",
-                        "Probability within the fingerprint library; unavailable without three valid samples and a calibrated ranking.")
+                        "Probability within the fingerprint library; unavailable without three valid samples and a calibrated ranking. Calibration converts a candidate's score into a probability among the models in that library, not among all possible models.")
             label.set_tooltip_text(tooltips[column])
+            if column == 4:
+                label.update_property([Gtk.AccessibleProperty.LABEL], ["Probability within the fingerprint library"])
             header.attach(label, column, 0, 1, 1)
         self._fp_list = Gtk.ListBox()
         self._fp_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
@@ -772,10 +772,10 @@ class MainWindow(Gtk.ApplicationWindow):
         detail_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         detail_scroll.set_propagate_natural_height(True)
         detail_scroll.set_max_content_height(320)
-        detail_scroll.set_has_frame(True)
         evidence = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self._fp_failures = self._caption("")
         self._fp_failures.set_focusable(True)
+        self._fp_failures.set_visible(False)
         evidence.append(self._fp_failures)
         self._fp_technical = Gtk.Expander(label="Technical details")
         raw_scroll = Gtk.ScrolledWindow()
@@ -829,7 +829,15 @@ class MainWindow(Gtk.ApplicationWindow):
         scroll.set_has_frame(True)
         scroll.set_child(queue)
         scroll.set_visible(False)
-        waiting.append(scroll)
+        label = self._caption("Model queue")
+        label.set_wrap(True)
+        disclosure = Gtk.Expander()
+        disclosure.set_label_widget(label)
+        disclosure.set_child(scroll)
+        disclosure.set_visible(False)
+        disclosure.update_property([Gtk.AccessibleProperty.LABEL], ["Model queue"])
+        waiting.append(disclosure)
+        self._queue_disclosures[mode] = disclosure
         self._waiting_queues[mode] = queue
         self._waiting_rows[mode] = {}
         self._waiting_states[mode] = {}
@@ -868,6 +876,11 @@ class MainWindow(Gtk.ApplicationWindow):
             queue.append(row)
             self._waiting_rows[mode][model] = row
             self._update_waiting_model(mode, model, "Waiting")
+        disclosure = self._queue_disclosures[mode]
+        disclosure.get_label_widget().set_text("Model queue")
+        disclosure.update_property([Gtk.AccessibleProperty.LABEL], ["Model queue"])
+        disclosure.set_expanded(True)
+        disclosure.set_visible(bool(models))
         self._waiting_scrolls[mode].set_visible(bool(models))
 
     def _update_waiting_model(self, mode: str, model: str | None, state: str) -> None:
@@ -878,33 +891,85 @@ class MainWindow(Gtk.ApplicationWindow):
         row.get_child().get_last_child().set_text(state)
         row.update_property([Gtk.AccessibleProperty.LABEL], [f"{model}: {state}"])
 
+    def _fingerprint_outcome(self, result: ModelDetection) -> tuple[str, bool]:
+        round_errored = any(round_.error or round_.sample_errors for round_ in result.rounds)
+        progress = f"{result.scored_rounds}/{result.requested_rounds} rounds produced a ranking."
+        if result.cancelled:
+            return f"Stopped · {progress} Detection stopped; completed rounds are retained.", round_errored
+        errored = bool(result.error or round_errored)
+        if errored:
+            return f"Finished with errors · {progress} {result.error or 'Errors recorded; see results.'}", errored
+        return f"Finished · {progress}", False
+
     def _finish_waiting_queue(self, mode: str, reason: str) -> None:
         latest_runs = {record.model: record for record in self._records} if mode == "latency" else {}
-        for model, state in self._waiting_states[mode].items():
-            if mode == "latency":
-                latest = latest_runs.get(model)
-                if latest is not None and latest.run_index == self._speed_runs and latest.result.status != "cancelled":
-                    continue
-                if latest is not None:
-                    state = f"Stopped · Finished run {latest.run_index} of {self._speed_runs}"
+        detections = {result.model: result for result in self._detection_results} if mode == "fingerprints" else {}
+        records_by_model = ({model: [record for record in self._records if record.model == model]
+                             for model in self._waiting_states[mode]} if mode == "latency" else {})
+        counts = {"Finished": 0, "Finished with errors": 0, "Stopped": 0, "Not run": 0}
+        stopped_errors = 0
+        for model, current in self._waiting_states[mode].items():
+            started = current.startswith("Running")
+            errored = False
+            if mode == "fingerprints":
+                result = detections.get(model)
+                if result is None:
+                    state = ("Finished with errors · No result returned; see status above."
+                             if started and reason in ("error", "auth") else
+                             "Stopped · No result returned; see status above." if started else "Not run")
                 else:
-                    state = "Stopped" if state.startswith("Running") else "Not run"
-            elif state.startswith("Finished"):
-                continue
+                    state, errored = self._fingerprint_outcome(result)
             else:
-                state = "Stopped" if state.startswith("Running") else "Not run"
+                latest = latest_runs.get(model)
+                if latest is None:
+                    state = ("Finished with errors · No result returned; see status above."
+                             if started and reason in ("error", "auth") else
+                             "Stopped · No result returned; see status above." if started else "Not run")
+                else:
+                    failed = sum(record.result.status not in ("ok", "cancelled")
+                                 for record in records_by_model[model])
+                    errored = failed > 0
+                    run_text = f"Finished run {latest.run_index} of {self._speed_runs}."
+                    if latest.run_index == self._speed_runs and latest.result.status != "cancelled":
+                        state = (f"Finished · {run_text}" if not failed else
+                                 f"Finished with errors · {run_text} {_count_text(failed, 'run')} failed.")
+                    elif reason in ("error", "auth") and failed:
+                        state = f"Finished with errors · {run_text} {_count_text(failed, 'run')} failed."
+                    else:
+                        state = f"Stopped · {run_text}"
             self._update_waiting_model(mode, model, state)
+            key = ("Finished with errors" if state.startswith("Finished with errors") else
+                   "Finished" if state.startswith("Finished") else
+                   "Stopped" if state.startswith("Stopped") else "Not run")
+            counts[key] += 1
+            if key == "Stopped" and errored:
+                stopped_errors += 1
+        parts = []
+        for key in ("Finished", "Finished with errors", "Stopped", "Not run"):
+            if counts[key]:
+                part = f"{key}: {counts[key]}"
+                if key == "Stopped" and stopped_errors:
+                    part += f" ({stopped_errors} with errors)"
+                parts.append(part)
+        summary = "Queue history — " + " · ".join(parts)
+        disclosure = self._queue_disclosures[mode]
+        disclosure.get_label_widget().set_text(summary)
+        disclosure.update_property([Gtk.AccessibleProperty.LABEL], [summary])
+        disclosure.set_expanded(False)
+        disclosure.set_visible(bool(self._waiting_rows[mode]))
 
     def _show_result_state(self, mode: str, has_results: bool, active: bool) -> None:
         stack = self._results_content_stack if mode == "latency" else self._fp_content_stack
-        scroll = self._waiting_scrolls[mode]
+        disclosure = self._queue_disclosures[mode]
         target = self._result_contents[mode] if has_results else self._waiting_boxes[mode]
-        parent = scroll.get_parent()
-        if parent is not target:
-            parent.remove(scroll)
-            target.prepend(scroll)
+        if disclosure.get_parent() is not target:
+            disclosure.get_parent().remove(disclosure)
+            if has_results:
+                target.prepend(disclosure)
+            else:
+                target.append(disclosure)
         has_queue = bool(self._waiting_rows[mode])
-        scroll.set_visible(has_queue)
+        disclosure.set_visible(has_queue)
         heading, explanation = self._waiting_copy[mode]
         heading.set_text("Waiting for the first result" if active else "No results finished")
         if active:
@@ -914,7 +979,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 "Waiting for the first model to finish. Each round sends three prompts; completed evidence is kept if you stop."
             )
         else:
-            explanation.set_text("Review the queue and status above, then return to Setup to try again.")
+            explanation.set_text("Open Queue history to review each model, or return to Setup to try again.")
         stack.set_visible_child_name("content" if has_results else "waiting" if active or has_queue else "empty")
 
     def _result_context(self, page: Gtk.Box, mode: str) -> None:
@@ -1033,6 +1098,9 @@ class MainWindow(Gtk.ApplicationWindow):
         target = next((box for row, box in zip(self._model_rows, self._model_checkboxes) if row.get_visible()),
                       self._search if self._model_rows else self._fetch_button)
         target.grab_focus()
+        GLib.idle_add(self._ensure_models_visible)
+        if self._setup_scroller.get_mapped():
+            GLib.timeout_add(50, self._ensure_models_visible)
 
     def _reveal_models(self) -> bool:
         if self._model_checkboxes:
@@ -1067,28 +1135,25 @@ class MainWindow(Gtk.ApplicationWindow):
             self._models_adjust_handler = 0
 
     def _ensure_models_visible(self) -> bool:
-        if not self._model_rows:
-            self._stop_watching_models_adjustment()
-            return GLib.SOURCE_REMOVE
-        if self._fetch_focus_hint and not self._model_checkboxes[0].has_focus():
+        if self._fetch_focus_hint and self._model_checkboxes and not self._model_checkboxes[0].has_focus():
             self._model_checkboxes[0].grab_focus()
-        found, bounds = self._model_rows[0].compute_bounds(self._setup_scroller)
-        if found:
-            adjustment = self._setup_scroller.get_vadjustment()
-            bottom = bounds.get_y() + bounds.get_height()
-            viewport = adjustment.get_page_size()
-            if viewport > 0 and bottom > viewport:
-                wanted = adjustment.get_value() + bottom - viewport + 8
-                target = min(adjustment.get_upper() - viewport, wanted)
-                adjustment.set_value(target)
-                if target + 0.5 < wanted:
-                    return GLib.SOURCE_REMOVE
-        # The map callback retries against the final viewport when the first
-        # allocation is still incomplete.
+        found, bounds = self._models_section.compute_bounds(self._setup_scroller)
+        if not found:
+            return GLib.SOURCE_REMOVE
+        adjustment = self._setup_scroller.get_vadjustment()
+        viewport = adjustment.get_page_size()
+        if viewport <= 0:
+            return GLib.SOURCE_REMOVE
+        desired = adjustment.get_value() + bounds.get_y() - 8
+        target = max(adjustment.get_lower(), min(adjustment.get_upper() - viewport, desired))
+        if abs(target - adjustment.get_value()) > 0.5:
+            adjustment.set_value(target)
         self._stop_watching_models_adjustment()
         return GLib.SOURCE_REMOVE
 
     def _install_selection_contrast(self) -> None:
+        self._window_css_class = f"app-window-{id(self)}"
+        self.add_css_class(self._window_css_class)
         self._selection_provider = Gtk.CssProvider()
         self._selection_class = f"result-selection-{id(self)}"
         for listbox in (self._fp_list, self._results_list):
@@ -1098,10 +1163,22 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._theme_settings is None or self._selection_display is None:
             return
         Gtk.StyleContext.add_provider_for_display(self._selection_display, self._selection_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        signals = ["notify::gtk-theme-name"]
+        if self._theme_settings.find_property("gtk-interface-color-scheme") is not None:
+            signals.append("notify::gtk-interface-color-scheme")
+        elif self._theme_settings.find_property("gtk-application-prefer-dark-theme") is not None:
+            signals.append("notify::gtk-application-prefer-dark-theme")
         self._theme_handlers = [self._theme_settings.connect(signal, self._refresh_selection_contrast)
-                                for signal in ("notify::gtk-theme-name", "notify::gtk-application-prefer-dark-theme")]
+                                for signal in signals]
         self._refresh_selection_contrast()
         self.connect("destroy", self._cleanup_selection_contrast)
+
+    def _active_theme_name(self) -> str:
+        override = os.environ.get("GTK_THEME", "").split(":", 1)[0].strip()
+        if override:
+            return override
+        settings = getattr(self, "_theme_settings", None)
+        return settings.get_property("gtk-theme-name") if settings is not None else ""
 
     def _theme_color(self, name: str) -> tuple[float, float, float] | None:
         # Named-color lookup is deprecated in GTK4, but keeps this repair theme-owned.
@@ -1114,11 +1191,14 @@ class MainWindow(Gtk.ApplicationWindow):
         candidates = tuple(color for name in ("theme_text_color", "theme_base_color")
                            if (color := self._theme_color(name)) is not None)
         chosen = _selection_foreground(background, foreground, candidates) if background is not None and foreground is not None else None
-        css = ""
+        parts = []
         if chosen is not None:
             red, green, blue = (round(value * 255) for value in chosen)
-            css = f".{self._selection_class} row:selected label {{ color: rgb({red}, {green}, {blue}); }}"
-        self._selection_provider.load_from_string(css)
+            parts.append(f".{self._selection_class} row:selected label {{ color: rgb({red}, {green}, {blue}); }}")
+        if self._active_theme_name() in ("Breeze", "Breeze-Dark"):
+            parts.append(f".{self._window_css_class} scrollbar.vertical slider {{ min-width: 8px; }}")
+            parts.append(f".{self._window_css_class} scrollbar.horizontal slider {{ min-height: 8px; }}")
+        self._selection_provider.load_from_string("\n".join(parts))
 
     def _cleanup_selection_contrast(self, *_: Any) -> None:
         if getattr(self, "_theme_settings", None) is not None:
@@ -1160,27 +1240,14 @@ class MainWindow(Gtk.ApplicationWindow):
         paned = self._result_panes_by_mode.get(mode)
         rows = self._result_rows if mode == "latency" else self._detection_rows
         count = len(rows)
-        if mode == "latency" and count == 0:
-            self._speed_detail_reserve = 0
         if paned is not None and count > 0:
             position = min(250, max(120, 36 + count * 44))
-            technical = self._speed_technical if mode == "latency" else self._fp_technical
-            if technical.get_expanded():
-                disclosure_height = technical.get_child().measure(Gtk.Orientation.VERTICAL, paned.get_width())[1]
+            if mode == "fingerprints" and self._fp_technical.get_expanded():
+                disclosure_height = self._fp_technical.get_child().measure(Gtk.Orientation.VERTICAL, paned.get_width())[1]
                 position = max(64, position - min(180, disclosure_height))
             height = paned.get_height()
             if height > 0:
                 lower_minimum = paned.get_end_child().measure(Gtk.Orientation.VERTICAL, paned.get_width())[0]
-                if mode == "latency":
-                    primary = self._detail_view.get_parent()
-                    if technical.get_expanded() and primary is not None and primary.get_mapped():
-                        # Latch once so the layout settling does not undo the reserve;
-                        # about four lines of run detail survive either theme.
-                        if not self._speed_detail_reserve and primary.get_height() < 90:
-                            self._speed_detail_reserve = 90 - primary.get_height()
-                        position = max(0, position - self._speed_detail_reserve)
-                    else:
-                        self._speed_detail_reserve = 0
                 position = min(position, max(0, height - lower_minimum))
             if paned.get_position() != position:
                 paned.set_position(position)
@@ -1261,6 +1328,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._fp_detail_buffer.set_text("")
             self._fp_interpretation.set_text("")
             self._fp_failures.set_text("")
+            self._fp_failures.set_visible(False)
             return
         target = self._detection_rows.get(previous) if previous else None
         self._fp_list.select_row(target or next(iter(self._detection_rows.values())))
@@ -1271,6 +1339,8 @@ class MainWindow(Gtk.ApplicationWindow):
     ) -> None:
         if row is None:
             self._fp_interpretation.set_text("")
+            self._fp_failures.set_text("")
+            self._fp_failures.set_visible(False)
             return
         self._selected_detection_model = row.model_name
         result = next(item for item in self._detection_results if item.model == row.model_name)
@@ -1303,6 +1373,7 @@ class MainWindow(Gtk.ApplicationWindow):
             lines.append("No rounds were returned.")
         self._fp_detail_buffer.set_text("\n".join(lines))
         self._fp_failures.set_text("\n".join(failures))
+        self._fp_failures.set_visible(bool(failures))
 
     def _detection_interpretation(self, result: ModelDetection) -> str:
         latest = result.latest_scored_round
@@ -1394,7 +1465,8 @@ class MainWindow(Gtk.ApplicationWindow):
                     detail += " " + (result.error or "Stopped.")
                 self._detection_target = result.model
                 self._detection_activity = detail
-                self._update_waiting_model("fingerprints", result.model, f"Finished · {detail}")
+                outcome, _ = self._fingerprint_outcome(result)
+                self._update_waiting_model("fingerprints", result.model, outcome)
                 self._set_detection_status()
         elif progress.kind == "queue_done":
             self._queue_active = False
@@ -2186,8 +2258,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self._show_result_state("latency", bool(self._records), active)
         if not self._result_rows:
             self._selected_model = None
-            self._detail_buffer.set_text("")
-            self._speed_technical_buffer.set_text("")
+            self._detail_label.set_text("")
+            self._speed_technical_label.set_text("")
             self._speed_interpretation.set_text("")
             return
         target = self._result_rows.get(previous) if previous is not None else None
@@ -2272,8 +2344,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 lines.append(f"response: {result.content}")
             if result.error:
                 lines.append(f"error: {result.error}")
-        self._detail_buffer.set_text("\n".join(lines))
-        self._speed_technical_buffer.set_text("\n".join(technical))
+        self._detail_label.set_text("\n".join(lines))
+        self._speed_technical_label.set_text("\n".join(technical))
 
     def _handle_keys_loaded(
         self, payload: tuple[dict[str, str], str | None]

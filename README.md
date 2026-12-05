@@ -92,13 +92,16 @@ requires a nonempty API key and the installed local detector. `Speed comparison`
 requires a prompt and keeps its optional-key behavior for endpoints that accept
 requests without a key. The app never installs or updates the detector.
 
-While either test runs, a per-model queue shows waiting, running, and finished
-states alongside textual progress (`2 of 5 models` or `3 of 10 runs`). The queue
-keeps final states visible, including models not run after an interruption;
-completed results and evidence remain available.
+While either test runs, a per-model queue shows waiting and running states
+alongside textual progress (`2 of 5 models` or `3 of 10 runs`). When the queue
+stops, its disclosure collapses to a summary with `Finished`, `Finished with
+errors`, `Stopped`, and `Not run` counts; opening `Queue history` keeps each
+model's terminal detail, including models not run after an interruption.
+Completed results and evidence remain available. These are execution outcomes,
+independent of evidence status and probability.
 
 The model row shows the latest scored round's top candidate, an Evidence status,
-and a separate Probability. A complete ranking is labelled `Round 1 complete`
+and a separate `Probability within library` column. A complete ranking is labelled `Round 1 complete`
 for one requested round, or `Round 1 complete · 1/2 scored` when only one of two
 requested rounds scored. Complete describes that scored round, not completion
 of every requested round. Other evidence statuses are Partial ranking,
