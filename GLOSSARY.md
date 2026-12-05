@@ -74,6 +74,14 @@ _Avoid_: Reasoning compliance proof, model-quality benchmark
 One exact disabling request paired with its matching enabling request. Different payload pairs are different variants; request acceptance and reasoning evidence belong to the variant, not the model name alone.
 _Avoid_: Model capability, interchangeable dialect
 
+**Configured control**:
+The exact off/on control variant selected before a reasoning-control check. It is the primary control for that check, not proof of support.
+_Avoid_: Best variant, verified control
+
+**Exploratory control**:
+An additional control variant tested for an eligible model. Its inclusion is not an additional advertised-capability claim.
+_Avoid_: Provider-supported control, model-wide verdict
+
 **Parameter sweep**:
 One reasoning-control check trying multiple control variants for the same eligible endpoint model and protocol.
 _Avoid_: Effort-magnitude benchmark, arbitrary parameter guessing
@@ -93,6 +101,10 @@ _Avoid_: Observed reasoning, reasoning off
 **Advertised capability**:
 A claim tied to a particular endpoint model and protocol, separate from observed behavior.
 _Avoid_: Verified capability, model-family inference
+
+**Provider claim**:
+A statement from endpoint metadata or a user-recorded source that a particular endpoint model and protocol support a reasoning control. It is an advertised capability, not observed test evidence.
+_Avoid_: Test result, verified support
 
 **Observed reasoning**:
 Reasoning-specific response evidence, distinct from answer text and from the request's selected effort.

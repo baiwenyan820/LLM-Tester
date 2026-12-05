@@ -202,9 +202,10 @@ class UITestCase(unittest.TestCase):
 
     @staticmethod
     def _dispose_window(win) -> None:
-        dialog = getattr(win, "_capability_dialog", None)
-        if dialog is not None:
-            dialog.close()
+        for name in ("_capability_dialog", "_replacement_dialog"):
+            dialog = getattr(win, name, None)
+            if dialog is not None:
+                dialog.close()
         with contextlib.suppress(Exception):
             win.destroy()
 
@@ -308,27 +309,11 @@ class UITestCase(unittest.TestCase):
             node = node.get_parent()
 
     def open_replacement(self, win):
-        calls = []
+        win._start_button.emit("clicked")
+        return win._replacement_dialog
 
-        def capture(dialog, parent, cancellable, callback):
-            calls.append((dialog, callback))
-
-        patcher = mock.patch.object(Gtk.AlertDialog, "choose", capture)
-        patcher.start()
-        try:
-            win._start_button.emit("clicked")
-        finally:
-            patcher.stop()
-        return calls
-
-    def answer_replacement(self, dialog, callback, choice) -> None:
-        def finish(_dialog, _result):
-            if isinstance(choice, BaseException):
-                raise choice
-            return choice
-
-        with mock.patch.object(Gtk.AlertDialog, "choose_finish", finish):
-            callback(dialog, None)
+    def answer_replacement(self, dialog, accepted) -> None:
+        (dialog.replace_button if accepted else dialog.cancel_button).emit("clicked")
 
     def render_detection(self, win, result: ModelDetection) -> str:
         win._detection_results = [result]
@@ -750,14 +735,15 @@ class ReadinessTests(UITestCase):
                     mock.patch.object(window.GLib, "idle_add") as idle:
                 self.assertEqual(win._reveal_models(), GLib.SOURCE_REMOVE)
             focus.assert_called_once()
-            idle.assert_called_once_with(win._ensure_models_visible)
+            idle.assert_called_once_with(win._ensure_fetched_models_visible)
 
             win._rebuild_models([])
+            win._fetch_focus_hint = False
             with mock.patch.object(win._fetch_button, "grab_focus") as focus, \
                     mock.patch.object(window.GLib, "idle_add") as idle:
                 self.assertEqual(win._reveal_models(), GLib.SOURCE_REMOVE)
-            focus.assert_called_once()
-            idle.assert_called_once_with(win._ensure_models_visible)
+            focus.assert_not_called()
+            idle.assert_not_called()
             win.destroy()
 
     def test_first_model_map_focuses_once_and_reveals(self) -> None:
@@ -771,7 +757,7 @@ class ReadinessTests(UITestCase):
             win._on_first_model_mapped()
         focus.assert_called_once()
         watch.assert_called_once()
-        idle.assert_called_once_with(win._ensure_models_visible)
+        idle.assert_called_once_with(win._ensure_fetched_models_visible)
 
     def test_ensure_models_visible_aligns_the_models_section(self) -> None:
         win = self.ready_window()
@@ -810,7 +796,7 @@ class ReadinessTests(UITestCase):
         self.assertTrue(win._models_adjust_handler)
         win.destroy()
 
-    def test_fetched_models_section_clears_the_autosave_caption(self) -> None:
+    def test_fetched_first_model_remains_visible_without_forcing_section_alignment(self) -> None:
         win = self.ready_window()
         win.set_default_size(820, 600)
         win.present()
@@ -818,20 +804,14 @@ class ReadinessTests(UITestCase):
             lambda: win.get_width() == 820 and win.get_height() == 600,
             "reduced viewport size",
         )
-        win._handle_models_ok([DiscoveredModel(model) for model in [f"model-{index}" for index in range(8)]], win._discovery_scope())
+        win._handle_models_ok([DiscoveredModel(f"model-{index}") for index in range(8)], win._discovery_scope())
 
-        def section_at_top() -> bool:
-            found, bounds = win._models_section.compute_bounds(win._setup_scroller)
-            return found and 0 <= bounds.get_y() <= 8
+        def first_model_fits() -> bool:
+            found, bounds = win._model_rows[0].compute_bounds(win._setup_scroller)
+            return found and bounds.get_y() >= 0 and bounds.get_y() + bounds.get_height() <= win._setup_scroller.get_height()
 
-        self.pump_until(section_at_top, "models section at the top of Setup")
-        found, section_bounds = win._models_section.compute_bounds(win._setup_scroller)
-        self.assertTrue(found)
-        self.assertGreaterEqual(section_bounds.get_y(), 0)
-        self.assertLessEqual(section_bounds.get_y(), 8)
-        found, caption_bounds = win._profile_caption.compute_bounds(win._setup_scroller)
-        self.assertTrue(found)
-        self.assertLessEqual(caption_bounds.get_y() + caption_bounds.get_height(), 0)
+        self.pump_until(first_model_fits, "first fetched model within Setup")
+        self.assertFalse(win._connection_expander.get_expanded())
         self.assertTrue(win._model_rows[0].get_visible())
         self.assertNotIn(win._setup_scroller, list(self.ancestors(win._start_button)))
         win.destroy()
@@ -1444,17 +1424,17 @@ class ReplacementTests(UITestCase):
         win._capture_snapshot("latency", "https://first.test/v1", ["model-a"], (("Prompt", "Original"),))
         snapshot_before = win._snapshots["latency"]
 
-        calls = self.open_replacement(win)
-        self.assertEqual(len(calls), 1)
-        dialog, callback = calls[0]
-        self.assertEqual(dialog.get_message(), "Replace the speed results from this session?")
+        dialog = self.open_replacement(win)
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.heading.get_text(), "Replace the speed results from this session?")
         self.assertEqual(
-            dialog.get_detail(),
+            dialog.warning.get_text(),
             "Starting another speed comparison clears these results. They cannot be recovered.",
         )
-        self.assertEqual(list(dialog.get_buttons()), ["Cancel", "Replace"])
-        self.assertEqual(dialog.get_cancel_button(), 0)
-        self.assertEqual(dialog.get_default_button(), 0)
+        self.assertEqual([dialog.cancel_button.get_label(), dialog.replace_button.get_label()], ["Cancel", "Replace and run"])
+        self.assertIs(dialog.get_default_widget(), dialog.cancel_button)
+        self.assertTrue(dialog.get_modal())
+        self.assertIs(dialog.get_transient_for(), win)
         self.assertTrue(win._replacement_pending)
         self.assertFalse(win._start_button.get_sensitive())
         self.assertFalse(win._test_type.get_sensitive())
@@ -1465,7 +1445,7 @@ class ReplacementTests(UITestCase):
         focus = mock.patch.object(win._start_button, "grab_focus")
         focused = focus.start()
         try:
-            self.answer_replacement(dialog, callback, 0)
+            self.answer_replacement(dialog, False)
         finally:
             focus.stop()
         self.assertFalse(win._replacement_pending)
@@ -1480,36 +1460,33 @@ class ReplacementTests(UITestCase):
     def test_fingerprint_replacement_copy(self) -> None:
         win = self.ready_window(mode="fingerprints")
         win._detection_results = [parsed()]
-        calls = self.open_replacement(win)
-        self.assertEqual(len(calls), 1)
-        dialog, _callback = calls[0]
+        dialog = self.open_replacement(win)
+        self.assertIsNotNone(dialog)
         self.assertEqual(
-            dialog.get_message(), "Replace the fingerprint results from this session?"
+            dialog.heading.get_text(), "Replace the fingerprint results from this session?"
         )
         self.assertEqual(
-            dialog.get_detail(),
+            dialog.warning.get_text(),
             "Starting another fingerprint detection clears these results. They cannot be recovered.",
         )
-        self.assertEqual(list(dialog.get_buttons()), ["Cancel", "Replace"])
+        self.assertEqual(dialog.replace_button.get_label(), "Replace and run")
 
-    def test_dismissal_and_glib_error_behave_as_cancel(self) -> None:
+    def test_close_and_cancel_preserve_results(self) -> None:
         win = self.ready_window(mode="latency")
         win._selected_models = ["model-a"]
         win._records = [RunRecord("model-a", 1, stream_result())]
         win._rebuild_results()
         records_before = [id(record) for record in win._records]
 
-        calls = self.open_replacement(win)
-        dialog, callback = calls[0]
-        self.answer_replacement(dialog, callback, GLib.Error("dismissed"))
+        dialog = self.open_replacement(win)
+        dialog.close()
         self.assertFalse(win._replacement_pending)
         self.assertEqual([id(record) for record in win._records], records_before)
         self.assertTrue(win._start_button.get_sensitive())
         self.assertTrue(win._test_type.get_sensitive())
 
-        calls = self.open_replacement(win)
-        dialog, callback = calls[0]
-        self.answer_replacement(dialog, callback, 0)
+        dialog = self.open_replacement(win)
+        self.answer_replacement(dialog, False)
         self.assertFalse(win._replacement_pending)
         self.assertEqual([id(record) for record in win._records], records_before)
 
@@ -1520,9 +1497,8 @@ class ReplacementTests(UITestCase):
         win._rebuild_results()
         win._queue_active = True
         win._update_controls()
-        with mock.patch.object(Gtk.AlertDialog, "choose") as choose:
-            win._start_button.emit("clicked")
-        choose.assert_not_called()
+        win._start_button.emit("clicked")
+        self.assertIsNone(win._replacement_dialog)
         self.assertEqual(len(win._records), 1)
         self.assertFalse(win._replacement_pending)
         win._queue_active = False
@@ -1532,17 +1508,17 @@ class ReplacementTests(UITestCase):
         win._selected_models = ["model-a"]
         win._records = [RunRecord("model-a", 1, stream_result())]
         win._rebuild_results()
-        calls = self.open_replacement(win)
-        self.assertEqual(len(calls), 1)
-        with mock.patch.object(Gtk.AlertDialog, "choose") as choose:
-            win._start_button.emit("clicked")
-        choose.assert_not_called()
+        dialog = self.open_replacement(win)
+        self.assertIsNotNone(dialog)
+        pending = win._replacement_dialog
+        win._start_button.emit("clicked")
+        self.assertIs(win._replacement_dialog, pending)
         self.assertTrue(win._replacement_pending)
         self.assertFalse(win._base_entry.get_sensitive())
         self.assertFalse(win._test_type.get_sensitive())
         self.assertFalse(win._start_button.get_sensitive())
         self.assertFalse(win._stop_button.get_sensitive())
-        win._replacement_pending = False
+        dialog.cancel_button.emit("clicked")
 
     def test_close_clears_pending_and_ignores_a_late_replacement_callback(self) -> None:
         win = self.ready_window(mode="latency")
@@ -1550,13 +1526,12 @@ class ReplacementTests(UITestCase):
         win._records = [RunRecord("model-a", 1, stream_result())]
         win._rebuild_results()
         worker = self.patch_worker(win)
-        calls = self.open_replacement(win)
-        dialog, callback = calls[0]
+        dialog = self.open_replacement(win)
         self.assertTrue(win._replacement_pending)
 
         win._on_close_request(win)
         self.assertFalse(win._replacement_pending)
-        self.answer_replacement(dialog, callback, 1)
+        win._finish_replacement(dialog, True)
         self.assertFalse(win._replacement_pending)
         self.assertEqual(len(win._records), 1)
         self.assertEqual(win._stack.get_visible_child_name(), "setup")
@@ -1570,9 +1545,9 @@ class ReplacementTests(UITestCase):
         worker = self.patch_worker(win)
         with mock.patch.object(
             window, "save_config", side_effect=OSError("disk full")
-        ), mock.patch.object(Gtk.AlertDialog, "choose") as choose:
+        ):
             win._start_button.emit("clicked")
-        choose.assert_not_called()
+        self.assertIsNone(win._replacement_dialog)
         worker.assert_not_called()
         self.assertEqual(len(win._records), 1)
         self.assertFalse(win._queue_active)
@@ -1589,9 +1564,8 @@ class ReplacementTests(UITestCase):
         win._rebuild_results()
         worker = self.patch_worker(win)
         win._base_entry.set_text("bad")
-        with mock.patch.object(Gtk.AlertDialog, "choose") as choose:
-            win._start_button.emit("clicked")
-        choose.assert_not_called()
+        win._start_button.emit("clicked")
+        self.assertIsNone(win._replacement_dialog)
         worker.assert_not_called()
         self.assertEqual(len(win._records), 1)
         self.assertEqual(win._stack.get_visible_child_name(), "setup")
@@ -1612,10 +1586,9 @@ class ReplacementTests(UITestCase):
         snapshot_before = win._snapshots["latency"]
         worker = self.patch_worker(win)
 
-        calls = self.open_replacement(win)
-        dialog, callback = calls[0]
+        dialog = self.open_replacement(win)
         win._base_entry.set_text("bad")
-        self.answer_replacement(dialog, callback, 1)
+        self.answer_replacement(dialog, True)
         self.assertEqual(len(win._records), 2)
         self.assertEqual(win._selected_model, selected)
         self.assertIs(win._snapshots["latency"], snapshot_before)
@@ -1644,13 +1617,9 @@ class ReplacementTests(UITestCase):
             if saves == 2:
                 raise OSError("disk full")
 
-        calls = []
-        with mock.patch.object(window, "save_config", side_effect=fail_second), mock.patch.object(
-            Gtk.AlertDialog, "choose", lambda dialog, parent, cancellable, callback: calls.append((dialog, callback))
-        ):
-            win._start_button.emit("clicked")
-            dialog, callback = calls[0]
-            self.answer_replacement(dialog, callback, 1)
+        with mock.patch.object(window, "save_config", side_effect=fail_second):
+            dialog = self.open_replacement(win)
+            self.answer_replacement(dialog, True)
         self.assertEqual(saves, 2)
         self.assertEqual(len(win._records), 2)
         self.assertEqual(win._selected_model, selected)
@@ -1676,9 +1645,8 @@ class ReplacementTests(UITestCase):
         fingerprint_snapshot = win._snapshots["fingerprints"]
         worker = self.patch_worker(win)
 
-        calls = self.open_replacement(win)
-        dialog, callback = calls[0]
-        self.answer_replacement(dialog, callback, 1)
+        dialog = self.open_replacement(win)
+        self.answer_replacement(dialog, True)
         self.pump_until(lambda: worker.call_count == 1, "worker start")
         self.assertEqual(win._records, [])
         self.assertEqual(win._selected_model, "model-a")
@@ -1711,9 +1679,8 @@ class ReplacementTests(UITestCase):
         session_patch.start()
         self.addCleanup(session_patch.stop)
 
-        calls = self.open_replacement(win)
-        dialog, callback = calls[0]
-        self.answer_replacement(dialog, callback, 1)
+        dialog = self.open_replacement(win)
+        self.answer_replacement(dialog, True)
         self.assertEqual(win._detection_results, [])
         self.assertIsNone(win._selected_detection_model)
         self.assertEqual(len(win._records), 1)
@@ -1770,13 +1737,12 @@ class InterpretationTests(UITestCase):
     def test_calibrated_detection_interpretation(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed()
-        self.assertEqual(
-            win._detection_interpretation(result),
-            "Bank-First ranked first in round 1. Evidence status: Round 1 complete · 1/2 scored. "
-            "Probability within the fingerprint library: 75%. "
-            "This compares only models represented in that library, not all possible models. "
-            "1 of 2 requested rounds produced a ranking; this evidence comes from round 1.",
-        )
+        text = win._detection_interpretation(result)
+        self.assertIn("Evidence status: Round 1 complete", text)
+        self.assertIn("1 of 2 requested rounds produced a ranking", text)
+        self.assertIn("not a verified model identity", text)
+        self.assertNotIn("Bank-First", text)
+        self.assertNotIn("75%", text)
 
     def test_round_scope_is_visible_in_row_and_status(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -1784,7 +1750,7 @@ class InterpretationTests(UITestCase):
         win._rebuild_fingerprints()
         grid = win._fp_list.get_row_at_index(0).get_child()
         self.assertEqual(grid.get_child_at(1, 0).get_text(), "1 of 2")
-        self.assertEqual(grid.get_child_at(3, 0).get_text(), "Round 1 complete · 1/2 scored")
+        self.assertEqual(grid.get_child_at(3, 0).get_text(), "Round 1 complete")
         self.assertTrue(grid.get_child_at(3, 0).get_wrap())
         self.assertEqual(grid.get_child_at(3, 0).get_ellipsize(), Pango.EllipsizeMode.NONE)
         header = win._fp_content_stack.get_child_by_name("content")
@@ -1796,7 +1762,7 @@ class InterpretationTests(UITestCase):
         self.assertEqual(result.evidence_status, "Complete ranking")
         self.assertEqual(win._evidence_label(result), "Round 1 complete")
         interpretation = win._detection_interpretation(result)
-        self.assertIn("Bank-First ranked first in round 1.", interpretation)
+        self.assertNotIn("Bank-First", interpretation)
         self.assertIn("Evidence status: Round 1 complete.", interpretation)
         self.assertNotIn("1 of 1 requested rounds", interpretation)
 
@@ -1806,7 +1772,7 @@ class InterpretationTests(UITestCase):
         round_["samples"][0]["error"] = "HTTP 404"
         result = parsed([round_])
         hint = ("If this endpoint does not support Responses, change Protocol to "
-                "Chat Completions in Setup, then run again.")
+                "Chat Completions in Setup, then run current setup.")
         win._capture_snapshot(
             "fingerprints", "https://first.test/v1", ["model-a"], (("Protocol", "Responses"),)
         )
@@ -1822,46 +1788,38 @@ class InterpretationTests(UITestCase):
         round_["analysis"]["used_outputs"] = 1
         result = parsed([round_])
         self.assertEqual(result.evidence_status, "Partial ranking")
-        self.assertEqual(
-            win._detection_interpretation(result),
-            "Bank-First ranked first in round 1, but only 1 of 3 samples was valid in that round. "
-            "Evidence status: Partial ranking. A probability is unavailable because the evidence is incomplete. "
-            "Review sample errors before deciding whether to rerun. "
-            "1 of 2 requested rounds produced a ranking; this evidence comes from round 1.",
-        )
+        text = win._detection_interpretation(result)
+        self.assertIn("Only 1 of 3 samples was valid", text)
+        self.assertIn("probability is unavailable because the evidence is incomplete", text)
+        self.assertIn("Review sample errors", text)
+        self.assertIn("1 of 2 requested rounds produced a ranking", text)
         round_["analysis"]["used_outputs"] = 2
         self.assertIn("2 of 3 samples were valid", win._detection_interpretation(parsed([round_])))
 
     def test_not_a_model_reply_interpretation(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed([scored_round(label="Not like a language model reply")])
-        self.assertEqual(
-            win._detection_interpretation(result),
-            "Evidence status: No identified reply. The detector flagged the latest scored replies as not looking like normal "
-            "language-model replies. Do not treat its candidate ranking as identity evidence. "
-            "1 of 2 requested rounds produced a ranking; this evidence comes from round 1.",
-        )
+        text = win._detection_interpretation(result)
+        self.assertIn("Evidence status: No identified reply", text)
+        self.assertIn("Do not treat its candidate ranking as identity evidence", text)
+        self.assertIn("1 of 2 requested rounds produced a ranking", text)
 
     def test_uncalibrated_interpretation_never_claims_confidence(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed([scored_round(label="Uncalibrated ranking")])
         text = win._detection_interpretation(result)
-        self.assertEqual(
-            text,
-            "Bank-First ranked first in round 1. Evidence status: Uncalibrated ranking. A probability is unavailable. "
-            "Treat this as a lead relative to the fingerprint library; it is not a complete probability ranking. "
-            "1 of 2 requested rounds produced a ranking; this evidence comes from round 1.",
-        )
+        self.assertIn("Evidence status: Uncalibrated ranking", text)
+        self.assertIn("A probability is unavailable", text)
+        self.assertIn("not a complete probability ranking", text)
+        self.assertIn("1 of 2 requested rounds produced a ranking", text)
         self.assertNotIn("calibrated probability", text)
 
     def test_not_scored_interpretation(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed([])
         self.assertEqual(result.evidence_status, "No ranking")
-        self.assertEqual(
-            win._detection_interpretation(result),
-            "Evidence status: No ranking. No round produced a candidate ranking.",
-        )
+        self.assertIn("Evidence status: No ranking. No round produced a candidate ranking.",
+                      win._detection_interpretation(result))
 
     def test_later_unscored_round_is_reported_without_losing_retained_evidence(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -1869,8 +1827,8 @@ class InterpretationTests(UITestCase):
         self.assertEqual(result.evidence_status, "Complete ranking")
         self.assertEqual(result.calibrated_probability, 0.75)
         text = win._detection_interpretation(result)
-        self.assertIn("Probability within the fingerprint library: 75%", text)
-        self.assertIn("Evidence status: Round 1 complete · 1/2 scored", text)
+        self.assertNotIn("Probability within the fingerprint library", text)
+        self.assertIn("Evidence status: Round 1 complete", text)
         self.assertIn(
             "1 of 2 requested rounds produced a ranking; this evidence comes from round 1.",
             text,
@@ -1887,12 +1845,8 @@ class InterpretationTests(UITestCase):
         failed = parsed([no_score_round(1, "connection reset")])
         failed_text = win._detection_interpretation(failed)
         self.assertEqual(failed.evidence_status, "No ranking")
-        self.assertEqual(
-            failed_text,
-            "Evidence status: No ranking. No round produced a candidate ranking. "
-            "Some detection work failed. Check the connection, key and timeout, then review "
-            "the errors below before retrying.",
-        )
+        self.assertIn("Evidence status: No ranking. No round produced a candidate ranking.", failed_text)
+        self.assertIn("Some detection work failed. Check the connection, key and timeout", failed_text)
         self.assertEqual(failed_text.lower().count("review the errors below"), 1)
         self.assertNotIn("calibrated probability", failed_text)
 
@@ -1921,7 +1875,7 @@ class InterpretationTests(UITestCase):
         self.assertIn("score 0.100", calibrated)
         self.assertIn("raw probability 75.0%", calibrated)
         self.assertIn("raw probability 25.0%", calibrated)
-        self.assertIn("75%", win._fp_interpretation.get_text())
+        self.assertIn("75%", win._fp_finding_probability.get_text())
         self.assertNotIn("score 0.100", win._fp_interpretation.get_text())
 
         uncalibrated = self.render_detection(
@@ -1972,8 +1926,8 @@ class InterpretationTests(UITestCase):
     def test_probability_boundaries_and_malformed_values_stay_separate_from_evidence(self) -> None:
         win = self.ready_window(mode="fingerprints")
         for probability, status, displayed in (
-            (0.0, "Round 1 complete · 1/2 scored", "0%"),
-            (1.0, "Round 1 complete · 1/2 scored", "100%"),
+            (0.0, "Round 1 complete", "0%"),
+            (1.0, "Round 1 complete", "100%"),
             (None, "Uncalibrated ranking", window.DASH),
             ("invalid", "Uncalibrated ranking", window.DASH),
         ):
@@ -1989,7 +1943,7 @@ class InterpretationTests(UITestCase):
                     self.assertIn("Unavailable", grid.get_child_at(4, 0).get_tooltip_text())
                 else:
                     self.assertIn(f"Probability within the fingerprint library: {displayed}",
-                                  win._fp_interpretation.get_text())
+                                  win._fp_finding_probability.get_text())
 
     def test_speed_interpretations_cover_zero_attempts_failures_and_success(self) -> None:
         win = self.ready_window(mode="latency")
@@ -2036,7 +1990,7 @@ class InterpretationTests(UITestCase):
         ]
         win._rebuild_results()
         hint = ("If this endpoint does not support Responses, change Protocol to "
-                "Chat Completions in Setup, then run again.")
+                "Chat Completions in Setup, then run current setup.")
         win._capture_snapshot(
             "latency", "https://first.test/v1", ["model-a"], (("Protocol", "Responses"),)
         )
@@ -2129,9 +2083,11 @@ class ProgressAndStatusTests(UITestCase):
         self.assertEqual(len(win._records), 1)
 
         win._queue_active = True
+        win._connection_expander.set_expanded(False)
         win._handle_progress(Progress("queue_done", completed=1, total=2, reason="auth"))
         self.assertEqual(win._run_status.get_text(), AUTH_TEXT)
         self.assertEqual(len(win._records), 1)
+        self.assertTrue(win._connection_expander.get_expanded())
 
         win._queue_active = True
         win._handle_queue_error("boom")
@@ -2158,10 +2114,12 @@ class ProgressAndStatusTests(UITestCase):
         self.assertFalse(win._fp_progress.get_visible())
 
         win._queue_active = True
+        win._connection_expander.set_expanded(False)
         win._handle_detection_progress(
             DetectionProgress("queue_done", reason="auth", completed=0, total=1)
         )
         self.assertEqual(win._fp_status.get_text(), AUTH_TEXT)
+        self.assertTrue(win._connection_expander.get_expanded())
 
         win._queue_active = True
         win._handle_detection_progress(
@@ -3065,7 +3023,7 @@ class LayoutAndAccessibilityTests(UITestCase):
             self.assertIn(text, speed)
         fingerprint = self.accessible_value(calls, win._fp_list.get_row_at_index(0), Gtk.AccessibleProperty.LABEL)
         for text in ("selected-model", candidate, "Rounds: 1 of 2 produced a ranking",
-                     "Evidence status: Round 1 complete · 1/2 scored", "Probability within the fingerprint library: 75%"):
+                     "Evidence status: Round 1 complete", "Probability within the fingerprint library: 75%"):
             self.assertIn(text, fingerprint)
 
     def test_empty_state_buttons_are_centered_native_actions(self) -> None:
@@ -3186,24 +3144,21 @@ class ProvenanceAndActionTests(UITestCase):
         win._update_controls()
         run, change, back = win._result_actions["latency"]
         self.assertEqual([button.get_label() for button in (run, change, back)],
-                         ["Run again", "Change models", "Back to Setup"])
-        self.assertIn("current Setup settings", run.get_tooltip_text())
+                         ["Run current setup", "Change models", "Back to Setup"])
+        self.assertIn("Runs current Setup, not the original test settings", run.get_tooltip_text())
         worker = self.patch_worker(win)
         win._base_entry.set_text("bad")
-        with mock.patch.object(Gtk.AlertDialog, "choose") as choose:
-            run.emit("clicked")
-        choose.assert_not_called()
+        run.emit("clicked")
+        self.assertIsNone(win._replacement_dialog)
         worker.assert_not_called()
         self.assertEqual(win._stack.get_visible_child_name(), "setup")
         self.assertEqual(win._start_hint.get_text(), URL_ERROR)
         win._base_entry.set_text("https://first.test/v1")
         win._prompt_view.get_buffer().set_text("Current setup prompt")
-        calls = []
-        with mock.patch.object(Gtk.AlertDialog, "choose",
-            lambda dialog, parent, cancellable, callback: calls.append((dialog, callback))):
-            run.emit("clicked")
-        self.assertEqual(len(calls), 1)
-        self.answer_replacement(*calls[0], 1)
+        run.emit("clicked")
+        dialog = win._replacement_dialog
+        self.assertIsNotNone(dialog)
+        self.answer_replacement(dialog, True)
         self.pump_until(lambda: worker.called, "rerun worker")
         self.assertEqual(worker.call_args.args[3].prompt, "Current setup prompt")
         win._queue_active = False
@@ -3351,8 +3306,8 @@ class SelectionContrastTests(UITestCase):
             win._refresh_selection_contrast()
             css = load.call_args.args[0]
             self.assertEqual(css, f".{win._selection_class} row:selected label {{ color: rgb(0, 0, 0); }}")
-            self.assertTrue(win._results_list.has_css_class(win._selection_class))
-            self.assertTrue(win._fp_list.has_css_class(win._selection_class))
+            for listbox in (win._results_list, win._fp_list, win._reasoning_list, win._reasoning_variant_list):
+                self.assertTrue(listbox.has_css_class(win._selection_class))
             colors["theme_selected_bg_color"] = tuple(value / 255 for value in (21, 83, 158))
             win._refresh_selection_contrast()
             load.assert_called_with("")
@@ -3597,11 +3552,11 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertIn("1 skipped", win._start_hint.get_text())
         description = self.accessible_value(calls, win._start_button, Gtk.AccessibleProperty.DESCRIPTION)
         self.assertIn("model-a, model-b", description)
-        self.assertIn("model-b: No advertised off capability", description)
+        self.assertIn("model-b: No provider claim that reasoning can be turned off", description)
         row = win._model_rows[0]
-        self.assertEqual(row.reasoning_annotation.get_text(), "Advertised off capability")
+        self.assertEqual(row.reasoning_annotation.get_text(), "Provider claims reasoning can be turned off")
         self.assertTrue(row.capability_button.get_sensitive())
-        self.assertIn("Advertised off capability", self.accessible_value(calls, row, Gtk.AccessibleProperty.LABEL))
+        self.assertIn("Provider claims reasoning can be turned off", self.accessible_value(calls, row, Gtk.AccessibleProperty.LABEL))
         self.assertTrue(win._reasoning_list.has_css_class(win._selection_class))
         win._test_type.set_selected(1)
         self.assertFalse(row.capability_button.get_visible())
@@ -3615,9 +3570,9 @@ class ReasoningWorkflowTests(UITestCase):
             "unknown": (),
         })
         self.assertFalse(win._start_button.get_sensitive())
-        self.assertEqual(win._start_requirement(), "No selected model advertises reasoning off. Add a sourced claim in Models.")
+        self.assertEqual(win._start_requirement(), 'No selected model has a provider claim for turning reasoning off. Choose “Review reasoning support…” beside a model.')
         self.assertEqual([row.reasoning_annotation.get_text() for row in win._model_rows],
-                         ["Reasoning is advertised as mandatory", "Conflicting claims", "No advertised off capability"])
+                         ["Reasoning is advertised as mandatory", "Conflicting claims", "No provider claim that reasoning can be turned off"])
         with mock.patch.object(win, "_run_reasoning_worker") as worker:
             win._on_start(win._start_button)
             worker.assert_not_called()
@@ -3656,7 +3611,7 @@ class ReasoningWorkflowTests(UITestCase):
         win._open_capability("model-b")
         dialog = win._capability_dialog
         win._save_capability(dialog)
-        self.assertIn("source is required", dialog.error_label.get_text())
+        self.assertIn("source is required", dialog.source_error.get_text())
         self.assertIs(win._capability_dialog, dialog)
         dialog.source_entry.set_text("Vendor documentation note")
         other = ReasoningDeclaration("b" * 32, win._discovery_scope()[1], win._protocol_value(), "model-b", "Other", '{"reasoning":{"enabled":false}}', '{"reasoning":{"enabled":true}}')
@@ -3899,7 +3854,7 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertIs(win._reasoning_variants["model-a"], variants)
         self.assertEqual(list(win._reasoning_rows), [("model-a", index) for index in range(7)])
         self.assertEqual(win._reasoning_rows[("model-a", 0)].get_child().get_child_at(0, 0).get_text(),
-                         'model-a\nConfigured control\n{"reasoning":{"effort":"none"}}')
+                         'Configured control')
         self.assertIn("Saved claim [redacted]", win._reasoning_technical_label.get_text())
         self.assertEqual(win._progress.get_fraction(), 0)
         win2 = self.ready_reasoning(claims={f"model-{key}": ('{"mandatory":false,"supported_efforts":["none","high"]}',)}, key=key)
@@ -3917,18 +3872,18 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertEqual((summary.off_acceptance, summary.on_acceptance), ("Accepted", "Accepted"))
         self.assertEqual((summary.off_status, summary.on_status), ("Off observed", "Enabled reasoning not observed"))
         self.assertEqual((summary.attempted, summary.resolved), (6, 6))
-        self.assertIn("Possible ignored enable control", win._reasoning_interpretation.get_text())
+        self.assertIn("Adaptive reasoning or provider reporting may explain this", win._reasoning_interpretation.get_text())
         detail = win._reasoning_detail_label.get_text()
-        self.assertIn("Origin: Configured control", detail)
+        self.assertEqual(win._reasoning_control_heading.get_text(), "Configured control")
         self.assertIn("Off acceptance: Accepted", detail)
         self.assertIn("Acceptance: Accepted", detail)
         self.assertIn("Reasoning-token count: 0", detail)
         self.assertIn("zero: 3", detail)
         self.assertIn("42 of 42 checks resolved · 42 requests sent · 0 skipped", win._reasoning_progress_count.get_text())
-        self.assertEqual(win._waiting_states["reasoning"]["model-b"], "Not run · No advertised off capability")
+        self.assertEqual(win._waiting_states["reasoning"]["model-b"], "Not run · No provider claim that reasoning can be turned off")
         self.assertEqual(win._waiting_states["reasoning"]["model-a"], "Finished · 42/42 requests sent.")
         self.assertEqual(win._reasoning_status.get_text(),
-                         "Finished. Select a control variant to review request acceptance and reported reasoning evidence.")
+                         "Finished. Select a model to review its controls and reported evidence.")
         self.assertFalse(win._queue_disclosures["reasoning"].get_expanded())
         self.assertFalse(win._reasoning_technical.get_expanded())
         self.assertEqual(win._reasoning_content_stack.get_visible_child_name(), "content")
@@ -3950,6 +3905,7 @@ class ReasoningWorkflowTests(UITestCase):
                     win._events.put(("reasoning_error", "worker failed"))
                     win._drain_events()
                 else:
+                    win._connection_expander.set_expanded(False)
                     win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=1, total=42, reason=terminal))
                 self.assertFalse(win._queue_active)
                 self.assertEqual(len(win._reasoning_attempts), 1)
@@ -3959,6 +3915,7 @@ class ReasoningWorkflowTests(UITestCase):
                 self.assertEqual((unrun.off_acceptance, unrun.off_status, unrun.attempted), ("Unknown", "Inconclusive", 0))
                 if terminal == "auth":
                     self.assertEqual(win._reasoning_status.get_text(), AUTH_TEXT)
+                    self.assertTrue(win._connection_expander.get_expanded())
                 win.destroy()
         win = self.ready_reasoning()
         with mock.patch.object(window, "run_reasoning_queue", side_effect=RuntimeError("echo secret-value")):
@@ -4028,7 +3985,7 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertIn(f"Skipped: {REJECTION_SKIP_REASON}", win._reasoning_detail_label.get_text())
         self.assertIn("unknown: 3", win._reasoning_detail_label.get_text())
         self.assertTrue(win._waiting_states["reasoning"]["model-a"].startswith("Finished with errors"))
-        win._reasoning_list.select_row(win._reasoning_rows[("model-a", 2)])
+        win._reasoning_variant_list.select_row(win._reasoning_rows[("model-a", 2)])
         self.assertIn("Off acceptance: Mixed", win._reasoning_detail_label.get_text())
         self.assertIn("accepted: 1 · rejected: 1 · unknown: 0 · skipped: 1 · not run: 0",
                       win._reasoning_detail_label.get_text())
@@ -4050,19 +4007,18 @@ class ReasoningWorkflowTests(UITestCase):
         win._capture_snapshot("latency", "https://first.test/v1", ["model-a"], (("Prompt", "Hi"),))
         speed_snapshot = win._snapshots["latency"]
         win._reasoning_sweep_check.set_active(False)
-        calls = self.open_replacement(win)
-        dialog, callback = calls[0]
-        self.assertEqual(dialog.get_message(), "Replace the reasoning results from this session?")
-        self.assertEqual(dialog.get_detail(), "Starting another reasoning check clears these results. They cannot be recovered.")
-        self.assertEqual(dialog.get_default_button(), 0)
+        dialog = self.open_replacement(win)
+        self.assertEqual(dialog.heading.get_text(), "Replace the reasoning results from this session?")
+        self.assertEqual(dialog.warning.get_text(), "Starting another reasoning check clears these results. They cannot be recovered.")
+        self.assertIs(dialog.get_default_widget(), dialog.cancel_button)
         self.assertTrue(win._replacement_pending)
-        self.answer_replacement(dialog, callback, 0)
+        self.answer_replacement(dialog, False)
         self.assertEqual(win._reasoning_attempts, attempts)
         self.assertIs(win._snapshots["reasoning"], snapshot)
         self.assertIs(win._reasoning_variants, variants)
         self.assertEqual(list(win._reasoning_rows), row_keys)
-        calls = self.open_replacement(win)
-        self.answer_replacement(*calls[0], 1)
+        dialog = self.open_replacement(win)
+        self.answer_replacement(dialog, True)
         self.assertEqual(win._reasoning_attempts, [])
         self.assertIsNot(win._snapshots["reasoning"], snapshot)
         self.assertEqual(dict(win._snapshots["reasoning"].settings)["Requests planned"], 6)
@@ -4071,26 +4027,26 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertIs(win._snapshots["latency"], speed_snapshot)
         win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", total=6, reason="stopped"))
         self.assertTrue(win._has_results("reasoning"))
-        self.assertEqual(len(self.open_replacement(win)), 1)
-        win._replacement_pending = False
+        dialog = self.open_replacement(win)
+        self.assertIsNotNone(dialog)
+        dialog.cancel_button.emit("clicked")
 
     def test_two_variant_rows_isolation_selection_and_accessibility(self):
         win = self.ready_reasoning()
         paned = win._result_panes_by_mode["reasoning"]
-        header = self.scroll_child(paned.get_start_child().get_first_child())
-        self.assertEqual(
-            [header.get_child_at(column, 0).get_text() for column in range(5)],
-            ["Model / disabling parameters", "Off acceptance", "Off finding", "On finding", "Requests sent"],
-        )
+        header = self.find_widget(win._reasoning_variants_expander.get_child(),
+            lambda widget: isinstance(widget, Gtk.Grid) and widget.get_child_at(0, 0) is not None)
+        self.assertEqual([header.get_child_at(column, 0).get_text() for column in range(5)],
+                         ["Control", "Off acceptance", "Off finding", "On finding", "Requests sent"])
         self.start_without_worker(win)
         variants = win._reasoning_variants["model-a"]
         self.assertEqual(list(win._reasoning_rows), [("model-a", index) for index in range(len(variants))])
         for index, variant in enumerate(variants):
             row = win._reasoning_rows[("model-a", index)]
-            origin = "Configured control" if index == 0 else "Exploratory control"
-            self.assertEqual(row.get_child().get_child_at(0, 0).get_text(), f"model-a\n{origin}\n{variant.off_json}")
+            origin = "Configured control" if index == 0 else f"Exploratory control {index}"
+            self.assertEqual(row.get_child().get_child_at(0, 0).get_text(), origin)
         self.assertFalse(win._reasoning_technical.get_expanded())
-        win._reasoning_list.select_row(win._reasoning_rows[("model-a", 4)])
+        win._reasoning_variant_list.select_row(win._reasoning_rows[("model-a", 4)])
         self.assertEqual(win._selected_reasoning_variant, ("model-a", 4))
         win._handle_reasoning_progress(ReasoningProgress(kind="probe_started", model="model-a", prompt_index=1, mode="off", completed=0, total=42, variant_index=0))
         self.assertIn("model-a · variant 1 of 7 · prompt 1 · off", win._reasoning_status.get_text())
@@ -4116,11 +4072,11 @@ class ReasoningWorkflowTests(UITestCase):
                                   attempt=attempt, variant_index=1)
             )
         self.assertEqual(win._selected_reasoning_variant, ("model-a", 4))
-        self.assertIs(win._reasoning_list.get_selected_row(), win._reasoning_rows[("model-a", 4)])
+        self.assertIs(win._reasoning_variant_list.get_selected_row(), win._reasoning_rows[("model-a", 4)])
         detail_4 = win._reasoning_detail_label.get_text()
-        self.assertIn("Origin: Exploratory control", detail_4)
-        self.assertIn(f"Off JSON: {variants[4].off_json}", detail_4)
-        self.assertIn(f"On JSON: {variants[4].on_json}", detail_4)
+        self.assertEqual(win._reasoning_control_heading.get_text(), "Exploratory control 4")
+        self.assertNotIn("Off JSON:", detail_4)
+        self.assertNotIn("On JSON:", detail_4)
         self.assertIn("Not run", detail_4)
         self.assertNotIn("V0_off_1", detail_4)
         self.assertNotIn("V0_REASON", detail_4)
@@ -4148,19 +4104,19 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertIn("Off finding: Reasoning observed despite off", label_0)
         self.assertIn("Requests sent: 6/6", label_0)
         self.assertIn("Exploratory control", label_1)
-        self.assertIn(variants[1].off_json, label_1)
+        self.assertNotIn(variants[1].off_json, label_1)
         self.assertIn("Off acceptance: Rejected", label_1)
         self.assertIn("Off finding: Request rejected", label_1)
         self.assertIn("Requests sent: 1/6. Checks resolved: 3/6", label_1)
         self.assertIn("Exploratory control", label_4)
-        self.assertIn(variants[4].off_json, label_4)
+        self.assertNotIn(variants[4].off_json, label_4)
         self.assertIn("Off acceptance: Accepted", label_4)
         self.assertIn("Off finding: Off observed", label_4)
         self.assertIn("On finding: Reasoning observed", label_4)
         self.assertIn("Requests sent: 6/6. Checks resolved: 6/6", label_4)
         self.assertIn("V4_off_1", win._reasoning_detail_label.get_text())
         self.assertNotIn("V0_off_1", win._reasoning_detail_label.get_text())
-        win._reasoning_list.select_row(win._reasoning_rows[("model-a", 0)])
+        win._reasoning_variant_list.select_row(win._reasoning_rows[("model-a", 0)])
         self.assertIn("V0_off_1", win._reasoning_detail_label.get_text())
         self.assertNotIn("V4_off_1", win._reasoning_detail_label.get_text())
 
@@ -4183,7 +4139,7 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertEqual(settings["Requests planned"], 90)
         self.assertEqual(settings["model-a Control variants"], 7)
         self.assertEqual(settings["model-b Control variants"], 8)
-        self.assertEqual(len(win._reasoning_rows), 15)
+        self.assertEqual(len(win._reasoning_summaries), 15)
         completed = 0
         for variant_index in range(7):
             for prompt_index in range(1, 4):
@@ -4212,7 +4168,8 @@ class ReasoningWorkflowTests(UITestCase):
         win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=48, total=90, reason="stopped"))
         self.assertEqual(win._waiting_states["reasoning"]["model-a"], "Finished · 42/42 requests sent.")
         self.assertEqual(win._waiting_states["reasoning"]["model-b"], "Stopped · 6/48 requests sent.")
-        self.assertEqual(win._reasoning_rows[("model-a", 6)].get_child().get_child_at(4, 0).get_text(), "6/6")
+        self.assertEqual(win._reasoning_summaries[("model-a", 6)].attempted, 6)
+        win._reasoning_list.select_row(win._reasoning_model_rows["model-b"])
         self.assertEqual(win._reasoning_rows[("model-b", 0)].get_child().get_child_at(4, 0).get_text(), "6/6")
         self.assertEqual(win._reasoning_rows[("model-b", 7)].get_child().get_child_at(4, 0).get_text(), "0/6")
 
@@ -4316,15 +4273,14 @@ class ReasoningWorkflowTests(UITestCase):
             self.assertEqual((summary.off_acceptance, summary.on_acceptance), ("Accepted", "Accepted"))
             self.assertEqual((summary.off_status, summary.on_status), expected[behavior])
             self.assertEqual((summary.attempted, summary.resolved), (6, 6))
-            origin = "Configured control" if variant_index == 0 else "Exploratory control"
-            off_json = json.dumps(off_fields, sort_keys=True, separators=(",", ":"))
+            origin = "Configured control" if variant_index == 0 else f"Exploratory control {variant_index}"
             grid = row.get_child()
-            self.assertEqual(grid.get_child_at(0, 0).get_text(), f"mock-fast\n{origin}\n{off_json}")
+            self.assertEqual(grid.get_child_at(0, 0).get_text(), origin)
             self.assertEqual(grid.get_child_at(1, 0).get_text(), "Accepted")
             self.assertEqual(grid.get_child_at(4, 0).get_text(), "6/6")
         self.assertEqual(win._waiting_states["reasoning"]["mock-fast"],
                          f"Finished · {expected_requests}/{expected_requests} requests sent.")
-        self.assertEqual(win._waiting_states["reasoning"]["mock-slow"], "Not run · No advertised off capability")
+        self.assertEqual(win._waiting_states["reasoning"]["mock-slow"], "Not run · No provider claim that reasoning can be turned off")
         self.assertNotIn("test-key", repr(win._snapshots["reasoning"]))
         self.assertNotIn("test-key", repr(win._reasoning_eligibility))
         self.assertNotIn("test-key", repr(win._reasoning_variants))
@@ -4374,5 +4330,453 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertEqual(reopened._capability_dialog.source_entry.get_text(), "Endpoint documentation supplied by operator")
         reopened._capability_dialog.close()
         self.assert_loopback_result(server, reopened, CHAT_COMPLETIONS, "honor")
+
+@unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
+class ConnectionRefinementTests(UITestCase):
+    def test_only_successful_scoped_nonempty_fetch_compacts_connection(self):
+        win = self.ready_window()
+        self.assertTrue(win._connection_expander.get_expanded())
+        scope = win._discovery_scope()
+        win._handle_models_ok([DiscoveredModel("model-a")], scope)
+        self.assertFalse(win._connection_expander.get_expanded())
+        win._connection_expander.set_expanded(True)
+        win._update_controls()
+        self.assertTrue(win._connection_expander.get_expanded())
+        win._connection_expander.set_expanded(False)
+        win._handle_models_ok([], scope)
+        self.assertTrue(win._connection_expander.get_expanded())
+        win._connection_expander.set_expanded(False)
+        win._handle_models_ok([DiscoveredModel("foreign")], (scope[0], "https://other.test/v1", scope[2]))
+        self.assertTrue(win._connection_expander.get_expanded())
+        self.assertNotIn("foreign", win._model_discovery)
+
+    def test_connection_summary_is_current_safe_and_manual_collapse_does_not_commit(self):
+        win = self.ready_window(key="private-key")
+        profile = win._current_profile
+        win._name_entry.set_text("Edited private-key")
+        win._base_entry.set_text("https://user:pass@edited.test/v2?token=secret#fragment")
+        with mock.patch.object(win, "_commit_current_profile") as commit:
+            win._connection_expander.set_expanded(False)
+        commit.assert_not_called()
+        self.assertIs(win._current_profile, profile)
+        text = win._connection_summary.get_text()
+        for value in ("Edited [redacted]", "https://edited.test/v2", "Chat Completions", win._key_status.get_text()):
+            self.assertIn(value, text)
+        for value in ("private-key", "user:pass", "token=secret", "#fragment"):
+            self.assertNotIn(value, text)
+        win._queue_active = True
+        win._update_controls()
+        self.assertTrue(win._connection_expander.get_sensitive())
+        self.assertFalse(win._base_entry.get_sensitive())
+        win._queue_active = False
+
+    def test_connection_recovery_invalidates_delayed_fetch_focus_and_scroll(self):
+        win = self.ready_window()
+        for recover in (
+            lambda: win._connection_expander.set_expanded(True),
+            lambda: win._set_connection_status("Check this connection"),
+            lambda: win._handle_models_error("Network unavailable"),
+            lambda: win._handle_key_error("Key store unavailable"),
+            lambda: win._load_profile_fields(win._current_profile),
+            lambda: win._base_entry.set_text("https://changed.test/v1"),
+            lambda: win._protocol_dropdown.set_selected(1),
+        ):
+            with self.subTest(recover=recover):
+                win._connection_expander.set_expanded(False)
+                win._fetch_focus_hint = True
+                win._watch_models_adjustment()
+                recover()
+                self.assertTrue(win._connection_expander.get_expanded())
+                self.assertFalse(win._fetch_focus_hint)
+                self.assertEqual(win._models_adjust_handler, 0)
+                with mock.patch.object(win._model_checkboxes[0], "grab_focus") as focus, \
+                        mock.patch.object(win, "_ensure_models_visible") as scroll:
+                    win._reveal_models()
+                    win._ensure_fetched_models_visible()
+                focus.assert_not_called()
+                scroll.assert_not_called()
+
+    def test_requirement_expands_before_focusing_hidden_key(self):
+        win = self.ready_window(mode="fingerprints", key=None)
+        win._connection_expander.set_expanded(False)
+        expanded = []
+        with mock.patch.object(win._key_entry, "grab_focus", side_effect=lambda: expanded.append(win._connection_expander.get_expanded())):
+            win._focus_requirement()
+        self.assertEqual(expanded, [True])
+
+    def test_compact_scroll_preserves_fitting_first_row_but_aligns_clipped_rows(self):
+        win = self.ready_window()
+        win._connection_expander.set_expanded(False)
+        adjustment = mock.Mock()
+        adjustment.get_lower.return_value = 0
+        adjustment.get_value.return_value = 40
+        adjustment.get_page_size.return_value = 200
+        adjustment.get_upper.return_value = 600
+        section = mock.Mock()
+        section.get_y.return_value = 20
+        row = mock.Mock()
+        row.get_y.return_value = 80
+        row.get_height.return_value = 40
+        with mock.patch.object(win._setup_scroller, "get_vadjustment", return_value=adjustment), \
+                mock.patch.object(win._models_section, "compute_bounds", return_value=(True, section)), \
+                mock.patch.object(win._model_rows[0], "compute_bounds", return_value=(True, row)):
+            win._ensure_models_visible()
+            adjustment.set_value.assert_not_called()
+            row.get_y.return_value = 190
+            win._ensure_models_visible()
+            adjustment.set_value.assert_called_once_with(52)
+            adjustment.set_value.reset_mock()
+            section.get_y.return_value = -20
+            row.get_y.return_value = 80
+            win._ensure_models_visible()
+            adjustment.set_value.assert_called_once_with(12)
+
+
+@unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
+class FingerprintFindingTests(UITestCase):
+    def test_selected_finding_names_candidate_and_calibration_without_repetition(self):
+        win = self.ready_window(mode="fingerprints")
+        self.assertFalse(win._fp_finding_box.get_visible())
+        self.render_detection(win, parsed())
+        self.assertEqual(win._fp_finding_heading.get_text(), "selected-model — Top library candidate: Bank-First")
+        self.assertEqual(win._fp_finding_probability.get_text(), "Probability within the fingerprint library: 75%")
+        self.assertFalse(win._fp_calibration_expander.get_expanded())
+        self.assertTrue(win._fp_finding_box.get_visible())
+        self.assertTrue(win._fp_interpretation.get_focusable())
+        self.assertNotIn("Bank-First", win._fp_interpretation.get_text())
+        self.assertNotIn("75%", win._fp_interpretation.get_text())
+        self.assertEqual(win._evidence_label(parsed()), "Round 1 complete")
+        complete = parsed([scored_round(1), scored_round(2)])
+        self.assertNotIn("requested rounds produced", win._detection_interpretation(complete))
+        self.assertIs(win._fp_finding_box.get_next_sibling(), win._provenance["fingerprints"][0])
+        self.assertNotIn(win._result_panes_by_mode["fingerprints"], self.ancestors(win._fp_interpretation))
+        win._on_detection_selected(win._fp_list, None)
+        self.assertFalse(win._fp_finding_box.get_visible())
+
+    def test_unusable_and_incomplete_rankings_never_leak_raw_probability(self):
+        win = self.ready_window(mode="fingerprints")
+        partial = scored_round(label="Partial sample ranking")
+        partial["analysis"]["used_outputs"] = 1
+        for result, heading in (
+            (parsed([partial]), "Top library candidate: Bank-First"),
+            (parsed([scored_round(label="Uncalibrated ranking")]), "Top library candidate: Bank-First"),
+            (parsed([scored_round(label="Not like a language model reply")]), "No usable identity evidence"),
+            (parsed([]), "No candidate ranking"),
+        ):
+            with self.subTest(status=result.evidence_status):
+                self.render_detection(win, result)
+                self.assertEqual(win._fp_finding_heading.get_text(), "selected-model — " + heading)
+                self.assertEqual(win._fp_finding_probability.get_text(), "Probability within the fingerprint library: Unavailable")
+                self.assertNotIn("%", win._fp_interpretation.get_text())
+                if result.evidence_status == "No identified reply":
+                    self.assertNotIn("Bank-First", win._fp_finding_heading.get_text())
+
+
+@unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
+class BeginnerReasoningTests(UITestCase):
+    ready_reasoning = ReasoningWorkflowTests.ready_reasoning
+    start_without_worker = ReasoningWorkflowTests.start_without_worker
+    evidence = staticmethod(ReasoningWorkflowTests.evidence)
+    complete = ReasoningWorkflowTests.complete
+
+    def test_capability_disclosures_associations_and_source_error_announcement(self):
+        win = self.ready_reasoning()
+        row = win._model_rows[1]
+        self.assertEqual(row.capability_button.get_label(), "Review reasoning support…")
+        with self.accessible_calls() as calls:
+            win._open_capability("model-b")
+        dialog = win._capability_dialog
+        self.assertEqual(dialog.get_title(), "Reasoning support: model-b")
+        self.assertTrue(dialog.has_css_class(win._window_css_class))
+        self.assertFalse(dialog.metadata_expander.get_expanded())
+        self.assertFalse(dialog.controls_expander.get_expanded())
+        self.assertEqual(dialog.eligibility_label.get_text(), "No provider claim that reasoning can be turned off")
+        self.assertFalse(dialog.off_view.get_editable())
+        for text, widget in (("Provider documentation or source note", dialog.source_entry),
+                             ("Control preset", dialog.preset_dropdown)):
+            self.assertIs(self.find_label(dialog, text).get_mnemonic_widget(), widget)
+        for text, widget in (("Exact off JSON", dialog.off_view), ("Exact on JSON", dialog.on_view)):
+            self.assertIs(self.find_label(dialog.controls_expander.get_child(), text).get_mnemonic_widget(), widget)
+        with mock.patch.object(win, "_announce_status") as announce, mock.patch.object(dialog.source_entry, "grab_focus") as focus:
+            win._save_capability(dialog)
+        self.assertIn("source is required", dialog.source_error.get_text())
+        focus.assert_called_once()
+        announce.assert_called_once_with(dialog.source_error.get_text())
+        self.assertFalse(dialog.controls_expander.get_expanded())
+        dialog.preset_dropdown.set_selected(dialog.preset_names.index("Advanced JSON"))
+        self.assertTrue(dialog.controls_expander.get_expanded())
+        self.assertTrue(dialog.off_view.get_editable())
+        dialog.source_entry.set_text("Provider note, not a URL")
+        dialog.off_view.get_buffer().set_text("invalid JSON")
+        dialog.controls_expander.set_expanded(False)
+        with mock.patch.object(win, "_announce_status") as announce, mock.patch.object(dialog.error_label, "grab_focus") as focus:
+            win._save_capability(dialog)
+        self.assertTrue(dialog.controls_expander.get_expanded())
+        focus.assert_called_once()
+        announce.assert_called_once_with(dialog.error_label.get_text())
+        self.assertEqual(dialog.source_entry.get_text(), "Provider note, not a URL")
+        self.assertEqual(self.buffer_text(dialog.off_view.get_buffer()), "invalid JSON")
+
+    def test_model_first_selection_preserves_exploration_and_isolates_evidence(self):
+        claim = ('{"mandatory":false,"supported_efforts":["none","high"]}',)
+        win = self.ready_reasoning(claims={"model-a": claim, "model-b": claim})
+        self.start_without_worker(win)
+        self.assertEqual(list(win._reasoning_model_rows), ["model-a", "model-b"])
+        self.assertEqual(len(win._reasoning_summaries), 14)
+        self.assertEqual(list(win._reasoning_rows), [("model-a", index) for index in range(7)])
+        self.assertFalse(win._reasoning_variants_expander.get_expanded())
+        win._reasoning_variant_list.select_row(win._reasoning_rows[("model-a", 4)])
+        attempt = ReasoningAttempt(model="model-b", variant_index=0, prompt_index=1, mode="off",
+                                   result=self.evidence(tokens=8, content="B-only evidence"))
+        win._handle_reasoning_progress(ReasoningProgress(kind="probe_finished", model="model-b", completed=1, total=84, attempt=attempt))
+        self.assertEqual(win._selected_reasoning_variant, ("model-a", 4))
+        self.assertEqual(win._reasoning_control_heading.get_text(), "Exploratory control 4")
+        self.assertNotIn("B-only evidence", win._reasoning_detail_label.get_text())
+        self.assertEqual(win._reasoning_model_rows["model-a"].get_child().get_child_at(4, 0).get_text(),
+                         "6 exploratory controls planned · 0 sent requests")
+        win._reasoning_list.select_row(win._reasoning_model_rows["model-b"])
+        self.assertEqual(win._selected_reasoning_variant, ("model-b", 0))
+        self.assertEqual(win._reasoning_finding_heading.get_text(), "model-b")
+        self.assertIn("B-only evidence", win._reasoning_detail_label.get_text())
+        self.assertNotIn(("model-a", 0), win._reasoning_rows)
+        win._reasoning_list.select_row(win._reasoning_model_rows["model-a"])
+        self.assertEqual(win._selected_reasoning_variant, ("model-a", 0))
+        self.assertIn("Off evidence is missing or incomplete", win._reasoning_interpretation.get_text())
+        self.assertIn("Accepted means HTTP 200, not that the control was honored", win._reasoning_interpretation.get_text())
+
+    def test_single_control_keeps_evidence_but_hides_variant_comparison(self):
+        win = self.ready_reasoning()
+        win._reasoning_sweep_check.set_active(False)
+        self.start_without_worker(win)
+        self.complete(win)
+        self.assertEqual(list(win._reasoning_summaries), [("model-a", 0)])
+        self.assertEqual(list(win._reasoning_rows), [("model-a", 0)])
+        self.assertFalse(win._reasoning_variants_expander.get_visible())
+        self.assertEqual(win._reasoning_model_rows["model-a"].get_child().get_child_at(4, 0).get_text(), "Single control only")
+        self.assertEqual(win._reasoning_control_heading.get_text(), "Configured control")
+        self.assertIn("All three completed off requests reported zero reasoning tokens", win._reasoning_interpretation.get_text())
+        self.assertFalse(win._reasoning_evidence_expander.get_expanded())
+        self.assertEqual(win._reasoning_evidence_expander.get_label(), "Request evidence (6 planned checks)")
+        self.assertNotIn("Off JSON:", win._reasoning_detail_label.get_text())
+        self.assertIn("Off JSON:", win._reasoning_technical_label.get_text())
+        self.assertIs(win._reasoning_finding_box.get_next_sibling(), win._provenance["reasoning"][0])
+        win._on_reasoning_selected(win._reasoning_list, None)
+        self.assertFalse(win._reasoning_finding_box.get_visible())
+
+    def test_reasoning_replacement_previews_current_plan_not_frozen_controls(self):
+        win = self.ready_reasoning()
+        self.start_without_worker(win)
+        self.complete(win)
+        original = win._snapshots["reasoning"]
+        win._reasoning_sweep_check.set_active(False)
+        win._reasoning_max_tokens_spin.set_value(8192)
+        dialog = self.open_replacement(win)
+        text = dialog.current_preview.get_text()
+        for value in ("Requests planned: 6", "Max output tokens: 8192", "Parameter sweep: False",
+                      "Eligible models: model-a", "model-b skipped: No provider claim", PROMPTS[0], PROMPTS[2]):
+            self.assertIn(value, text)
+        self.assertTrue(dialog.controls_expander.get_visible())
+        self.assertFalse(dialog.controls_expander.get_expanded())
+        self.assertIn('model-a variant 1 off JSON:', dialog.controls_expander.get_child().get_text())
+        self.assertNotIn("off JSON", text)
+        self.assertIn("Requests planned: 42", dialog.original_preview.get_text())
+        self.assertIs(win._snapshots["reasoning"], original)
+        dialog.cancel_button.emit("clicked")
+
+
+@unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
+class ReplacementReviewTests(UITestCase):
+    def test_speed_preview_lists_hidden_models_effective_usage_full_prompt_and_safe_inputs(self):
+        key = "preview-secret"
+        win = self.ready_window(key=key, prompt="Full prompt\nSecond line " + key)
+        win._records = [RunRecord("model-a", 1, stream_result())]
+        win._protocol_dropdown.set_selected(1)
+        win._usage_check.set_active(False)
+        win._name_entry.set_text("Profile " + key)
+        win._base_entry.set_text("https://user:pass@first.test/v1?token=private#fragment")
+        win._rebuild_models(["model-a", "hidden-" + key])
+        for checkbox in win._model_checkboxes:
+            checkbox.set_active(True)
+        win._search.set_text("model-a")
+        win._apply_model_filter()
+        win._runs_spin.set_value(3)
+        win._max_tokens_spin.set_value(512)
+        win._stall_spin.set_value(25)
+        win._duration_spin.set_value(90)
+        dialog = self.open_replacement(win)
+        text = dialog.current_preview.get_text()
+        for value in ("Profile: Profile [redacted]", "Endpoint: https://first.test/v1", "Protocol: Responses",
+                      "Models: model-a, hidden-[redacted]", "Full prompt\nSecond line [redacted]",
+                      "Runs per model: 3", "Max tokens: 512", "Stall timeout (s): 25.0",
+                      "Max duration (s): 90.0", "Request token usage: True"):
+            self.assertIn(value, text)
+        for value in (key, "user:pass", "token=private", "#fragment"):
+            self.assertNotIn(value, text + dialog.original_preview.get_text())
+        self.assertEqual(dialog.original_preview.get_text(), "Original settings unavailable for these results.")
+        self.assertFalse(dialog.original_expander.get_expanded())
+        self.assertTrue(dialog.has_css_class(win._window_css_class))
+        self.assertIsNone(win._snapshots["latency"])
+        self.assertIsInstance(next(widget for widget in self.ancestors(dialog.current_preview)
+                                   if isinstance(widget, Gtk.ScrolledWindow)), Gtk.ScrolledWindow)
+        dialog.cancel_button.emit("clicked")
+
+    def test_fingerprint_preview_contains_current_fixed_and_editable_settings(self):
+        win = self.ready_window(mode="fingerprints")
+        win._detection_results = [parsed()]
+        win._rounds_spin.set_value(4)
+        win._detection_timeout_spin.set_value(45)
+        dialog = self.open_replacement(win)
+        text = dialog.current_preview.get_text()
+        for value in ("Rounds requested: 4", "Per-response timeout (s): 45", "Samples per round: 3",
+                      "Parallel responses: 1", "Update check: False"):
+            self.assertIn(value, text)
+        self.assertNotIn("Prompt:", text)
+        self.assertFalse(dialog.controls_expander.get_visible())
+        dialog.close()
+
+    def test_escape_cancels_and_returns_focus_to_result_action(self):
+        win = self.ready_window()
+        win._records = [RunRecord("model-a", 1, stream_result())]
+        win._rebuild_results()
+        trigger = win._result_actions["latency"][0]
+        trigger.emit("clicked")
+        dialog = win._replacement_dialog
+        controllers = dialog.observe_controllers()
+        controller = next(controllers.get_item(index) for index in range(controllers.get_n_items())
+                          if isinstance(controllers.get_item(index), Gtk.ShortcutController))
+        shortcut = controller.get_item(0)
+        self.assertEqual(shortcut.get_trigger().to_string(), "Escape")
+        with mock.patch.object(trigger, "grab_focus") as focus, mock.patch.object(win, "_begin_selected_test") as start:
+            self.assertTrue(shortcut.get_action().activate(Gtk.ShortcutActionFlags.EXCLUSIVE, dialog, None))
+        self.assertIsNone(win._replacement_dialog)
+        self.assertFalse(win._replacement_pending)
+        self.assertEqual(len(win._records), 1)
+        self.assertEqual(win._stack.get_visible_child_name(), "results")
+        self.assertTrue(trigger.get_sensitive())
+        focus.assert_called_once()
+        start.assert_not_called()
+
+    def test_accept_revalidates_selection_and_ignores_repeated_stale_decisions(self):
+        win = self.ready_window()
+        record = RunRecord("model-a", 1, stream_result())
+        win._records = [record]
+        dialog = self.open_replacement(win)
+        for checkbox in win._model_checkboxes:
+            checkbox.set_active(False)
+        with mock.patch.object(win, "_run_worker") as worker:
+            dialog.replace_button.emit("clicked")
+            win._finish_replacement(dialog, True)
+        self.assertEqual(win._records, [record])
+        self.assertEqual(win._start_requirement(), NO_MODELS)
+        self.assertFalse(win._replacement_pending)
+        worker.assert_not_called()
+
+    def test_late_closed_dialog_cannot_resolve_a_new_review(self):
+        win = self.ready_window()
+        win._records = [RunRecord("model-a", 1, stream_result())]
+        old = self.open_replacement(win)
+        old.close()
+        current = self.open_replacement(win)
+        with mock.patch.object(win, "_begin_selected_test") as start:
+            win._finish_replacement(old, True)
+        start.assert_not_called()
+        self.assertIs(win._replacement_dialog, current)
+        self.assertTrue(win._replacement_pending)
+        current.cancel_button.emit("clicked")
+
+    def test_original_preview_redacts_arbitrary_snapshot_strings_without_mutating_snapshot(self):
+        key = "snapshot-secret"
+        win = self.ready_window(key=key)
+        win._records = [RunRecord("model-a", 1, stream_result())]
+        win._capture_snapshot("latency", "https://user:pass@old.test/v1?token=private#fragment",
+                              ["model-" + key], (("Prompt", "Old " + key),))
+        original = win._snapshots["latency"]
+        dialog = self.open_replacement(win)
+        self.assertIn("Old [redacted]", dialog.original_preview.get_text())
+        self.assertIn("model-[redacted]", dialog.original_preview.get_text())
+        self.assertIn("Endpoint: https://old.test/v1", dialog.original_preview.get_text())
+        self.assertNotIn(key, dialog.original_preview.get_text())
+        self.assertIs(win._snapshots["latency"], original)
+        self.assertEqual(dict(original.settings)["Prompt"], "Old " + key)
+        dialog.cancel_button.emit("clicked")
+
+    def test_pending_review_disables_all_result_actions_until_close(self):
+        win = self.ready_window()
+        win._records = [RunRecord("model-a", 1, stream_result())]
+        dialog = self.open_replacement(win)
+        for buttons in win._result_actions.values():
+            self.assertTrue(all(not button.get_sensitive() for button in buttons))
+        with mock.patch.object(win, "_begin_selected_test") as start:
+            win._on_start(win._start_button)
+            self.assertIs(win._replacement_dialog, dialog)
+            dialog.close()
+        start.assert_not_called()
+        self.assertFalse(win._replacement_pending)
+        self.assertTrue(win._start_button.get_sensitive())
+
+
+@unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
+class ReasoningRefinementEdgeTests(UITestCase):
+    ready_reasoning = ReasoningWorkflowTests.ready_reasoning
+    start_without_worker = ReasoningWorkflowTests.start_without_worker
+    evidence = staticmethod(ReasoningWorkflowTests.evidence)
+    complete = ReasoningWorkflowTests.complete
+
+    def test_source_and_exact_controls_in_preview_are_redacted_without_leaking_unrelated_declarations(self):
+        key = "none"
+        win = self.ready_reasoning(key=key)
+        self.start_without_worker(win)
+        self.complete(win)
+        profile, scope, protocol = win._discovery_scope()
+        declaration = ReasoningDeclaration(profile, scope, protocol, "model-a", "Provider " + key,
+            '{"reasoning":{"effort":"none"}}',
+            '{"reasoning":{"effort":"high"}}')
+        unrelated = ReasoningDeclaration("b" * 32, scope, protocol, "other-model", "unrelated-private-source",
+                                        declaration.off_json, declaration.on_json)
+        win._reasoning_declarations = (declaration, unrelated)
+        dialog = self.open_replacement(win)
+        self.assertIsNotNone(dialog)
+        preview = dialog.current_preview.get_text() + dialog.controls_expander.get_child().get_text()
+        self.assertIn("Provider [redacted]", preview)
+        self.assertIn('"effort":"[redacted]"', preview)
+        self.assertNotIn(key, preview)
+        self.assertNotIn("unrelated-private-source", preview)
+        self.assertEqual(win._reasoning_declarations, (declaration, unrelated))
+        dialog.cancel_button.emit("clicked")
+
+    def test_new_check_resets_model_variant_selection_and_collapses_comparison(self):
+        win = self.ready_reasoning()
+        self.start_without_worker(win)
+        self.complete(win)
+        win._reasoning_variant_list.select_row(win._reasoning_rows[("model-a", 4)])
+        win._reasoning_variants_expander.set_expanded(True)
+        dialog = self.open_replacement(win)
+        dialog.replace_button.emit("clicked")
+        self.assertEqual(win._selected_reasoning_model, "model-a")
+        self.assertEqual(win._selected_reasoning_variant, ("model-a", 0))
+        self.assertFalse(win._reasoning_variants_expander.get_expanded())
+        self.assertEqual(win._reasoning_summaries[("model-a", 0)].attempted, 0)
+        win._queue_active = False
+
+    def test_metadata_qualifies_without_note_but_mandatory_claim_cannot_be_overridden(self):
+        win = self.ready_reasoning()
+        win._open_capability("model-a")
+        dialog = win._capability_dialog
+        self.assertIsNotNone(self.find_label(dialog,
+            "A blank source saves control choices only because the endpoint metadata already qualifies."))
+        win._save_capability(dialog)
+        self.assertIsNone(win._capability_dialog)
+        self.assertTrue(win._start_button.get_sensitive())
+        win._handle_models_ok([DiscoveredModel("model-a", ('{"mandatory":true}',))], win._discovery_scope())
+        win._open_capability("model-a")
+        dialog = win._capability_dialog
+        dialog.source_entry.set_text("Operator says off is possible")
+        with mock.patch.object(win, "_announce_status") as announce:
+            win._save_capability(dialog)
+        self.assertIs(win._capability_dialog, dialog)
+        self.assertIn("Conflicting claims", dialog.error_label.get_text())
+        self.assertFalse(win._start_button.get_sensitive())
+        announce.assert_called_once_with(dialog.error_label.get_text())
+
 if __name__ == "__main__":
     unittest.main()

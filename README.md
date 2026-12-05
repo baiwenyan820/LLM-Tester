@@ -95,6 +95,9 @@ the filter, not how many are selected. Filtering does not clear hidden selection
 `Select all shown` and `Clear shown` affect only the visible models. Empty and
 no-match guidance appears inside the model list. After a successful fetch,
 focus moves to the first model and a one-time hint explains Space to toggle it.
+The connection starts expanded. A successful, nonempty model fetch compacts it to
+a safe connection summary; `Edit connection` remains available. Connection errors
+reopen the fields for recovery without discarding retained results or typed edits.
 Both workflows require a valid base URL and at least one selected model.
 Fingerprint detection also
 requires a nonempty API key and the installed local detector. `Speed comparison`
@@ -110,17 +113,19 @@ Completed results and evidence remain available. These are execution outcomes,
 independent of evidence status and probability.
 
 The model row shows the latest scored round's top candidate, an Evidence status,
-and a separate `Probability within library` column. A complete ranking is labelled `Round 1 complete`
-for one requested round, or `Round 1 complete · 1/2 scored` when only one of two
-requested rounds scored. Complete describes that scored round, not completion
-of every requested round. Other evidence statuses are Partial ranking,
-Uncalibrated ranking, No identified reply, and No ranking; they are not
+and separate `Rounds scored` and `Probability within library` columns. A complete
+ranking is labelled `Round 1 complete`, even when fewer requested rounds scored.
+Complete describes that scored round, not completion of every requested round.
+Other evidence statuses are Partial ranking, Uncalibrated ranking,
+No identified reply, and No ranking; they are not
 probabilities. Failed and Stopped describe execution outcomes, so retained
 scored evidence can remain available after a later failure or stop.
 
-The selected-model details explain the candidate, evidence status, and any
-eligible “Probability within the fingerprint library.” Sample and round
-failures, incomplete-evidence warnings, and recovery guidance remain visible.
+The selected finding leads with the model and top library candidate, or explains
+that there is no usable identity evidence or candidate ranking. `Probability within
+the fingerprint library` is available only for calibrated complete rankings.
+`How to interpret fingerprint rankings` keeps the calibration explanation available.
+Sample and round failures, incomplete-evidence warnings, and recovery remain visible.
 The collapsed `Technical details` disclosure contains raw detector terminology,
 scores, and every round's returned candidate ranking. Ordinary failures are
 recorded and the next model continues. An HTTP 401 or 403 stops the run after
@@ -140,14 +145,17 @@ names or family catalogs. Unknown, on-only, invalid, and conflicting models are
 skipped with visible reasons; fresh mandatory-reasoning claims cannot be overridden.
 Fetch models again after changing the endpoint or protocol.
 
-For ID-only discovery, open `Capability…` beside a model and enter an
-`Advertisement source (documentation URL or note)` declaring that this offering
-supports off. This is your sourced assertion, not verified documentation; the app
-does not fetch the note's URL. Guided presets show exact off/on JSON before Start;
-`Advanced JSON` accepts only validated reasoning controls. Low/minimal is positive
-on effort, never off; exclude/hide settings only suppress display and are not off.
-Settings can be saved without a source for metadata-qualified models, but do not
-grant eligibility if that metadata disappears.
+For ID-only discovery, open `Review reasoning support…` beside a model and enter a
+`Provider documentation or source note` identifying who claims support and which
+off/on controls they specify. A provider claim is advertised support, not a test
+result; choose the source's request shape, not the model name. The app does not
+fetch a note's URL or require a URL. Guided presets keep read-only exact payloads
+under collapsed `Exact request controls (JSON)`; `Advanced JSON` opens editable,
+validated controls. Low/minimal is positive on effort, never off; exclude/hide
+settings only suppress display and are not off. Metadata-qualified models can
+save control choices without a source, but those choices do not grant eligibility
+if the metadata disappears. A note cannot override mandatory, conflicting, or
+invalid endpoint metadata; obtain corrected metadata and fetch models again.
 
 By default, `Try multiple disabling parameters` runs a bounded parameter sweep.
 The configured off/on pair runs first, followed by distinct exploratory controls
@@ -168,8 +176,11 @@ Independent limits default to 4,096 output tokens and 120 seconds per response;
 usage is always requested. There are no retries, arbitrary dialect guesses, or
 extra baseline calls.
 
-Each result row shows the model, configured/exploratory origin, exact disabling
-JSON, off-request acceptance, independent off/on findings, and sent count:
+Reasoning results show one row per model, leading with its configured-control
+off/on findings and the exploratory controls planned and requests actually sent.
+Select a model to review the named configured or exploratory control; collapsed
+`Compare control variants` retains independent acceptance, findings, and sent
+counts for each exact variant. A single-control check needs no comparison.
 
 - Positive reported reasoning tokens, separately reported reasoning, or structured
   reasoning evidence yields `Reasoning observed despite off` / `Reasoning observed`.
@@ -193,9 +204,10 @@ planned request completed.
 An HTTP 400/422 yields `Request rejected` and skips the remaining requests only in
 that variant's rejected direction; the opposite direction, later variants, and
 other models continue. HTTP 401/403 stops the whole queue. Stop and errors retain
-completed and partial responses. Selected-variant details show both exact controls,
-acceptance summaries, all six planned slots, `Unavailable` versus `0` counters,
-and signals. Advertised claims/source provenance remain under `Technical details`.
+completed and partial responses. `Request evidence (6 planned checks)` retains
+acceptance/evidence counts, all six planned slots, `Unavailable` versus `0`
+counters, answers, reasoning, and failures for the selected control. Frozen source,
+claim, origin, and exact off/on payloads appear once under `Technical details`.
 No live-provider finding proves hidden internal state or verifies differences
 between positive effort magnitudes.
 
@@ -220,14 +232,17 @@ fragment are omitted. Results and their original settings disappear when the
 app closes and are not exported or restored. Profiles and the editable last
 configuration save automatically, while keys use the storage described above.
 
-Starting another test in the same workflow asks you to confirm replacing its
-existing results. Cancel keeps those results and original settings; Replace
-clears only that workflow's results after the new test passes validation. The
-other workflows' results and original settings remain intact.
+Starting another test in the same workflow opens a native replacement review with
+`Current setup to run` and collapsed `Original test settings`. Review the current
+profile, safe endpoint, protocol, every selected model (including hidden ones),
+and the active workflow's inputs before choosing `Replace and run`. The dialog
+warns that replaced results cannot be recovered. Cancel, Escape, or closing the
+review keeps results and original settings; acceptance clears only that workflow
+after the new test passes validation. Other workflows remain intact.
 
-Completed result pages offer `Run again`, `Change models`, and `Back to Setup`.
-`Run again` uses the current Setup settings, not the original test settings,
-through the same validation and replacement confirmation. `Change models`
-returns to that workflow's model picker and fetches models if none are
-available; `Back to Setup` returns to that workflow without starting a test.
-These actions are unavailable while a test or confirmation decision is active.
+Completed result pages offer `Run current setup`, `Change models`, and `Back to
+Setup`. `Run current setup` (Ctrl+R) uses current Setup, not the recorded original
+settings, through the same validation and replacement review. `Change models`
+returns to that workflow's model picker and fetches models if none are available;
+`Back to Setup` returns without starting a test. Repeat actions and Setup edits
+are unavailable while a test or replacement decision is active.

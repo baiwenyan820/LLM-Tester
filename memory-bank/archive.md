@@ -4,6 +4,7 @@ Rotated history from `activeContext.md`. NOT read at session start — open only
 investigating a specific past decision.
 
 ## 2026-12-05
+- Implemented the Impeccable critique plan with GTK UI regressions and native snapshot smoke verification.
 - Added OpenAI Responses protocol support end to end and updated README/GLOSSARY terminology.
 - Quarantined the harness-generated local config rather than guessing its original contents.
 - Added focused regressions and updated terminology/provenance/rerun documentation.

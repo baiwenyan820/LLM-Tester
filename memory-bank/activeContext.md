@@ -3,18 +3,18 @@
 Last updated: 2026-12-05
 
 ## Current state
-- `../REASONING_PARAMETER_SWEEP_PLAN.md` is implemented: the configured control runs first, followed by the deduplicated validated dialect catalogue, with a persisted single-control checkbox. Results keep exact disabling JSON, HTTP acceptance, and off/on evidence separately per control variant, and the frozen sweep plan survives later Setup/capability edits.
-- The prior reasoning-control check is implemented: explicit eligible-only discovery/declarations, exact validated off/on controls, paired probes, conservative independent findings, and the third native workflow. Saved claims cannot override mandatory/conflicting/invalid metadata; missing telemetry stays Inconclusive.
-- Focused verification passes: 84 joined backend/persistence/native tests, including both protocols × four loopback behaviors, seven/two-variant sweeps, single-control mode, rejection isolation, runtime `sweep=False` plumbing, and stale worker exits not clobbering newer runs. Real providers, detector execution, and desktop secret storage were not exercised.
-- The isolated live GTK driver completed 84 real-widget captures across 900×700 and 1280×900, light and dark, including long IDs/payloads, mixed/rejected/unknown acceptance, keyboard selection, preserved variant selection, and shared horizontal scrolling. Parent reviewed the PNGs; an initial clipped `Requests sent` header was fixed and recaptured. Persistence and key-store patches stayed active through window destruction.
-- Local profile config was overwritten by a throwaway smoke harness. The user chose to quarantine those fake files as `.smoke-overwrite-20261205T003542`. A new active NBGATE profile/config is now present; it was left untouched. The original pre-smoke contents were not recovered.
+- `../BEGINNER_UI_REFINEMENT_PLAN.md` is implemented: working connections compact with recovery; provider claims are explained before controls; reasoning findings lead by model and named control; fingerprint findings lead before provenance; Run current setup opens a native replacement review.
+- Frozen evidence, eligibility, exact variant scope, independent off/on findings, and unavailable-versus-zero semantics are preserved. Replacement previews redact arbitrary strings, include hidden selections and effective usage, and cancellation/close/Escape retain results.
+- Verification passed: syntax compilation, 190 non-UI tests, and 164 live-display GTK tests, isolated from user configuration with local mocks/loopback only.
+- Reviewed 30 native workflow captures plus 8 fresh-window Setup captures with asserted widget and PNG dimensions of 900×700 and 1000×760 in both light/dark themes. Covered fingerprint complete/partial/no-reply findings, support disclosures, model-first/control comparison, and replacement review; fixed header alignment before final checks. Selected-row contrast measured 5.57:1 light and 7.60:1 dark; all four result lists registered.
+- Real providers, detector execution, and desktop secret storage remain unverified. Existing active local profile/config was left untouched; the original pre-smoke contents remain unrecovered.
 
 ## Recent changes
+- Completed beginner UI refinement, native replacement review, focused regressions, terminology, and isolated native visual/contrast verification.
 - Added the reasoning parameter sweep with per-variant acceptance/evidence rows, persisted mode, frozen variant plan, loopback/native regressions, and aligned README/PRODUCT/GLOSSARY.
 - Added the reasoning-control check with scoped declarations, independent limits, evidence telemetry, loopback tests, a stale-exit generation guard, and aligned product/glossary documentation.
 - Implemented the fingerprint/speed critique fixes with UI regressions, README/GLOSSARY updates, and four isolated theme/size snapshots.
 - Implemented the critique fixes plan with GTK regressions, README/GLOSSARY updates, and an 88-capture native visual matrix.
-- Implemented the Impeccable critique plan with GTK UI regressions and native snapshot smoke verification.
 
 ## Next steps
 1. Confirm the active NBGATE profile/config is the intended local setup; the prior contents remain unrecovered.
