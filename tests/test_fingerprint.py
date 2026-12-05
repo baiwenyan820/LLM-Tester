@@ -81,6 +81,15 @@ class CommandTests(unittest.TestCase):
             Path(fingerprint.__file__).resolve().parent.parent / "node_modules/lmfpd/bin/fpd.js",
         )
 
+    def test_responses_command(self) -> None:
+        report_path = Path("/tmp/report.json")
+        command = build_command(replace(CONFIG, protocol="openai-responses"), report_path)
+        self.assertEqual(command, [
+            "node", str(fingerprint.FPD_SCRIPT), "detect", "--api", "responses", "--count", "3",
+            "--parallel", "1", "--repeat", "2", "--timeout", "120", "--no-update-check",
+            "--output", str(report_path),
+        ])
+
     def test_environment_overrides_without_mutating_parent(self) -> None:
         parent = {"KEEP": "yes", "API_KEY": "parent-key", "BASE_URL": "parent-url", "MODEL": "parent-model"}
         before = parent.copy()

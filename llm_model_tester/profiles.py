@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
+from .api import CHAT_COMPLETIONS, PROTOCOLS
+
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "llm-model-tester"
 PROFILES_PATH = CONFIG_DIR / "profiles.json"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -28,6 +30,7 @@ class Profile:
     id: str
     name: str
     base_url: str
+    protocol: str = CHAT_COMPLETIONS
 
 
 @dataclass(frozen=True)
@@ -67,7 +70,10 @@ def _parse_profiles(data: object) -> list[Profile]:
         base_url = entry.get("base_url")
         if not (isinstance(profile_id, str) and isinstance(name, str) and isinstance(base_url, str)):
             raise ValueError("Profile entry fields must be strings.")
-        profiles.append(Profile(profile_id, name, base_url))
+        protocol = entry.get("protocol", CHAT_COMPLETIONS)
+        if not isinstance(protocol, str) or protocol not in PROTOCOLS:
+            protocol = CHAT_COMPLETIONS
+        profiles.append(Profile(profile_id, name, base_url, protocol))
     return profiles
 
 
@@ -95,7 +101,12 @@ def save_profiles(profiles: list[Profile], path: Path = PROFILES_PATH) -> None:
     payload = {
         "version": 1,
         "profiles": [
-            {"id": profile.id, "name": profile.name, "base_url": profile.base_url}
+            {
+                "id": profile.id,
+                "name": profile.name,
+                "base_url": profile.base_url,
+                "protocol": profile.protocol,
+            }
             for profile in profiles
         ],
     }

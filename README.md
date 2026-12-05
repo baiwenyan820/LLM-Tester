@@ -1,11 +1,12 @@
 # LLM Model Tester
 
-A small GTK4 desktop tool for comparing the streaming latencies of
-OpenAI-compatible chat models, with a separate fingerprint detection workflow
-that ranks model outputs against a fixed fingerprint library. Profiles (name
-and base URL) are saved to `$XDG_CONFIG_HOME/llm-model-tester/profiles.json`;
-API keys are stored in the desktop Secret Service. Test results, including
-detection reports, exist only for the current session.
+A small GTK4 desktop tool for comparing the streaming latencies of models
+exposed by OpenAI-compatible Chat Completions or Responses endpoints, with a
+separate fingerprint detection workflow that ranks model outputs against a
+fixed fingerprint library. Profiles (name, base URL, and protocol) are saved to
+`$XDG_CONFIG_HOME/llm-model-tester/profiles.json`; API keys are stored in the
+desktop Secret Service. Test results, including detection reports, exist only
+for the current session.
 
 ## Requirements
 
@@ -47,6 +48,10 @@ python3 -m unittest tests.test_fingerprint -v
 
 ## Speed comparison
 
+Each endpoint profile chooses Chat Completions (the default) or Responses.
+Responses requests use `/responses`; Responses always reports token usage, so
+the usage option is disabled for those profiles.
+
 The speed results table has four summary columns: Model, Time to first text
 (ms), Total duration (s), and Tokens/s. Select a model for attempted and
 successful run counts, first-byte latency, completion token count, decode
@@ -68,8 +73,9 @@ Fingerprint detection reuses the selected endpoint profile and selected models.
 
 Each round sends three sequential number-generation prompts. One detector
 process per model runs every configured round, and results arrive per model.
-The fixed detector settings are Chat Completions, relaxed scoring, three
-samples per round, no image, no tokenizer probe, and no update check.
+The fixed detector settings are the profile's protocol (Chat Completions or
+Responses), relaxed scoring, three samples per round, no image, no tokenizer
+probe, and no update check.
 
 Start remains disabled until the selected workflow's prerequisites are present;
 the hint beside it explains the next requirement. Both workflows require a

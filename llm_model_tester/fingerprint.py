@@ -12,6 +12,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .api import CHAT_COMPLETIONS, RESPONSES
+
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 FPD_SCRIPT = PROJECT_DIR / "node_modules" / "lmfpd" / "bin" / "fpd.js"
@@ -21,6 +23,7 @@ FPD_SCRIPT = PROJECT_DIR / "node_modules" / "lmfpd" / "bin" / "fpd.js"
 class DetectionConfig:
     rounds: int
     timeout_s: int
+    protocol: str = CHAT_COMPLETIONS
 
 
 @dataclass(frozen=True)
@@ -118,7 +121,8 @@ def build_command(
     config: DetectionConfig, output_path: Path | None = None
 ) -> list[str]:
     command = [
-        "node", str(FPD_SCRIPT), "detect", "--api", "cc", "--count", "3",
+        "node", str(FPD_SCRIPT), "detect", "--api",
+        "responses" if config.protocol == RESPONSES else "cc", "--count", "3",
         "--parallel", "1", "--repeat", str(config.rounds),
         "--timeout", str(config.timeout_s), "--no-update-check",
     ]

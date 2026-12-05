@@ -7,12 +7,16 @@ The language of comparing the streaming responsiveness of chat models exposed by
 ### Connections and models
 
 **Endpoint**:
-An API location offering model discovery and streaming chat responses; it may be local or remote.
+An API location offering model discovery and streaming chat responses over Chat Completions or Responses; it may be local or remote.
 _Avoid_: Provider (when referring to the API location rather than its operator)
 
 **Endpoint profile**:
-A named connection choice identifying an endpoint, with an optional associated API key. Two profiles may refer to the same endpoint without being the same profile.
+A named connection choice identifying an endpoint and the protocol used with it, with an optional associated API key. Two profiles may refer to the same endpoint without being the same profile.
 _Avoid_: Account, provider, model configuration
+
+**Protocol**:
+The request and streaming-response shape used for an endpoint profile's requests: Chat Completions or Responses. It is chosen per profile because an endpoint may accept only one, and the model list does not identify it.
+_Avoid_: API type, compatibility mode
 
 **Model**:
 A chat model identified by the model ID advertised by the selected endpoint. The same ID at another endpoint does not establish that it is the same model offering.

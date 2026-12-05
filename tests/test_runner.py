@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import httpx
 
-from llm_model_tester.api import StreamResult
+from llm_model_tester.api import RESPONSES, StreamResult
 from llm_model_tester.runner import Progress, RunConfig, RunRecord, run_queue, summarize
 from tests.mock_server import start_server
 
@@ -41,6 +41,7 @@ class RunnerTests(unittest.TestCase):
         self.stop = threading.Event()
         self.events: list[Progress] = []
         self.calls: list[str] = []
+        self.protocols: list[str] = []
         self.response: Callable[[str], StreamResult] = lambda model: result()
 
     def measure(
@@ -50,6 +51,7 @@ class RunnerTests(unittest.TestCase):
         base_url: str,
         api_key: str,
         model: str,
+        protocol: str,
         prompt: str,
         max_tokens: int,
         request_usage: bool,
@@ -66,7 +68,9 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(stall_timeout_s, self.config.stall_timeout_s)
         self.assertEqual(max_duration_s, self.config.max_duration_s)
         self.assertEqual(should_stop(), self.stop.is_set())
+        self.assertEqual(protocol, self.config.protocol)
         self.calls.append(model)
+        self.protocols.append(protocol)
         return self.response(model)
 
     def queue(
@@ -181,6 +185,11 @@ class RunnerTests(unittest.TestCase):
         self.response = response
         self.queue(["m1"])
         self.assertEqual(self.events[-1].reason, "stopped")
+
+    def test_protocol_is_passed_to_measure(self) -> None:
+        self.config = replace(self.config, runs=1, protocol=RESPONSES)
+        self.queue(["m1"])
+        self.assertEqual(self.protocols, [RESPONSES])
 
     def test_empty_queue_finishes_without_requests(self) -> None:
         self.queue([])

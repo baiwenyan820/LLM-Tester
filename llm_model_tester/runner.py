@@ -8,7 +8,7 @@ from typing import Protocol
 
 import httpx
 
-from .api import StreamResult, measure_stream
+from .api import CHAT_COMPLETIONS, StreamResult, measure_stream
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,7 @@ class RunConfig:
     stall_timeout_s: float
     max_duration_s: float
     request_usage: bool
+    protocol: str = CHAT_COMPLETIONS
 
 
 @dataclass
@@ -60,6 +61,7 @@ class Measure(Protocol):
         base_url: str,
         api_key: str,
         model: str,
+        protocol: str,
         prompt: str,
         max_tokens: int,
         request_usage: bool,
@@ -93,6 +95,7 @@ def run_queue(
                 base_url=base_url,
                 api_key=api_key,
                 model=model,
+                protocol=config.protocol,
                 prompt=config.prompt,
                 max_tokens=config.max_tokens,
                 request_usage=config.request_usage,

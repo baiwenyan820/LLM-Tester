@@ -13,6 +13,7 @@ from typing import Any
 from unittest import mock
 
 from llm_model_tester import profiles as profiles_module
+from llm_model_tester.api import CHAT_COMPLETIONS, RESPONSES
 from llm_model_tester.profiles import (
     LastConfig,
     Profile,
@@ -61,17 +62,73 @@ class ProfileFileTests(unittest.TestCase):
                         "id": "a" * 32,
                         "name": "Local llama.cpp",
                         "base_url": "http://127.0.0.1:8080/v1",
+                        "protocol": "chat-completions",
                     },
                     {
                         "id": "b" * 32,
                         "name": "Remote",
                         "base_url": "https://api.example.com/v1",
+                        "protocol": "chat-completions",
                     },
                 ],
             )
             self.assertEqual(path.read_bytes()[-1:], b"\n")
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+
+    def test_protocol_defaults_and_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = self._path(root)
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "profiles": [
+                            {
+                                "id": "a" * 32,
+                                "name": "Legacy",
+                                "base_url": "https://legacy.test/v1",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded, warning = load_profiles(path)
+            self.assertIsNone(warning)
+            self.assertEqual(
+                loaded,
+                [Profile("a" * 32, "Legacy", "https://legacy.test/v1", CHAT_COMPLETIONS)],
+            )
+
+            path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "profiles": [
+                            {
+                                "id": "a" * 32,
+                                "name": "Bad protocol",
+                                "base_url": "https://bad.test/v1",
+                                "protocol": 7,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded, warning = load_profiles(path)
+            self.assertIsNone(warning)
+            self.assertEqual(loaded[0].protocol, CHAT_COMPLETIONS)
+
+            responses = Profile(
+                "b" * 32, "Responses", "https://responses.test/v1", RESPONSES
+            )
+            save_profiles([responses], path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["profiles"][0]["protocol"], RESPONSES)
+            self.assertEqual(load_profiles(path), ([responses], None))
 
     def test_missing_file(self) -> None:
         with tempfile.TemporaryDirectory() as root:

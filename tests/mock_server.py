@@ -27,7 +27,7 @@ class MockHandler(BaseHTTPRequestHandler):
         self._json(200, {"data": [{"id": "mock-fast"}, {"id": "mock-slow"}]})
 
     def do_POST(self) -> None:
-        if self.path != "/v1/chat/completions":
+        if self.path not in ("/v1/chat/completions", "/v1/responses"):
             self._json(404, {"error": "Not found."})
             return
         if self.headers.get("Authorization") != "Bearer test-key":
@@ -56,17 +56,31 @@ class MockHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         try:
-            for index, content in enumerate(("Hello", " world", "!")):
-                time.sleep(first_delay if index == 0 else gap_delay)
-                self._event({"choices": [{"delta": {"content": content}}]})
-            self._event(
-                {
-                    "choices": [{"delta": {}, "finish_reason": "stop"}],
-                    "usage": {"completion_tokens": 3},
-                }
-            )
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
+            if self.path == "/v1/responses":
+                for index, content in enumerate(("Hello", " world", "!")):
+                    time.sleep(first_delay if index == 0 else gap_delay)
+                    self._event({"type": "response.output_text.delta", "delta": content})
+                self._event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "status": "completed",
+                            "usage": {"output_tokens": 3},
+                        },
+                    }
+                )
+            else:
+                for index, content in enumerate(("Hello", " world", "!")):
+                    time.sleep(first_delay if index == 0 else gap_delay)
+                    self._event({"choices": [{"delta": {"content": content}}]})
+                self._event(
+                    {
+                        "choices": [{"delta": {}, "finish_reason": "stop"}],
+                        "usage": {"completion_tokens": 3},
+                    }
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             # A cancelled measurement closes its connection before the final event.
             return

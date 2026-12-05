@@ -10,6 +10,10 @@ import httpx
 
 MODELS_PATH = "/models"
 CHAT_PATH = "/chat/completions"
+CHAT_COMPLETIONS = "chat-completions"
+RESPONSES = "openai-responses"
+PROTOCOLS = (CHAT_COMPLETIONS, RESPONSES)
+RESPONSES_PATH = "/responses"
 
 
 class ApiError(Exception):
@@ -153,6 +157,14 @@ def _build_result(
     )
 
 
+def _message(value: object) -> str | None:
+    if isinstance(value, dict):
+        message = value.get("message")
+        if isinstance(message, str) and message:
+            return message
+    return None
+
+
 def measure_stream(
     client: httpx.Client,
     *,
@@ -165,6 +177,7 @@ def measure_stream(
     stall_timeout_s: float,
     max_duration_s: float,
     should_stop: Callable[[], bool] = lambda: False,
+    protocol: str = CHAT_COMPLETIONS,
 ) -> StreamResult:
     headers = {
         "Content-Type": "application/json",
@@ -173,14 +186,24 @@ def measure_stream(
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    body: dict[str, object] = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": True,
-        "max_tokens": max_tokens,
-    }
-    if request_usage:
-        body["stream_options"] = {"include_usage": True}
+    if protocol == RESPONSES:
+        path = RESPONSES_PATH
+        body: dict[str, object] = {
+            "model": model,
+            "input": prompt,
+            "stream": True,
+            "max_output_tokens": max_tokens,
+        }
+    else:
+        path = CHAT_PATH
+        body = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+            "max_tokens": max_tokens,
+        }
+        if request_usage:
+            body["stream_options"] = {"include_usage": True}
 
     t0 = time.monotonic()
     status = "error"
@@ -197,10 +220,18 @@ def measure_stream(
     has_usage = False
     previous_text_time: float | None = None
 
+    def note_text(now: float) -> None:
+        nonlocal ttft_ms, previous_text_time
+        if ttft_ms is None:
+            ttft_ms = (now - t0) * 1000
+        if previous_text_time is not None:
+            gaps_ms.append((now - previous_text_time) * 1000)
+        previous_text_time = now
+
     try:
         with client.stream(
             "POST",
-            endpoint(base_url, CHAT_PATH),
+            endpoint(base_url, path),
             json=body,
             headers=headers,
             timeout=httpx.Timeout(stall_timeout_s, connect=10.0),
@@ -247,6 +278,64 @@ def measure_stream(
                     parsed_events += 1
                     if not isinstance(obj, dict):
                         continue
+                    if protocol == RESPONSES:
+                        event_type = obj.get("type")
+                        response = obj.get("response")
+                        if not isinstance(response, dict):
+                            response = {}
+                        if event_type == "response.output_text.delta":
+                            text = obj.get("delta")
+                            if isinstance(text, str) and text:
+                                content.append(text)
+                                note_text(now)
+                        elif event_type in (
+                            "response.reasoning_summary_text.delta",
+                            "response.reasoning_text.delta",
+                        ):
+                            thought = obj.get("delta")
+                            if isinstance(thought, str) and thought:
+                                reasoning.append(thought)
+                                note_text(now)
+                        elif event_type in ("response.completed", "response.incomplete"):
+                            if event_type == "response.completed":
+                                finish_reason = "stop"
+                            else:
+                                details = response.get("incomplete_details")
+                                reason = (
+                                    details.get("reason")
+                                    if isinstance(details, dict)
+                                    else None
+                                )
+                                if reason == "max_output_tokens":
+                                    finish_reason = "length"
+                                elif isinstance(reason, str) and reason:
+                                    finish_reason = reason
+                                else:
+                                    finish_reason = "incomplete"
+                            usage = response.get("usage")
+                            if isinstance(usage, dict):
+                                output_tokens = usage.get("output_tokens")
+                                if isinstance(output_tokens, int):
+                                    tokens = output_tokens
+                                    has_usage = True
+                            done = True
+                        elif event_type == "response.failed":
+                            error = (
+                                _message(response.get("error"))
+                                or _message(obj)
+                                or "Responses request failed."
+                            )
+                            done = True
+                        elif event_type == "error":
+                            error = (
+                                _message(obj.get("error"))
+                                or _message(obj)
+                                or "Responses stream error."
+                            )
+                            done = True
+                        if done:
+                            break
+                        continue
                     usage = obj.get("usage")
                     if isinstance(usage, dict):
                         has_usage = True
@@ -276,11 +365,7 @@ def measure_stream(
                             reasoning.append(thought)
                             event_text = True
                     if event_text:
-                        if ttft_ms is None:
-                            ttft_ms = (now - t0) * 1000
-                        if previous_text_time is not None:
-                            gaps_ms.append((now - previous_text_time) * 1000)
-                        previous_text_time = now
+                        note_text(now)
                 if done:
                     break
         if status == "error" and error is None:

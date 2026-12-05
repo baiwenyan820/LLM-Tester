@@ -14,7 +14,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import GLib, Gtk, Pango  # noqa: E402
 
-from .api import fetch_models, measure_stream
+from .api import CHAT_COMPLETIONS, RESPONSES, fetch_models, measure_stream
 from .fingerprint import (
     DetectionConfig,
     DetectionProgress,
@@ -48,6 +48,11 @@ COLUMNS: tuple[tuple[str, int, str], ...] = (
     ("Time to first text (ms)", 22, "Request start to first generated text (content or reasoning)."),
     ("Total duration (s)", 18, "Includes waiting and streaming."),
     ("Tokens/s", 8, "Reported completion tokens ÷ total request duration."),
+)
+
+PROTOCOL_OPTIONS: tuple[tuple[str, str], ...] = (
+    (CHAT_COMPLETIONS, "Chat Completions"),
+    (RESPONSES, "Responses"),
 )
 
 
@@ -121,6 +126,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._queue_active = False
         self._replacement_pending = False
         self._updating_profiles = False
+        self._loading_profile_fields = False
         self._current_profile_index = -1
         self._models_fetched = False
         self._selected_models: list[str] = []
@@ -202,6 +208,36 @@ class MainWindow(Gtk.ApplicationWindow):
         label.set_wrap(True)
         return label
 
+    def _protocol_value(self) -> str:
+        index = self._protocol_dropdown.get_selected()
+        if 0 <= index < len(PROTOCOL_OPTIONS):
+            return PROTOCOL_OPTIONS[index][0]
+        return CHAT_COMPLETIONS
+
+    def _protocol_label(self) -> str:
+        return PROTOCOL_OPTIONS[self._protocol_index(self._protocol_value())][1]
+
+    @staticmethod
+    def _protocol_index(protocol: str) -> int:
+        for index, (value, _label) in enumerate(PROTOCOL_OPTIONS):
+            if value == protocol:
+                return index
+        return 0
+
+    def _sync_usage_availability(self) -> None:
+        if self._protocol_value() == RESPONSES:
+            self._usage_check.set_sensitive(False)
+            self._usage_caption.set_text("Responses always reports token usage.")
+        else:
+            self._usage_check.set_sensitive(True)
+            self._usage_caption.set_text("Needed for reported token counts and tokens/s.")
+
+    def _on_protocol_selected(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
+        self._sync_usage_availability()
+        if self._loading_profile_fields:
+            return
+        self._commit_current_profile()
+
     def _build_setup_page(self) -> None:
         scroller = Gtk.ScrolledWindow()
         scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -273,8 +309,20 @@ class MainWindow(Gtk.ApplicationWindow):
         base_label.set_text_with_mnemonic("_Base URL")
         connection_grid.attach(base_label, 0, 1, 1, 1)
         connection_grid.attach(self._base_entry, 1, 1, 1, 1)
+
+        protocol_label = Gtk.Label(label="Protocol", xalign=0)
+        self._protocol_dropdown = Gtk.DropDown(
+            model=Gtk.StringList.new([label for _value, label in PROTOCOL_OPTIONS])
+        )
+        self._protocol_dropdown.set_selected(0)
+        self._protocol_dropdown.set_hexpand(True)
+        protocol_label.set_mnemonic_widget(self._protocol_dropdown)
+        protocol_label.set_text_with_mnemonic("Proto_col")
+        connection_grid.attach(protocol_label, 0, 2, 1, 1)
+        connection_grid.attach(self._protocol_dropdown, 1, 2, 1, 1)
+
         connection_grid.attach(
-            self._caption("Enter the API root, usually ending in /v1."), 1, 2, 1, 1
+            self._caption("Enter the API root, usually ending in /v1."), 1, 3, 1, 1
         )
 
         key_label = Gtk.Label(label="API key", xalign=0)
@@ -285,8 +333,8 @@ class MainWindow(Gtk.ApplicationWindow):
         )
         key_label.set_mnemonic_widget(self._key_entry)
         key_label.set_text_with_mnemonic("API _key")
-        connection_grid.attach(key_label, 0, 3, 1, 1)
-        connection_grid.attach(self._key_entry, 1, 3, 1, 1)
+        connection_grid.attach(key_label, 0, 4, 1, 1)
+        connection_grid.attach(self._key_entry, 1, 4, 1, 1)
 
         key_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._key_status = Gtk.Label(xalign=0)
@@ -296,13 +344,13 @@ class MainWindow(Gtk.ApplicationWindow):
         self._forget_button.connect("clicked", self._on_forget_key)
         key_row.append(self._key_status)
         key_row.append(self._forget_button)
-        connection_grid.attach(key_row, 1, 4, 1, 1)
+        connection_grid.attach(key_row, 1, 5, 1, 1)
 
         self._connection_status = Gtk.Label(xalign=0)
         self._connection_status.set_wrap(True)
-        connection_grid.attach(self._connection_status, 1, 5, 1, 1)
+        connection_grid.attach(self._connection_status, 1, 6, 1, 1)
         self._key_requirement = self._caption("")
-        connection_grid.attach(self._key_requirement, 1, 6, 1, 1)
+        connection_grid.attach(self._key_requirement, 1, 7, 1, 1)
         connection_section.append(connection_grid)
         page.append(connection_section)
 
@@ -421,9 +469,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self._usage_check = Gtk.CheckButton(label="Request token usage from server")
         self._usage_check.set_active(True)
         advanced_grid.attach(self._usage_check, 0, 3, 2, 1)
-        advanced_grid.attach(
-            self._caption("Needed for reported token counts and tokens/s."), 1, 4, 1, 1
+        self._usage_caption = self._caption(
+            "Needed for reported token counts and tokens/s."
         )
+        advanced_grid.attach(self._usage_caption, 1, 4, 1, 1)
         self._advanced.set_child(advanced_grid)
         latency.append(self._advanced)
         self._test_stack.add_named(latency, "latency")
@@ -464,6 +513,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._test_type.connect("notify::selected", self._on_test_type_selected)
         self._test_type.connect("notify::selected", lambda *_: self._schedule_config_save())
         self._usage_check.connect("toggled", lambda *_: self._schedule_config_save())
+        self._protocol_dropdown.connect("notify::selected", self._on_protocol_selected)
         for spin in (
             self._runs_spin,
             self._max_tokens_spin,
@@ -1181,12 +1231,22 @@ class MainWindow(Gtk.ApplicationWindow):
         return index
 
     def _load_profile_fields(self, profile: Profile | None) -> None:
-        if profile is None:
-            self._name_entry.set_text("")
-            self._base_entry.set_text("")
-        else:
-            self._name_entry.set_text(profile.name)
-            self._base_entry.set_text(profile.base_url)
+        self._loading_profile_fields = True
+        try:
+            if profile is None:
+                self._name_entry.set_text("")
+                self._base_entry.set_text("")
+            else:
+                self._name_entry.set_text(profile.name)
+                self._base_entry.set_text(profile.base_url)
+            self._protocol_dropdown.set_selected(
+                self._protocol_index(
+                    profile.protocol if profile is not None else CHAT_COMPLETIONS
+                )
+            )
+            self._sync_usage_availability()
+        finally:
+            self._loading_profile_fields = False
         self._key_entry.set_text("")
         self._connection_status.set_text("")
         self._profile_dropdown.set_tooltip_text(f"{profile.name}\n{_safe_endpoint(profile.base_url)}" if profile else None)
@@ -1253,6 +1313,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._name_entry.set_text(name)
         profile.name = name
         profile.base_url = self._base_entry.get_text().strip()
+        profile.protocol = self._protocol_value()
         self._sync_dropdown_name()
 
         try:
@@ -1600,8 +1661,10 @@ class MainWindow(Gtk.ApplicationWindow):
             stall_timeout_s=float(self._stall_spin.get_value()),
             max_duration_s=float(self._duration_spin.get_value()),
             request_usage=self._usage_check.get_active(),
+            protocol=self._protocol_value(),
         )
         self._capture_snapshot("latency", base_url.rstrip("/"), models, (
+            ("Protocol", self._protocol_label()),
             ("Prompt", config.prompt), ("Runs per model", config.runs), ("Max tokens", config.max_tokens),
             ("Stall timeout (s)", config.stall_timeout_s), ("Max duration (s)", config.max_duration_s),
             ("Request token usage", config.request_usage),
@@ -1647,10 +1710,12 @@ class MainWindow(Gtk.ApplicationWindow):
         config = DetectionConfig(
             rounds=self._rounds_spin.get_value_as_int(),
             timeout_s=self._detection_timeout_spin.get_value_as_int(),
+            protocol=self._protocol_value(),
         )
         self._capture_snapshot("fingerprints", base_url, models, (
+            ("Protocol", self._protocol_label()),
             ("Rounds", config.rounds), ("Per-response timeout (s)", config.timeout_s),
-            ("Samples per round", 3), ("Parallel responses", 1), ("Detector API", "cc"),
+            ("Samples per round", 3), ("Parallel responses", 1),
             ("Update check", False),
         ))
         self._fingerprint_session = FingerprintSession(
@@ -1969,11 +2034,15 @@ class MainWindow(Gtk.ApplicationWindow):
             self._stall_spin,
             self._duration_spin,
             self._usage_check,
+            self._protocol_dropdown,
             self._test_type,
             self._rounds_spin,
             self._detection_timeout_spin,
         ):
             widget.set_sensitive(not busy)
+        self._usage_check.set_sensitive(
+            not busy and self._protocol_value() != RESPONSES
+        )
         for checkbox in self._model_checkboxes:
             checkbox.set_sensitive(not busy)
         self._fetch_button.set_sensitive(

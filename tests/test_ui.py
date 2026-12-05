@@ -460,6 +460,60 @@ class WindowConfigTests(UITestCase):
             self.assertTrue(win._save_config())
             win.destroy()
 
+    def test_protocol_selection_persists_and_disables_usage(self) -> None:
+        state = FakeState(make_profiles())
+        _app, win = self.patched_window(state)
+        win._handle_keys_loaded(({}, None))
+        model = win._protocol_dropdown.get_model()
+        self.assertEqual(
+            [model.get_string(index) for index in range(model.get_n_items())],
+            ["Chat Completions", "Responses"],
+        )
+        self.assertTrue(win._usage_check.get_sensitive())
+        win._protocol_dropdown.set_selected(1)
+        self.assertEqual(state.profiles[0].protocol, "openai-responses")
+        self.assertFalse(win._usage_check.get_sensitive())
+        self.assertEqual(
+            win._usage_caption.get_text(), "Responses always reports token usage."
+        )
+        win._protocol_dropdown.set_selected(0)
+        self.assertEqual(state.profiles[0].protocol, "chat-completions")
+        self.assertTrue(win._usage_check.get_sensitive())
+        self.assertEqual(
+            win._usage_caption.get_text(),
+            "Needed for reported token counts and tokens/s.",
+        )
+
+    def test_protocol_selection_reaches_fingerprint_detection(self) -> None:
+        state = FakeState(make_profiles())
+        _app, win = self.patched_window(state)
+        detector = mock.patch.object(window, "detector_problem", return_value=None)
+        detector.start()
+        self.addCleanup(detector.stop)
+        win._handle_keys_loaded(({}, None))
+        win._rebuild_models(["model-a"])
+        for box in win._model_checkboxes:
+            box.set_active(True)
+        win._base_entry.set_text("https://first.test/v1")
+        win._keys[win._current_profile.id] = "stored-key"
+        win._show_key_status()
+        win._test_type.set_selected(0)
+        win._protocol_dropdown.set_selected(1)
+        win._update_controls()
+        captured = []
+
+        class Session(FakeFingerprintSession):
+            def __init__(self, *args):
+                captured.append(args[3])
+                super().__init__(*args)
+
+        with mock.patch.object(window, "FingerprintSession", Session):
+            win._begin_selected_test()
+        self.assertEqual(captured[0].protocol, "openai-responses")
+        self.assertEqual(
+            win._snapshots["fingerprints"].settings[0], ("Protocol", "Responses")
+        )
+
 
 @unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
 class ModeTests(UITestCase):
@@ -1983,6 +2037,7 @@ class ProvenanceAndActionTests(UITestCase):
         self.assertEqual(snapshot.profile_name, "First")
         self.assertEqual(snapshot.models, tuple(models))
         self.assertEqual(snapshot.settings, (
+            ("Protocol", "Chat Completions"),
             ("Prompt", config.prompt), ("Runs per model", config.runs), ("Max tokens", config.max_tokens),
             ("Stall timeout (s)", config.stall_timeout_s), ("Max duration (s)", config.max_duration_s),
             ("Request token usage", config.request_usage),
@@ -2034,9 +2089,11 @@ class ProvenanceAndActionTests(UITestCase):
         self.assertEqual(snapshot.endpoint, endpoint)
         self.assertEqual(key, "private-fingerprint-key")
         self.assertEqual((config.rounds, config.timeout_s), (2, 45))
+        self.assertEqual(config.protocol, "chat-completions")
         self.assertEqual(snapshot.settings, (
+            ("Protocol", "Chat Completions"),
             ("Rounds", 2), ("Per-response timeout (s)", 45), ("Samples per round", 3),
-            ("Parallel responses", 1), ("Detector API", "cc"), ("Update check", False),
+            ("Parallel responses", 1), ("Update check", False),
         ))
         self.assertNotIn(key, repr(snapshot) + win._provenance["fingerprints"][2].get_text())
         win._queue_active = False

@@ -9,6 +9,8 @@ from collections.abc import Callable, Iterator
 import httpx
 
 from llm_model_tester.api import (
+    CHAT_COMPLETIONS,
+    RESPONSES,
     SSEDecoder,
     StreamResult,
     fetch_models,
@@ -64,6 +66,7 @@ def _measure(
     max_tokens: int = 8,
     request_usage: bool = False,
     should_stop: Callable[[], bool] = lambda: False,
+    protocol: str = CHAT_COMPLETIONS,
 ) -> StreamResult:
     return measure_stream(
         client,
@@ -76,6 +79,7 @@ def _measure(
         stall_timeout_s=1.0,
         max_duration_s=max_duration_s,
         should_stop=should_stop,
+        protocol=protocol,
     )
 
 
@@ -274,6 +278,136 @@ class StreamEdgeCaseTests(unittest.TestCase):
         self.assertIn("401", result.error)
 
 
+class ResponsesStreamTests(unittest.TestCase):
+    def test_responses_text_reasoning_usage_and_completion(self) -> None:
+        chunks = [
+            _event({"type": "response.created"}),
+            _event({"type": "response.reasoning_summary_text.delta", "delta": "think "}),
+            _event({"type": "response.output_text.delta", "delta": "answer"}),
+            _event(
+                {
+                    "type": "response.completed",
+                    "response": {"usage": {"output_tokens": 4}},
+                }
+            ),
+        ]
+        with _mock_client(chunks) as client:
+            result = _measure(client, protocol=RESPONSES)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.reasoning, "think ")
+        self.assertEqual(result.content, "answer")
+        self.assertEqual(result.tokens, 4)
+        self.assertEqual(result.finish_reason, "stop")
+        self.assertEqual(len(result.gaps_ms), 1)
+        self.assertIsNotNone(result.ttft_ms)
+        self.assertEqual(result.http_status, 200)
+        self.assertIsNone(result.error)
+
+    def test_responses_incomplete_maps_to_length(self) -> None:
+        chunks = [
+            _event({"type": "response.output_text.delta", "delta": "partial"}),
+            _event(
+                {
+                    "type": "response.incomplete",
+                    "response": {
+                        "incomplete_details": {"reason": "max_output_tokens"},
+                        "usage": {"output_tokens": 2},
+                    },
+                }
+            ),
+        ]
+        with _mock_client(chunks) as client:
+            result = _measure(client, protocol=RESPONSES)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.content, "partial")
+        self.assertEqual(result.finish_reason, "length")
+        self.assertEqual(result.tokens, 2)
+        self.assertIsNone(result.error)
+
+    def test_responses_incomplete_other_or_missing_reason(self) -> None:
+        for details, expected in (
+            ({"reason": "content_filter"}, "content_filter"),
+            ({}, "incomplete"),
+        ):
+            with self.subTest(expected=expected):
+                response: dict[str, object] = {"usage": {"output_tokens": 1}}
+                if details:
+                    response["incomplete_details"] = details
+                chunks = [
+                    _event({"type": "response.output_text.delta", "delta": "answer"}),
+                    _event({"type": "response.incomplete", "response": response}),
+                ]
+                with _mock_client(chunks) as client:
+                    result = _measure(client, protocol=RESPONSES)
+                self.assertEqual(result.status, "ok")
+                self.assertEqual(result.finish_reason, expected)
+                self.assertEqual(result.tokens, 1)
+                self.assertIsNone(result.error)
+
+    def test_responses_unknown_events_do_not_count_as_output(self) -> None:
+        chunks = [
+            _event({"type": "response.created"}),
+            _event({"type": "response.some_future_event", "delta": "ignored"}),
+        ]
+        with _mock_client(chunks) as client:
+            result = _measure(client, protocol=RESPONSES)
+        self.assertEqual(result.status, "error")
+        self.assertEqual(result.error, "Empty response stream.")
+        self.assertEqual(result.content, "")
+        self.assertIsNone(result.finish_reason)
+
+    def test_responses_error_event(self) -> None:
+        chunks = [_event({"type": "error", "message": "boom"})]
+        with _mock_client(chunks) as client:
+            result = _measure(client, protocol=RESPONSES)
+        self.assertEqual(result.status, "error")
+        self.assertIsNotNone(result.error)
+        self.assertIn("boom", result.error)
+
+    def test_responses_failed_event(self) -> None:
+        chunks = [
+            _event(
+                {
+                    "type": "response.failed",
+                    "response": {"error": {"message": "bad"}},
+                }
+            )
+        ]
+        with _mock_client(chunks) as client:
+            result = _measure(client, protocol=RESPONSES)
+        self.assertEqual(result.status, "error")
+        self.assertIsNotNone(result.error)
+        self.assertIn("bad", result.error)
+
+    def test_responses_request_shape(self) -> None:
+        captured: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_Chunks([_event({"type": "response.completed", "response": {}})]),
+            )
+
+        with httpx.Client(
+            transport=httpx.MockTransport(handler), trust_env=False
+        ) as client:
+            _measure(client, protocol=RESPONSES)
+        self.assertEqual(len(captured), 1)
+        request = captured[0]
+        self.assertEqual(request.url.path, "/v1/responses")
+        body = json.loads(request.content)
+        self.assertEqual(
+            set(body), {"model", "input", "stream", "max_output_tokens"}
+        )
+        self.assertEqual(body["max_output_tokens"], 8)
+        self.assertNotIn("messages", body)
+        self.assertNotIn("max_tokens", body)
+        self.assertNotIn("stream_options", body)
+        self.assertNotIn("reasoning", body)
+
+
 class MockServerApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.server, self.base_url = start_server()
@@ -317,6 +451,26 @@ class MockServerApiTests(unittest.TestCase):
         self.assertLessEqual(result.first_byte_ms, result.ttft_ms)
         self.assertLess(result.ttft_ms, result.total_ms)
         self.assertGreater(result.tps, 0.0)
+        self.assertIsNone(result.error)
+
+    def test_measure_responses_success(self) -> None:
+        result = measure_stream(
+            self.client,
+            base_url=self.base_url,
+            api_key="test-key",
+            model="mock-fast",
+            prompt="Say hello.",
+            max_tokens=16,
+            request_usage=True,
+            stall_timeout_s=5.0,
+            max_duration_s=10.0,
+            protocol=RESPONSES,
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.content, "Hello world!")
+        self.assertEqual(result.tokens, 3)
+        self.assertEqual(result.finish_reason, "stop")
+        self.assertEqual(result.http_status, 200)
         self.assertIsNone(result.error)
 
     def test_wrong_key_returns_error(self) -> None:
