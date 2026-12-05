@@ -22,6 +22,14 @@ _Avoid_: API type, compatibility mode
 A chat model identified by the model ID advertised by the selected endpoint. The same ID at another endpoint does not establish that it is the same model offering.
 _Avoid_: Endpoint, profile
 
+**Selected models**:
+The endpoint models checked for the next test, including checked models hidden by the current filter. Start's footer summarizes this scope; its tooltip and accessible description give the full names.
+_Avoid_: Shown models, fetched models
+
+**Shown models**:
+The fetched endpoint models visible under the current filter, whether selected or not. Bulk selection and clearing apply only to these models.
+_Avoid_: Selected models, all available models
+
 ### Comparisons and results
 
 **Comparison**:
@@ -100,6 +108,14 @@ _Avoid_: Comparison, model verification, identity proof
 One group of three sequential number-generation prompts sent by the detector and scored together. A model's detection may contain several rounds; progress and reports arrive per model, not per round.
 _Avoid_: Run, comparison repetition
 
+**Requested rounds**:
+The number of detection rounds requested for each selected model when the test starts. `Rounds requested` is an input, not a count of successful rankings.
+_Avoid_: Scored rounds, completed rankings
+
+**Scored rounds**:
+The returned detection rounds that produced a candidate ranking, whether complete, partial, or uncalibrated. This count may be lower than requested rounds after unsuccessful work or an interruption.
+_Avoid_: Requested rounds, successful detections
+
 **Detector candidate**:
 An entry in a scored round's returned ranking, carrying a fingerprint-library model identifier, display name, family name, score, and optional probability. A candidate is not the selected endpoint model, and its presence does not establish that the endpoint serves that model.
 _Avoid_: Model, endpoint profile
@@ -117,5 +133,5 @@ The detector's technical synonym for the fingerprint library, not a separate col
 _Avoid_: Fingerprint library (when quoting detector terminology)
 
 **Evidence status**:
-A description of whether a candidate ranking is complete, partial, uncalibrated, unavailable, or unusable. It is distinct from candidate probability and execution outcomes such as Failed or Stopped; retained scored evidence can coexist with a later execution failure.
+A description of whether a candidate ranking is complete, partial, uncalibrated, unavailable, or unusable. A complete ranking is complete for its scored round, even when fewer than all requested rounds scored. It is distinct from candidate probability and execution outcomes such as Failed or Stopped; retained scored evidence can coexist with a later execution failure.
 _Avoid_: Confidence, probability, execution outcome

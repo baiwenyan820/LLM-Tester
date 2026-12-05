@@ -372,7 +372,8 @@ class WindowConfigTests(UITestCase):
             self.assertEqual(win2._current_profile.id, "b" * 32)
             self.assertEqual(win2._connection_status.get_text(), "")
             self.assertFalse(win2._connection_status.get_visible())
-            self.assertIn("Last configuration restored.", win2._key_status.get_text())
+            self.assertIn("Last configuration restored.", win2._profile_caption.get_text())
+            self.assertNotIn("Last configuration restored.", win2._key_status.get_text())
             win2._rebuild_models(["model-a", "model-b"])
             self.assertEqual(win2._checked_models(), ["model-b"])
             win2.destroy()
@@ -386,6 +387,10 @@ class WindowConfigTests(UITestCase):
             self.assertFalse(win._connection_status.get_visible())
             self.assertIn(
                 "Last configuration restored; the saved profile no longer exists.",
+                win._profile_caption.get_text(),
+            )
+            self.assertNotIn(
+                "Last configuration restored",
                 win._key_status.get_text(),
             )
             win.destroy()
@@ -394,9 +399,9 @@ class WindowConfigTests(UITestCase):
         state = FakeState(make_profiles(), LastConfig(profile_id="a" * 32))
         with self.patches(state):
             _app, win = self.make_window(state)
-            self.assertIn("Last configuration restored.", win._key_status.get_text())
+            self.assertIn("Last configuration restored.", win._profile_caption.get_text())
             self.assertTrue(win._commit_current_profile())
-            self.assertNotIn("Last configuration restored.", win._key_status.get_text())
+            self.assertNotIn("Last configuration restored.", win._profile_caption.get_text())
             self.assertEqual(win._restored_note, "")
             win.destroy()
 
@@ -436,7 +441,7 @@ class WindowConfigTests(UITestCase):
             )
             self.assertIn(
                 "Last configuration restored; the saved profile no longer exists.",
-                win._key_status.get_text(),
+                win._profile_caption.get_text(),
             )
             self.assertEqual(win._current_profile.id, "a" * 32)
             win.destroy()
@@ -546,7 +551,8 @@ class ModeTests(UITestCase):
         self.assertEqual(win._test_stack.get_visible_child_name(), "fingerprints")
         self.assertEqual(win._start_button.get_label(), "Start fingerprint detection")
         self.assertEqual(win._mode_hint.get_text(), FINGERPRINT_HINT)
-        self.assertEqual(win._key_requirement.get_text(), FINGERPRINT_KEY_HINT)
+        self.assertEqual(win._key_status.get_text(), "Key stored securely.")
+        self.assertNotIn("Required for fingerprint detection", win._key_status.get_text())
         self.assertEqual(
             win._key_entry.get_property("placeholder-text"),
             "Required for fingerprint detection",
@@ -561,13 +567,47 @@ class ModeTests(UITestCase):
         self.assertEqual(win._test_stack.get_visible_child_name(), "latency")
         self.assertEqual(win._start_button.get_label(), "Start speed comparison")
         self.assertEqual(win._mode_hint.get_text(), SPEED_HINT)
-        self.assertEqual(win._key_requirement.get_text(), SPEED_KEY_HINT)
+        self.assertEqual(win._key_status.get_text(), "Key stored securely.")
+        self.assertNotIn("Required for fingerprint detection", win._key_status.get_text())
         self.assertEqual(
             win._key_entry.get_property("placeholder-text"), "Optional for local servers"
         )
         self.assertEqual(
             win._stop_button.get_tooltip_text(),
             "Stop after the current stream chunk.",
+        )
+
+    def test_key_status_combines_fingerprint_requirement_and_effective_key(self) -> None:
+        win = self.ready_window(mode="fingerprints", key=None)
+        self.assertEqual(
+            win._key_status.get_text(),
+            "No stored key. Required for fingerprint detection.",
+        )
+
+        win._key_entry.set_text("typed-key")
+        self.assertEqual(win._key_status.get_text(), "No stored key.")
+        win._test_type.set_selected(1)
+        self.assertEqual(win._key_status.get_text(), "No stored key.")
+        win._test_type.set_selected(0)
+        self.assertEqual(win._key_status.get_text(), "No stored key.")
+
+        win._key_entry.set_text("")
+        self.assertEqual(
+            win._key_status.get_text(),
+            "No stored key. Required for fingerprint detection.",
+        )
+
+        win._key_warning = "Keyring unavailable"
+        win._show_key_status()
+        self.assertEqual(
+            win._key_status.get_text(),
+            "Keyring unavailable; keys are kept for this session only. "
+            "Required for fingerprint detection.",
+        )
+        win._test_type.set_selected(1)
+        self.assertEqual(
+            win._key_status.get_text(),
+            "Keyring unavailable; keys are kept for this session only.",
         )
 
     def test_restore_explicit_latency_selects_speed_mode(self) -> None:
@@ -628,7 +668,7 @@ class ReadinessTests(UITestCase):
             with mock.patch.object(window, "detector_problem", return_value=None):
                 win._update_controls()
                 self.assertIsNone(win._start_requirement())
-                self.assertEqual(win._start_hint.get_text(), "1 model selected")
+                self.assertEqual(win._start_hint.get_text(), "Selected: model-a")
                 self.assertTrue(win._start_button.get_sensitive())
             win.destroy()
 
@@ -636,7 +676,7 @@ class ReadinessTests(UITestCase):
         win = self.ready_window(mode="latency", key=None)
         self.assertIsNone(win._start_requirement())
         self.assertTrue(win._start_button.get_sensitive())
-        self.assertEqual(win._start_hint.get_text(), "2 models selected")
+        self.assertEqual(win._start_hint.get_text(), "Selected: model-a, model-b")
         self.assertFalse(win._forget_button.get_sensitive())
 
     def test_model_selection_count_and_filter_gate(self) -> None:
@@ -645,19 +685,30 @@ class ReadinessTests(UITestCase):
             _app, win = self.make_window(state)
             for widget in (win._search, win._select_all_button, win._clear_models_button):
                 self.assertFalse(widget.get_sensitive())
+            self.assertEqual(win._models_count.get_text(), "")
+            self.assertIs(win._models_list.get_row_at_index(0), win._models_placeholder)
+            self.assertFalse(win._models_placeholder.get_selectable())
+            self.assertFalse(win._models_placeholder.get_activatable())
+            self.assertTrue(win._models_placeholder.get_visible())
+            self.assertEqual(
+                win._models_placeholder.get_child().get_text(),
+                "No models loaded yet. Fetch models to begin.",
+            )
             win._search.set_text("zzz")
             win._apply_model_filter()
-            self.assertFalse(win._models_no_match.get_visible())
+            self.assertTrue(win._models_placeholder.get_visible())
 
             win._handle_keys_loaded(({}, None))
             win._test_type.set_selected(1)
             win._rebuild_models(["model-a", "model-b"])
             for widget in (win._search, win._select_all_button, win._clear_models_button):
                 self.assertTrue(widget.get_sensitive())
+            self.assertFalse(win._models_placeholder.get_visible())
+            self.assertEqual(win._models_count.get_text(), "2 shown")
             win._model_checkboxes[0].set_active(True)
-            self.assertEqual(win._start_hint.get_text(), "1 model selected")
+            self.assertEqual(win._start_hint.get_text(), "Selected: model-a")
             win._model_checkboxes[1].set_active(True)
-            self.assertEqual(win._start_hint.get_text(), "2 models selected")
+            self.assertEqual(win._start_hint.get_text(), "Selected: model-a, model-b")
             win._model_checkboxes[0].set_active(False)
             win._model_checkboxes[1].set_active(False)
             self.assertEqual(win._start_hint.get_text(), NO_MODELS)
@@ -665,7 +716,13 @@ class ReadinessTests(UITestCase):
             win._rebuild_models([])
             for widget in (win._search, win._select_all_button, win._clear_models_button):
                 self.assertFalse(widget.get_sensitive())
-            self.assertFalse(win._models_no_match.get_visible())
+            self.assertTrue(win._models_placeholder.get_visible())
+            self.assertEqual(
+                win._models_placeholder.get_child().get_text(),
+                "No models are available to select. Check the message above, then fetch again.",
+            )
+            self.assertEqual(win._models_count.get_text(), "0 shown")
+            self.assertEqual(win._start_hint.get_text(), FETCH_MODELS)
             win.destroy()
 
     def test_fetch_reveals_first_model_or_fetch_button(self) -> None:
@@ -680,14 +737,135 @@ class ReadinessTests(UITestCase):
             idle.assert_called_once_with(reveal)
 
             win._rebuild_models(["model-a", "model-b"])
-            with mock.patch.object(win._model_checkboxes[0], "grab_focus") as focus:
+            with mock.patch.object(win._model_checkboxes[0], "grab_focus") as focus, \
+                    mock.patch.object(window.GLib, "idle_add") as idle:
                 self.assertEqual(win._reveal_models(), GLib.SOURCE_REMOVE)
             focus.assert_called_once()
+            idle.assert_called_once_with(win._ensure_models_visible)
 
             win._rebuild_models([])
-            with mock.patch.object(win._fetch_button, "grab_focus") as focus:
+            with mock.patch.object(win._fetch_button, "grab_focus") as focus, \
+                    mock.patch.object(window.GLib, "idle_add") as idle:
                 self.assertEqual(win._reveal_models(), GLib.SOURCE_REMOVE)
             focus.assert_called_once()
+            idle.assert_called_once_with(win._ensure_models_visible)
+            win.destroy()
+
+    def test_first_model_map_focuses_once_and_reveals(self) -> None:
+        win = self.ready_window()
+        win._first_model_mapped = False
+        win._fetch_focus_hint = True
+        with mock.patch.object(win._model_checkboxes[0], "grab_focus") as focus, \
+                mock.patch.object(win, "_watch_models_adjustment") as watch, \
+                mock.patch.object(window.GLib, "idle_add") as idle:
+            win._on_first_model_mapped()
+            win._on_first_model_mapped()
+        focus.assert_called_once()
+        watch.assert_called_once()
+        idle.assert_called_once_with(win._ensure_models_visible)
+
+    def test_ensure_models_visible_only_advances_for_a_row_below_the_viewport(self) -> None:
+        win = self.ready_window()
+        adjustment = mock.Mock()
+        adjustment.get_value.return_value = 40
+        adjustment.get_page_size.return_value = 200
+        adjustment.get_upper.return_value = 600
+        row = win._model_rows[0]
+        placeholder = win._models_placeholder
+
+        def rect(y: float, height: float):
+            bounds = mock.Mock()
+            bounds.get_y.return_value = y
+            bounds.get_height.return_value = height
+            return bounds
+
+        def run(y: float, height: float) -> None:
+            with mock.patch.object(win._setup_scroller, "get_vadjustment", return_value=adjustment), \
+                    mock.patch.object(win._setup_scroller, "get_height", return_value=200), \
+                    mock.patch.object(row, "compute_bounds", return_value=(True, rect(y, height))), \
+                    mock.patch.object(placeholder, "compute_bounds", return_value=(True, rect(y, height))):
+                win._ensure_models_visible()
+
+        run(220, 40)
+        value = adjustment.set_value.call_args.args[0]
+        self.assertGreater(value, 40)
+        self.assertGreaterEqual(value + 200, 260)
+        self.assertLessEqual(value, 400)
+
+        adjustment.reset_mock()
+        adjustment.get_value.return_value = 40
+        adjustment.get_page_size.return_value = 200
+        adjustment.get_upper.return_value = 600
+        run(10, 30)
+        adjustment.set_value.assert_not_called()
+
+        adjustment.reset_mock()
+        adjustment.get_value.return_value = 40
+        adjustment.get_page_size.return_value = 200
+        adjustment.get_upper.return_value = 600
+        run(800, 40)
+        self.assertEqual(adjustment.set_value.call_args.args[0], 400)
+        win.destroy()
+
+    def test_fetch_focus_hint_is_one_shot_and_keeps_errors(self) -> None:
+        state = FakeState(make_profiles())
+        with self.patches(state):
+            _app, win = self.make_window(state)
+            win._handle_keys_loaded(({}, None))
+            win._handle_models_ok(["only-model"])
+            self.assertEqual(
+                win._models_status.get_text(),
+                "1 model found. Focus moved to the first model; press Space to toggle it.",
+            )
+            self.assertTrue(win._fetch_focus_hint)
+            self.assertEqual(win._checked_models(), ["only-model"])
+
+            win._model_checkboxes[0].set_active(False)
+            self.assertEqual(win._models_status.get_text(), "1 model found.")
+            self.assertFalse(win._fetch_focus_hint)
+
+            win._handle_models_ok(["alpha", "beta"])
+            self.assertEqual(
+                win._models_status.get_text(),
+                "2 models found. Focus moved to the first model; press Space to toggle it.",
+            )
+            win._search.set_text("alpha")
+            self.pump_until(
+                lambda: win._models_status.get_text() == "2 models found.",
+                "filter change clears the fetch hint",
+            )
+            self.assertFalse(win._fetch_focus_hint)
+
+            win._handle_models_error("Network down")
+            win._model_checkboxes[0].set_active(True)
+            win._search.set_text("")
+            win._on_search_changed(win._search)
+            self.assertEqual(win._models_status.get_text(), "Network down")
+            win.destroy()
+
+    def test_delayed_stale_search_callback_does_not_clear_the_fetch_hint(self) -> None:
+        state = FakeState(make_profiles())
+        with self.patches(state):
+            _app, win = self.make_window(state)
+            win._handle_keys_loaded(({}, None))
+            win._handle_models_ok(["alpha", "beta"])
+            win._search.set_text("alpha")
+            self.pump_until(
+                lambda: win._models_count.get_text() == "1 shown",
+                "initial filter application",
+            )
+
+            win._handle_models_ok(["alpha", "beta"])
+            hint = "2 models found. Focus moved to the first model; press Space to toggle it."
+            self.assertEqual(win._models_status.get_text(), hint)
+            win._on_search_changed(win._search)
+            self.assertEqual(win._models_status.get_text(), hint)
+            self.assertTrue(win._fetch_focus_hint)
+
+            win._search.set_text("beta")
+            win._on_search_changed(win._search)
+            self.assertEqual(win._models_status.get_text(), "2 models found.")
+            self.assertFalse(win._fetch_focus_hint)
             win.destroy()
 
     def test_fingerprints_require_a_key_and_report_it_next_to_the_field(self) -> None:
@@ -695,7 +873,10 @@ class ReadinessTests(UITestCase):
         self.assertEqual(win._start_requirement(), KEY_REQUIRED)
         self.assertEqual(win._start_hint.get_text(), KEY_REQUIRED)
         self.assertFalse(win._start_button.get_sensitive())
-        self.assertEqual(win._key_requirement.get_text(), FINGERPRINT_KEY_HINT)
+        self.assertEqual(
+            win._key_status.get_text(),
+            "No stored key. Required for fingerprint detection.",
+        )
         focus = mock.patch.object(win._key_entry, "grab_focus")
         focused = focus.start()
         try:
@@ -703,7 +884,10 @@ class ReadinessTests(UITestCase):
         finally:
             focus.stop()
         focused.assert_called_once()
-        self.assertEqual(win._key_requirement.get_text(), FINGERPRINT_KEY_HINT)
+        self.assertEqual(
+            win._key_status.get_text(),
+            "No stored key. Required for fingerprint detection.",
+        )
 
     def test_speed_without_prompt_is_blocked(self) -> None:
         win = self.ready_window(mode="latency", prompt="")
@@ -757,25 +941,25 @@ class ReadinessTests(UITestCase):
         self.assertEqual(win._start_hint.get_text(), NO_PROMPT)
 
         win._prompt_view.get_buffer().set_text("Prompt")
-        self.assertEqual(win._start_hint.get_text(), "2 models selected")
+        self.assertEqual(win._start_hint.get_text(), "Selected: model-a, model-b")
 
         win._base_entry.set_text("bad")
         self.assertEqual(win._start_hint.get_text(), URL_ERROR)
 
         win._base_entry.set_text("https://first.test/v1")
-        self.assertEqual(win._start_hint.get_text(), "2 models selected")
+        self.assertEqual(win._start_hint.get_text(), "Selected: model-a, model-b")
 
         win._test_type.set_selected(0)
         self.assertEqual(win._start_hint.get_text(), KEY_REQUIRED)
         win._key_entry.set_text("typed")
         with mock.patch.object(window, "detector_problem", return_value=None):
-            self.assertEqual(win._start_hint.get_text(), "2 models selected")
+            self.assertEqual(win._start_hint.get_text(), "Selected: model-a, model-b")
 
         win._model_checkboxes[0].set_active(False)
         win._model_checkboxes[1].set_active(False)
         self.assertEqual(win._start_hint.get_text(), NO_MODELS)
         win._model_checkboxes[0].set_active(True)
-        self.assertEqual(win._start_hint.get_text(), "1 model selected")
+        self.assertEqual(win._start_hint.get_text(), "Selected: model-a")
 
     def test_keys_loaded_transition_updates_the_hint(self) -> None:
         state = FakeState(make_profiles())
@@ -807,7 +991,10 @@ class ReadinessTests(UITestCase):
                 win._focus_requirement()
             focus.assert_called_once()
             win._handle_models_ok(["only-model"])
-            self.assertEqual(win._models_status.get_text(), "1 model found.")
+            self.assertEqual(
+                win._models_status.get_text(),
+                "1 model found. Focus moved to the first model; press Space to toggle it.",
+            )
             self.assertEqual(win._checked_models(), ["only-model"])
 
     def test_hidden_model_rows_focus_filter_instead_of_an_invisible_checkbox(self) -> None:
@@ -822,13 +1009,97 @@ class ReadinessTests(UITestCase):
 
 
 @unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
+class ScopeAndFooterTests(UITestCase):
+    def test_scope_text_formatters_cover_short_long_and_empty_selection(self) -> None:
+        self.assertEqual(window._selected_scope_text([]), "No models selected.")
+        self.assertEqual(window._full_scope_text([]), "No models selected.")
+        self.assertEqual(window._selected_scope_text(["model-a"]), "Selected: model-a")
+        self.assertEqual(
+            window._selected_scope_text(["model-a", "model-b"]),
+            "Selected: model-a, model-b",
+        )
+        five = ["m1", "m2", "m3", "m4", "m5"]
+        self.assertEqual(window._selected_scope_text(five), "Selected: m1, m2 +3")
+        self.assertEqual(
+            window._full_scope_text(five),
+            "Selected: m1, m2, m3, m4, m5",
+        )
+        long_names = [
+            "endpoint-model-" + letter * 120 for letter in ("a", "b", "c", "d", "e")
+        ]
+        self.assertEqual(
+            window._selected_scope_text(long_names),
+            f"Selected: {long_names[0]}, {long_names[1]} +3",
+        )
+        self.assertEqual(
+            window._full_scope_text(long_names),
+            "Selected: " + ", ".join(long_names),
+        )
+
+    def test_footer_hint_is_one_line_with_full_scope_and_description(self) -> None:
+        win = self.ready_window(mode="latency")
+        win._rebuild_models(["m1", "m2", "m3", "m4", "m5"])
+        for box in win._model_checkboxes:
+            box.set_active(True)
+
+        with self.accessible_calls() as calls:
+            win._update_controls()
+        full_scope = "Selected: m1, m2, m3, m4, m5"
+        self.assertEqual(win._start_hint.get_text(), "Selected: m1, m2 +3")
+        self.assertEqual(win._start_hint.get_tooltip_text(), full_scope)
+        self.assertFalse(win._start_hint.get_wrap())
+        self.assertEqual(win._start_hint.get_ellipsize(), Pango.EllipsizeMode.END)
+        self.assertEqual(
+            self.accessible_value(
+                calls, win._start_button, Gtk.AccessibleProperty.DESCRIPTION
+            ),
+            full_scope,
+        )
+
+        win._prompt_view.get_buffer().set_text("")
+        with self.accessible_calls() as calls:
+            win._update_controls()
+        description = self.accessible_value(
+            calls, win._start_button, Gtk.AccessibleProperty.DESCRIPTION
+        )
+        self.assertEqual(win._start_hint.get_text(), NO_PROMPT)
+        self.assertEqual(win._start_hint.get_tooltip_text(), NO_PROMPT)
+        self.assertIn(full_scope, description)
+        self.assertIn(NO_PROMPT, description)
+
+    def test_shown_count_is_independent_of_selection_and_filter(self) -> None:
+        win = self.ready_window(mode="latency")
+        win._rebuild_models(["m1", "m2", "m3", "m4", "m5"])
+        self.assertEqual(win._models_count.get_text(), "5 shown")
+
+        win._model_checkboxes[0].set_active(True)
+        win._model_checkboxes[1].set_active(True)
+        self.assertEqual(win._models_count.get_text(), "5 shown")
+        self.assertEqual(win._start_hint.get_text(), "Selected: m1, m2")
+
+        win._search.set_text("m1")
+        self.pump_until(
+            lambda: win._models_count.get_text() == "1 shown", "filtered shown count"
+        )
+        self.assertEqual(win._start_hint.get_text(), "Selected: m1, m2")
+
+        win._search.set_text("zzz")
+        self.pump_until(
+            lambda: win._models_count.get_text() == "0 shown", "zero-match shown count"
+        )
+        self.assertTrue(win._models_placeholder.get_visible())
+
+
+@unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
 class BulkFilterTests(UITestCase):
     def test_bulk_actions_apply_only_to_visible_filtered_models(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
             _app, win = self.make_window(state)
             win._handle_keys_loaded(({}, None))
+            win._test_type.set_selected(1)
             win._rebuild_models(["alpha", "beta", "alphabet", "gamma"])
+            self.assertEqual(win._models_count.get_text(), "4 shown")
             self.assertEqual(win._select_all_button.get_label(), "Select all shown")
             self.assertEqual(win._clear_models_button.get_label(), "Clear shown")
             self.assertEqual(
@@ -853,16 +1124,19 @@ class BulkFilterTests(UITestCase):
                 [box.get_label() for box in win._visible_checkboxes()],
                 ["alpha", "alphabet"],
             )
+            self.assertEqual(win._models_count.get_text(), "2 shown")
 
             win._select_all_button.emit("clicked")
             self.assertEqual(win._checked_models(), ["alpha", "beta", "alphabet"])
-            self.assertEqual(win._models_count.get_text(), "3 selected")
+            self.assertEqual(win._models_count.get_text(), "2 shown")
+            self.assertEqual(win._start_hint.get_text(), "Selected: alpha, beta +1")
 
             win._clear_models_button.emit("clicked")
             self.assertEqual(win._checked_models(), ["beta"])
-            self.assertEqual(win._models_count.get_text(), "1 selected")
+            self.assertEqual(win._models_count.get_text(), "2 shown")
+            self.assertEqual(win._start_hint.get_text(), "Selected: beta")
             self.assertEqual(win._search.get_text(), "alpha")
-            self.assertFalse(win._models_no_match.get_visible())
+            self.assertFalse(win._models_placeholder.get_visible())
             win.destroy()
 
     def test_zero_filter_matches_shows_hint_and_preserves_selection(self) -> None:
@@ -875,13 +1149,17 @@ class BulkFilterTests(UITestCase):
             win._search.set_text("zzz")
             self.pump_until(
                 lambda: not win._visible_checkboxes()
-                and win._models_no_match.get_visible(),
+                and win._models_placeholder.get_visible(),
                 "no matching models",
             )
 
             self.assertEqual(win._visible_checkboxes(), [])
-            self.assertTrue(win._models_no_match.get_visible())
-            self.assertEqual(win._models_no_match.get_text(), NO_MATCH)
+            self.assertIs(win._models_list.get_row_at_index(0), win._models_placeholder)
+            self.assertFalse(win._models_placeholder.get_selectable())
+            self.assertFalse(win._models_placeholder.get_activatable())
+            self.assertTrue(win._models_placeholder.get_visible())
+            self.assertEqual(win._models_placeholder.get_child().get_text(), NO_MATCH)
+            self.assertTrue(win._models_placeholder.get_child().get_wrap())
             self.assertEqual(win._checked_models(), ["beta"])
 
             win._select_all_button.emit("clicked")
@@ -893,7 +1171,7 @@ class BulkFilterTests(UITestCase):
             self.pump_until(
                 lambda: len(win._visible_checkboxes()) == 2, "cleared model filter"
             )
-            self.assertFalse(win._models_no_match.get_visible())
+            self.assertFalse(win._models_placeholder.get_visible())
             self.assertEqual(len(win._visible_checkboxes()), 2)
             win.destroy()
 
@@ -926,7 +1204,7 @@ class ForgetKeyTests(UITestCase):
             win._forget_button.emit("clicked")
             self.assertEqual(win._key_entry.get_text(), "")
             self.assertFalse(win._forget_button.get_sensitive())
-            self.assertEqual(win._key_status.get_text(), "No stored key.")
+            self.assertEqual(win._key_status.get_text(), "No stored key. Required for fingerprint detection.")
 
             win._keys[profile.id] = "stored"
             win._show_key_status()
@@ -1077,8 +1355,13 @@ class EmptyStateTests(UITestCase):
             "Waiting for the first run to finish. Completed runs and partial responses are kept if you stop."))
         win._selected_models = ["model-a"]
         win._rebuild_results()
+        self.assertEqual(win._results_content_stack.get_visible_child_name(), "waiting")
+        self.assertIn("model-a", win._result_rows)
+        win._records = [RunRecord("model-a", 1, stream_result())]
+        win._rebuild_results()
         self.assertEqual(win._results_content_stack.get_visible_child_name(), "content")
         self.assertIsNotNone(win._results_list.get_row_at_index(0))
+        win._records = []
         win._selected_models = []
         self.assertEqual(win._fp_content_stack.get_visible_child_name(), "empty")
 
@@ -1376,9 +1659,13 @@ class ReplacementTests(UITestCase):
         self.assertEqual(win._selected_models, ["model-a", "model-b"])
         self.assertTrue(win._queue_active)
         self.assertEqual(win._stack.get_visible_child_name(), "results")
-        self.assertEqual(win._results_content_stack.get_visible_child_name(), "content")
+        self.assertEqual(win._results_content_stack.get_visible_child_name(), "waiting")
         self.assertTrue(win._progress.get_visible())
         self.assertEqual(win._progress.get_fraction(), 0.0)
+        self.assertEqual(
+            win._waiting_states["latency"],
+            {"model-a": "Waiting", "model-b": "Waiting"},
+        )
         self.assertEqual(win._run_status.get_text(), "Starting speed comparison…")
         self.assertEqual(worker.call_count, 1)
         win._queue_active = False
@@ -1406,6 +1693,10 @@ class ReplacementTests(UITestCase):
         self.assertEqual(win._stack.get_visible_child_name(), "fingerprints")
         self.assertEqual(win._fp_content_stack.get_visible_child_name(), "waiting")
         self.assertTrue(win._fp_progress.get_visible())
+        self.assertEqual(
+            win._waiting_states["fingerprints"],
+            {"model-a": "Waiting", "model-b": "Waiting"},
+        )
         self.assertEqual(len(FakeFingerprintSession.instances), 1)
         self.assertTrue(FakeFingerprintSession.instances[0].started)
         win._queue_active = False
@@ -1452,7 +1743,7 @@ class InterpretationTests(UITestCase):
         result = parsed()
         self.assertEqual(
             win._detection_interpretation(result),
-            "Bank-First ranked first in the latest scored round. Evidence status: Complete ranking (round 1). "
+            "Bank-First ranked first in round 1. Evidence status: Round 1 complete · 1/2 scored. "
             "Probability within the fingerprint library: 75%. "
             "This compares only models represented in that library, not all possible models. "
             "1 of 2 requested rounds produced a ranking; this evidence comes from round 1.",
@@ -1464,9 +1755,21 @@ class InterpretationTests(UITestCase):
         win._rebuild_fingerprints()
         grid = win._fp_list.get_row_at_index(0).get_child()
         self.assertEqual(grid.get_child_at(1, 0).get_text(), "1 of 2")
-        self.assertEqual(grid.get_child_at(3, 0).get_text(), "Complete ranking (round 1)")
+        self.assertEqual(grid.get_child_at(3, 0).get_text(), "Round 1 complete · 1/2 scored")
+        self.assertTrue(grid.get_child_at(3, 0).get_wrap())
+        self.assertEqual(grid.get_child_at(3, 0).get_ellipsize(), Pango.EllipsizeMode.NONE)
         header = win._fp_content_stack.get_child_by_name("content")
         self.assertIsNotNone(self.find_label(header, "Rounds scored"))
+
+    def test_single_requested_round_omits_the_scored_fraction(self) -> None:
+        win = self.ready_window(mode="fingerprints")
+        result = parsed(requested_rounds=1)
+        self.assertEqual(result.evidence_status, "Complete ranking")
+        self.assertEqual(win._evidence_label(result), "Round 1 complete")
+        interpretation = win._detection_interpretation(result)
+        self.assertIn("Bank-First ranked first in round 1.", interpretation)
+        self.assertIn("Evidence status: Round 1 complete.", interpretation)
+        self.assertNotIn("1 of 1 requested rounds", interpretation)
 
     def test_responses_detection_failure_offers_protocol_switch(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -1492,7 +1795,7 @@ class InterpretationTests(UITestCase):
         self.assertEqual(result.evidence_status, "Partial ranking")
         self.assertEqual(
             win._detection_interpretation(result),
-            "Bank-First ranked first, but only 1 of 3 samples was valid in that round. "
+            "Bank-First ranked first in round 1, but only 1 of 3 samples was valid in that round. "
             "Evidence status: Partial ranking. A probability is unavailable because the evidence is incomplete. "
             "Review sample errors before deciding whether to rerun. "
             "1 of 2 requested rounds produced a ranking; this evidence comes from round 1.",
@@ -1516,7 +1819,7 @@ class InterpretationTests(UITestCase):
         text = win._detection_interpretation(result)
         self.assertEqual(
             text,
-            "Bank-First ranked first. Evidence status: Uncalibrated ranking. A probability is unavailable. "
+            "Bank-First ranked first in round 1. Evidence status: Uncalibrated ranking. A probability is unavailable. "
             "Treat this as a lead relative to the fingerprint library; it is not a complete probability ranking. "
             "1 of 2 requested rounds produced a ranking; this evidence comes from round 1.",
         )
@@ -1538,7 +1841,7 @@ class InterpretationTests(UITestCase):
         self.assertEqual(result.calibrated_probability, 0.75)
         text = win._detection_interpretation(result)
         self.assertIn("Probability within the fingerprint library: 75%", text)
-        self.assertIn("Evidence status: Complete ranking (round 1)", text)
+        self.assertIn("Evidence status: Round 1 complete · 1/2 scored", text)
         self.assertIn(
             "1 of 2 requested rounds produced a ranking; this evidence comes from round 1.",
             text,
@@ -1634,7 +1937,8 @@ class InterpretationTests(UITestCase):
     def test_probability_boundaries_and_malformed_values_stay_separate_from_evidence(self) -> None:
         win = self.ready_window(mode="fingerprints")
         for probability, status, displayed in (
-            (0.0, "Complete ranking (round 1)", "0%"), (1.0, "Complete ranking (round 1)", "100%"),
+            (0.0, "Round 1 complete · 1/2 scored", "0%"),
+            (1.0, "Round 1 complete · 1/2 scored", "100%"),
             (None, "Uncalibrated ranking", window.DASH),
             ("invalid", "Uncalibrated ranking", window.DASH),
         ):
@@ -1736,10 +2040,12 @@ class ProgressAndStatusTests(UITestCase):
         win = self.ready_window(mode="latency")
         win._queue_active = True
         win._progress.set_fraction(0.0)
+        self.assertTrue(win._progress.get_show_text())
         win._handle_progress(
             Progress("run_started", model="model-a", run_index=1, completed=0, total=4)
         )
         self.assertEqual(win._progress.get_fraction(), 0.0)
+        self.assertEqual(win._progress.get_text(), "0 of 4 runs")
         self.assertEqual(
             win._run_status.get_text(),
             "model-a · run 1 · 0 of 4 runs finished. Waiting for the response…",
@@ -1757,6 +2063,7 @@ class ProgressAndStatusTests(UITestCase):
             )
         )
         self.assertEqual(win._progress.get_fraction(), 0.25)
+        self.assertEqual(win._progress.get_text(), "1 of 4 runs")
 
     def test_speed_terminal_statuses_and_failure(self) -> None:
         win = self.ready_window(mode="latency")
@@ -1823,6 +2130,8 @@ class ProgressAndStatusTests(UITestCase):
 
     def test_detection_waiting_reports_queue_count_and_determinate_progress(self) -> None:
         win = self.ready_window(mode="fingerprints")
+        with mock.patch.object(window, "FingerprintSession", FakeFingerprintSession):
+            win._start_detection("https://first.test/v1", win._checked_models())
         win._detection_started = time.monotonic()
         win._detection_total = 2
         win._detection_completed = 0
@@ -1830,6 +2139,8 @@ class ProgressAndStatusTests(UITestCase):
         win._detection_activity = ""
         win._set_detection_status()
         self.assertTrue(win._fp_status.get_text().startswith("0 of 2 models finished"))
+        self.assertTrue(win._fp_progress.get_show_text())
+        self.assertEqual(win._fp_progress.get_text(), "0 of 2 models")
 
         win._handle_detection_progress(
             DetectionProgress(
@@ -1837,6 +2148,7 @@ class ProgressAndStatusTests(UITestCase):
             )
         )
         self.assertEqual(win._fp_progress.get_fraction(), 0.0)
+        self.assertEqual(win._fp_progress.get_text(), "0 of 2 models")
         self.assertIn("0 of 2 models finished · selected-model", win._fp_status.get_text())
 
         win._handle_detection_progress(
@@ -1849,13 +2161,296 @@ class ProgressAndStatusTests(UITestCase):
             )
         )
         self.assertEqual(win._fp_progress.get_fraction(), 0.5)
+        self.assertEqual(win._fp_progress.get_text(), "1 of 2 models")
         self.assertTrue(win._fp_status.get_text().startswith("1 of 2 models finished"))
+
+        win._handle_detection_progress(
+            DetectionProgress(
+                "model_progress",
+                model="selected-model",
+                completed=0,
+                total=2,
+                message="round 2 of 3",
+            )
+        )
+        self.assertEqual(win._fp_progress.get_fraction(), 0.5)
+        self.assertEqual(win._fp_progress.get_text(), "1 of 2 models")
 
         win._fingerprint_session = mock.Mock()
         with mock.patch.object(win._fp_progress, "pulse") as pulse:
             win._detection_tick()
         pulse.assert_not_called()
         win._fingerprint_session = None
+
+    def test_detection_queue_reports_waiting_running_finished_and_stopped_states(self) -> None:
+        win = self.ready_window(mode="fingerprints")
+        win._queue_active = True
+        win._reset_waiting_queue("fingerprints", ["model-a", "model-b"])
+        queue = win._waiting_queues["fingerprints"]
+        scroll = win._waiting_scrolls["fingerprints"]
+        states = win._waiting_states["fingerprints"]
+        win._fp_progress.set_visible(True)
+        self.assertTrue(scroll.get_visible())
+        self.assertIs(scroll.get_parent(), win._fp_waiting)
+        self.assertIs(win._waiting_rows["fingerprints"]["model-a"], queue.get_row_at_index(0))
+        self.assertEqual([states["model-a"], states["model-b"]], ["Waiting", "Waiting"])
+        row = win._waiting_rows["fingerprints"]["model-a"]
+        self.assertEqual(row.get_child().get_first_child().get_text(), "model-a")
+        row_state = row.get_child().get_last_child()
+        self.assertEqual(row_state.get_text(), "Waiting")
+
+        win._handle_detection_progress(
+            DetectionProgress(
+                "model_started", model="model-a", rounds=2, completed=0, total=2
+            )
+        )
+        self.assertEqual(states["model-a"], "Running · detecting 2 rounds")
+        self.assertEqual(win._fp_progress.get_text(), "0 of 2 models")
+
+        win._handle_detection_progress(
+            DetectionProgress(
+                "model_progress",
+                model="model-a",
+                message="round 1 of 2",
+                completed=0,
+                total=2,
+            )
+        )
+        self.assertEqual(states["model-a"], "Running · round 1 of 2")
+        self.assertEqual(win._fp_progress.get_fraction(), 0.0)
+
+        win._handle_detection_progress(
+            DetectionProgress(
+                "model_finished",
+                model="model-a",
+                completed=1,
+                total=2,
+                result=replace(parsed(), model="model-a"),
+            )
+        )
+        self.assertEqual(states["model-a"], "Finished · 1/2 rounds produced a ranking.")
+        self.assertEqual(win._fp_progress.get_text(), "1 of 2 models")
+        self.assertEqual(
+            win._fp_content_stack.get_visible_child_name(), "content"
+        )
+        self.assertIs(scroll.get_parent(), win._result_contents["fingerprints"])
+        self.assertIs(
+            win._result_contents["fingerprints"].get_first_child(), scroll
+        )
+        self.assertTrue(scroll.get_visible())
+
+        win._handle_detection_progress(
+            DetectionProgress(
+                "model_started", model="model-b", rounds=2, completed=1, total=2
+            )
+        )
+        self.assertEqual(states["model-b"], "Running · detecting 2 rounds")
+        win._handle_detection_progress(
+            DetectionProgress("queue_done", reason="stopped", completed=1, total=2)
+        )
+        self.assertEqual(states["model-a"], "Finished · 1/2 rounds produced a ranking.")
+        self.assertEqual(states["model-b"], "Stopped")
+        self.assertFalse(win._fp_progress.get_visible())
+        self.assertFalse(win._queue_active)
+        self.assertIs(scroll.get_parent(), win._result_contents["fingerprints"])
+        self.assertTrue(scroll.get_visible())
+
+    def test_detection_finished_queue_retains_the_evidence_count_with_the_error(self) -> None:
+        win = self.ready_window(mode="fingerprints")
+        win._queue_active = True
+        win._reset_waiting_queue("fingerprints", ["model-a"])
+        win._handle_detection_progress(
+            DetectionProgress(
+                "model_finished",
+                model="model-a",
+                completed=1,
+                total=1,
+                result=replace(parsed([]), model="model-a", error="connection reset"),
+            )
+        )
+        self.assertEqual(
+            win._waiting_states["fingerprints"]["model-a"],
+            "Finished · 0/2 rounds produced a ranking. connection reset",
+        )
+
+        win._detection_results = []
+        win._reset_waiting_queue("fingerprints", ["model-a"])
+        win._handle_detection_progress(
+            DetectionProgress(
+                "model_finished",
+                model="model-a",
+                completed=1,
+                total=1,
+                result=replace(parsed([], cancelled=True), model="model-a"),
+            )
+        )
+        self.assertEqual(
+            win._waiting_states["fingerprints"]["model-a"],
+            "Finished · 0/2 rounds produced a ranking. Stopped.",
+        )
+
+    def test_detection_stop_before_any_result_replaces_the_waiting_copy(self) -> None:
+        win = self.ready_window(mode="fingerprints")
+        win._queue_active = True
+        win._reset_waiting_queue("fingerprints", ["model-a", "model-b"])
+        win._handle_detection_progress(
+            DetectionProgress(
+                "model_started", model="model-a", rounds=1, completed=0, total=2
+            )
+        )
+        win._fp_progress.set_visible(True)
+        win._handle_detection_progress(
+            DetectionProgress("queue_done", reason="stopped", completed=0, total=2)
+        )
+        self.assertFalse(win._fp_progress.get_visible())
+        states = win._waiting_states["fingerprints"]
+        self.assertEqual(states["model-a"], "Stopped")
+        self.assertEqual(states["model-b"], "Not run")
+        self.assertEqual(win._fp_content_stack.get_visible_child_name(), "waiting")
+        waiting = win._fp_content_stack.get_child_by_name("waiting")
+        self.assertIsNotNone(self.find_label(waiting, "No results finished"))
+        self.assertIsNone(self.find_label(waiting, "Waiting for the first result"))
+        self.assertIsNotNone(
+            self.find_label(
+                waiting,
+                "Review the queue and status above, then return to Setup to try again.",
+            )
+        )
+        self.assertTrue(win._waiting_scrolls["fingerprints"].get_visible())
+
+        win._reset_waiting_queue("fingerprints", ["model-c"])
+        win._queue_active = True
+        win._handle_detection_progress(
+            DetectionProgress(
+                "model_started", model="model-c", rounds=1, completed=0, total=1
+            )
+        )
+        win._handle_detection_progress(
+            DetectionProgress("queue_done", reason="auth", completed=0, total=1)
+        )
+        self.assertEqual(win._waiting_states["fingerprints"]["model-c"], "Stopped")
+        self.assertEqual(win._fp_status.get_text(), AUTH_TEXT)
+
+    def test_speed_queue_tracks_runs_and_retains_the_completed_final_detail(self) -> None:
+        win = self.ready_window(mode="latency", prompt="Ready")
+        win._speed_runs = 2
+        win._selected_models = ["model-a", "model-b"]
+        win._queue_active = True
+        win._reset_waiting_queue("latency", ["model-a", "model-b"])
+        scroll = win._waiting_scrolls["latency"]
+        win._progress.set_visible(True)
+        win._rebuild_results()
+        self.assertEqual(win._results_content_stack.get_visible_child_name(), "waiting")
+        self.assertTrue(scroll.get_visible())
+        self.assertIs(scroll.get_parent(), win._results_waiting)
+
+        win._handle_progress(
+            Progress("run_started", model="model-a", run_index=1, completed=0, total=4)
+        )
+        self.assertEqual(
+            win._waiting_states["latency"]["model-a"], "Running run 1 of 2"
+        )
+        self.assertEqual(win._progress.get_text(), "0 of 4 runs")
+
+        win._handle_progress(
+            Progress(
+                "run_finished",
+                model="model-a",
+                run_index=1,
+                completed=1,
+                total=4,
+                record=RunRecord("model-a", 1, stream_result()),
+            )
+        )
+        self.assertEqual(
+            win._waiting_states["latency"]["model-a"], "Finished run 1 of 2"
+        )
+        self.assertEqual(win._progress.get_fraction(), 0.25)
+        self.assertEqual(win._progress.get_text(), "1 of 4 runs")
+        self.assertEqual(win._results_content_stack.get_visible_child_name(), "content")
+        self.assertIs(scroll.get_parent(), win._result_contents["latency"])
+        self.assertIs(win._result_contents["latency"].get_first_child(), scroll)
+
+        win._handle_progress(
+            Progress("run_started", model="model-a", run_index=2, completed=1, total=4)
+        )
+        self.assertEqual(
+            win._waiting_states["latency"]["model-a"], "Running run 2 of 2"
+        )
+        self.assertEqual(win._progress.get_fraction(), 0.25)
+        self.assertEqual(win._progress.get_text(), "1 of 4 runs")
+        win._handle_progress(
+            Progress(
+                "run_finished",
+                model="model-a",
+                run_index=2,
+                completed=2,
+                total=4,
+                record=RunRecord("model-a", 2, stream_result()),
+            )
+        )
+        win._handle_progress(
+            Progress("queue_done", reason="stopped", completed=2, total=4)
+        )
+        self.assertEqual(
+            win._waiting_states["latency"]["model-a"], "Finished run 2 of 2"
+        )
+        self.assertEqual(win._waiting_states["latency"]["model-b"], "Not run")
+        self.assertFalse(win._progress.get_visible())
+        self.assertIs(scroll.get_parent(), win._result_contents["latency"])
+        self.assertTrue(scroll.get_visible())
+
+    def test_speed_queue_distinguishes_partial_running_and_unrun_models(self) -> None:
+        win = self.ready_window(mode="latency", prompt="Ready")
+        win._speed_runs = 3
+        win._selected_models = ["model-a", "model-b", "model-c"]
+        win._queue_active = True
+        win._reset_waiting_queue("latency", ["model-a", "model-b", "model-c"])
+        win._rebuild_results()
+        win._handle_progress(
+            Progress("run_started", model="model-a", run_index=1, completed=0, total=9)
+        )
+        win._handle_progress(
+            Progress(
+                "run_finished",
+                model="model-a",
+                run_index=1,
+                completed=1,
+                total=9,
+                record=RunRecord("model-a", 1, stream_result()),
+            )
+        )
+        win._handle_progress(
+            Progress("run_started", model="model-b", run_index=1, completed=1, total=9)
+        )
+        win._handle_progress(
+            Progress("queue_done", reason="stopped", completed=1, total=9)
+        )
+        states = win._waiting_states["latency"]
+        self.assertEqual(states["model-a"], "Stopped · Finished run 1 of 3")
+        self.assertEqual(states["model-b"], "Stopped")
+        self.assertEqual(states["model-c"], "Not run")
+
+    def test_starting_a_mode_resets_only_its_queue(self) -> None:
+        win = self.ready_window()
+        win._reset_waiting_queue("fingerprints", ["old-a", "old-b"])
+        win._reset_waiting_queue("latency", ["old-a"])
+        with self.accessible_calls() as calls:
+            win._reset_waiting_queue("fingerprints", ["new-a"])
+        self.assertEqual(
+            list(win._waiting_states["fingerprints"]), ["new-a"]
+        )
+        self.assertEqual(win._waiting_states["fingerprints"]["new-a"], "Waiting")
+        self.assertIsNone(win._waiting_queues["fingerprints"].get_row_at_index(1))
+        self.assertEqual(list(win._waiting_states["latency"]), ["old-a"])
+        self.assertEqual(
+            self.accessible_value(
+                calls,
+                win._waiting_rows["fingerprints"]["new-a"],
+                Gtk.AccessibleProperty.LABEL,
+            ),
+            "new-a: Waiting",
+        )
 
     def test_terminal_outcomes_are_announced(self) -> None:
         if not hasattr(Gtk.Window, "announce"):
@@ -1913,7 +2508,7 @@ class LayoutAndAccessibilityTests(UITestCase):
             lambda: win.get_width() == 1000 and win.get_height() == 760,
             "default viewport size",
         )
-        row = win._models_list.get_row_at_index(0)
+        row = win._model_rows[0]
         self.assertIsNotNone(row)
         exported, bounds = row.compute_bounds(win._setup_scroller)
         self.assertTrue(exported)
@@ -1953,6 +2548,122 @@ class LayoutAndAccessibilityTests(UITestCase):
             self.assertEqual(
                 win._result_panes_by_mode["fingerprints"].get_position(), expected
             )
+
+    def test_result_detail_scrollers_use_natural_heights_without_fixed_minimums(self) -> None:
+        win = self.ready_window()
+        speed_technical = win._speed_technical.get_child()
+        self.assertIsInstance(speed_technical, Gtk.ScrolledWindow)
+        self.assertTrue(speed_technical.get_propagate_natural_height())
+        self.assertEqual(speed_technical.get_max_content_height(), 180)
+        self.assertEqual(speed_technical.get_min_content_height(), -1)
+        self.assertFalse(speed_technical.get_vexpand())
+
+        speed_detail = win._detail_view.get_parent()
+        self.assertIsInstance(speed_detail, Gtk.ScrolledWindow)
+        self.assertTrue(speed_detail.get_vexpand())
+        self.assertFalse(speed_detail.get_propagate_natural_height())
+        self.assertEqual(speed_detail.get_min_content_height(), -1)
+
+        fp_technical = win._fp_technical.get_child()
+        self.assertIsInstance(fp_technical, Gtk.ScrolledWindow)
+        self.assertTrue(fp_technical.get_propagate_natural_height())
+        self.assertEqual(fp_technical.get_max_content_height(), 180)
+        self.assertEqual(fp_technical.get_min_content_height(), -1)
+        self.assertFalse(fp_technical.get_vexpand())
+
+        evidence_scroll = next(
+            widget for widget in self.ancestors(win._fp_technical)
+            if isinstance(widget, Gtk.ScrolledWindow)
+        )
+        self.assertIsInstance(evidence_scroll, Gtk.ScrolledWindow)
+        self.assertTrue(evidence_scroll.get_propagate_natural_height())
+        self.assertEqual(evidence_scroll.get_max_content_height(), 320)
+        self.assertEqual(evidence_scroll.get_min_content_height(), -1)
+        self.assertFalse(evidence_scroll.get_vexpand())
+
+    def test_expanded_technical_details_rebalance_and_clamp_result_panes(self) -> None:
+        win = self.ready_window(mode="fingerprints")
+        base = parsed()
+        win._detection_results = [
+            replace(base, model=f"model-{index}") for index in range(5)
+        ]
+        win._rebuild_fingerprints()
+        paned = win._result_panes_by_mode["fingerprints"]
+        self.assertEqual(paned.get_position(), 250)
+
+        disclosure = mock.Mock()
+        disclosure.measure.return_value = (100, 100)
+        lower = mock.Mock()
+        lower.measure.return_value = (190, 190)
+
+        def fit(expanded: bool, height: int) -> None:
+            with mock.patch.object(
+                win._fp_technical, "get_expanded", return_value=expanded
+            ), mock.patch.object(
+                win._fp_technical, "get_child", return_value=disclosure
+            ), mock.patch.object(
+                paned, "get_width", return_value=500
+            ), mock.patch.object(
+                paned, "get_height", return_value=height
+            ), mock.patch.object(
+                paned, "get_end_child", return_value=lower
+            ):
+                win._fit_result_panes("fingerprints")
+
+        fit(False, 700)
+        self.assertEqual(paned.get_position(), 250)
+        fit(True, 700)
+        self.assertEqual(paned.get_position(), 150)
+        fit(True, 200)
+        self.assertEqual(paned.get_position(), 10)
+
+        win._detection_results = []
+        win._detection_rows = {}
+        fit(True, 700)
+        self.assertEqual(paned.get_position(), 10)
+
+    def test_speed_detail_reserve_latches_while_technical_is_expanded(self) -> None:
+        win = self.ready_window(mode="latency")
+        win._result_rows = {f"model-{index}": mock.Mock() for index in range(5)}
+        paned = win._result_panes_by_mode["latency"]
+        paned.set_position(250)
+        disclosure = mock.Mock()
+        disclosure.measure.return_value = (180, 180)
+        lower = mock.Mock()
+        lower.measure.return_value = (150, 150)
+        primary = win._detail_view.get_parent()
+
+        def fit(expanded: bool, height: int) -> None:
+            with mock.patch.object(
+                win._speed_technical, "get_expanded", return_value=expanded
+            ), mock.patch.object(
+                win._speed_technical, "get_child", return_value=disclosure
+            ), mock.patch.object(
+                paned, "get_width", return_value=800
+            ), mock.patch.object(
+                paned, "get_height", return_value=height
+            ), mock.patch.object(
+                paned, "get_end_child", return_value=lower
+            ), mock.patch.object(
+                primary, "get_mapped", return_value=True
+            ), mock.patch.object(
+                primary, "get_height", return_value=45
+            ):
+                win._fit_result_panes("latency")
+
+        fit(True, 368)
+        self.assertEqual(win._speed_detail_reserve, 45)
+        self.assertEqual(paned.get_position(), 25)
+        fit(True, 368)
+        self.assertEqual(paned.get_position(), 25)
+        fit(False, 700)
+        self.assertEqual(win._speed_detail_reserve, 0)
+        self.assertEqual(paned.get_position(), 250)
+
+        win._speed_detail_reserve = 45
+        win._result_rows = {}
+        fit(True, 368)
+        self.assertEqual(win._speed_detail_reserve, 0)
 
     def test_reduced_width_panes_share_horizontal_adjustment(self) -> None:
         state = FakeState(make_profiles())
@@ -2046,7 +2757,7 @@ class LayoutAndAccessibilityTests(UITestCase):
                 self.accessible_value(
                     calls, win._start_button, Gtk.AccessibleProperty.DESCRIPTION
                 ),
-                win._start_hint.get_text(),
+                "No models selected. " + win._start_hint.get_text(),
             )
             for widget in (
                 win._start_button,
@@ -2077,7 +2788,7 @@ class LayoutAndAccessibilityTests(UITestCase):
                 "Max tokens": win._max_tokens_spin,
                 "Stall timeout (s)": win._stall_spin,
                 "Max duration (s)": win._duration_spin,
-                "Rounds": win._rounds_spin,
+                "Rounds requested": win._rounds_spin,
                 "Timeout (s)": win._detection_timeout_spin,
             }
             for text, widget in associations.items():
@@ -2103,10 +2814,10 @@ class LayoutAndAccessibilityTests(UITestCase):
             for widget in (
                 win._start_hint,
                 win._mode_hint,
-                win._key_requirement,
+                win._key_status,
+                win._profile_caption,
                 win._connection_status,
                 win._models_status,
-                win._models_no_match,
                 win._run_status,
                 win._fp_status,
                 win._speed_interpretation,
@@ -2212,7 +2923,7 @@ class LayoutAndAccessibilityTests(UITestCase):
             self.assertIn(text, speed)
         fingerprint = self.accessible_value(calls, win._fp_list.get_row_at_index(0), Gtk.AccessibleProperty.LABEL)
         for text in ("selected-model", candidate, "Rounds: 1 of 2 produced a ranking",
-                     "Evidence status: Complete ranking (round 1)", "Probability within the fingerprint library: 75%"):
+                     "Evidence status: Round 1 complete · 1/2 scored", "Probability within the fingerprint library: 75%"):
             self.assertIn(text, fingerprint)
 
     def test_empty_state_buttons_are_centered_native_actions(self) -> None:
@@ -2313,14 +3024,17 @@ class ProvenanceAndActionTests(UITestCase):
         self.assertEqual(config.protocol, "chat-completions")
         self.assertEqual(snapshot.settings, (
             ("Protocol", "Chat Completions"),
-            ("Rounds", 2), ("Per-response timeout (s)", 45), ("Samples per round", 3),
+            ("Rounds requested", 2), ("Per-response timeout (s)", 45), ("Samples per round", 3),
             ("Parallel responses", 1), ("Update check", False),
         ))
         self.assertNotIn(key, repr(snapshot) + win._provenance["fingerprints"][2].get_text())
+        self.assertIn(
+            "Rounds requested: 2", win._provenance["fingerprints"][2].get_text()
+        )
         win._queue_active = False
         win._rounds_spin.set_value(7)
         win._selected_models.append("later-model")
-        self.assertEqual(dict(snapshot.settings)["Rounds"], 2)
+        self.assertEqual(dict(snapshot.settings)["Rounds requested"], 2)
         self.assertEqual(snapshot.models, ("model-a", "model-b"))
 
     def test_result_actions_validate_current_setup_and_use_replacement_path(self) -> None:
@@ -2389,6 +3103,8 @@ class ProvenanceAndActionTests(UITestCase):
         app = win.get_application()
         self.assertEqual(app.get_accels_for_action("win.run-again"), ["<Control>r"])
         self.assertEqual(app.get_accels_for_action("win.change-models"), ["<Control>m"])
+        self.assertEqual(win._shortcut_label("run-again", "F2"), "Ctrl+R")
+        self.assertEqual(win._shortcut_label("missing-action", "F2"), "F2")
         run, change, back = win._result_actions["latency"]
         self.assertIn("(Ctrl+R)", run.get_tooltip_text())
         self.assertIn("(Ctrl+M)", change.get_tooltip_text())

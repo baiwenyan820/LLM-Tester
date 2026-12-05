@@ -68,7 +68,7 @@ restored unchanged. The secondary mode, `Speed comparison`, measures streaming
 responsiveness, not answer quality.
 
 Fingerprint detection reuses the selected endpoint profile and selected models.
-`Rounds` controls how many detection rounds run (1–20, default 1), and
+`Rounds requested` controls how many detection rounds run (1–20, default 1), and
 `Timeout (s)` applies to each response (5–600, default 120).
 
 Each round sends three sequential number-generation prompts. One detector
@@ -77,16 +77,32 @@ The fixed detector settings are the profile's protocol (Chat Completions or
 Responses), relaxed scoring, three samples per round, no image, no tokenizer
 probe, and no update check.
 
-Start remains disabled until the selected workflow's prerequisites are present;
-the hint beside it explains the next requirement. Both workflows require a
-valid base URL and at least one selected model. Fingerprint detection also
+Start stays in a compact persistent footer so it remains available while Setup
+scrolls, at the cost of some model-list height. The footer shows the next
+requirement when blocked, otherwise the selected scope (`Selected: model-a,
+model-b +3`); its tooltip and Start's accessible description include every
+selected name. The Models actions row reports how many models are shown by
+the filter, not how many are selected. Filtering does not clear hidden selections;
+`Select all shown` and `Clear shown` affect only the visible models. Empty and
+no-match guidance appears inside the model list. After a successful fetch,
+focus moves to the first model and a one-time hint explains Space to toggle it.
+Both workflows require a valid base URL and at least one selected model.
+Fingerprint detection also
 requires a nonempty API key and the installed local detector. `Speed comparison`
 requires a prompt and keeps its optional-key behavior for endpoints that accept
 requests without a key. The app never installs or updates the detector.
 
+While either test runs, a per-model queue shows waiting, running, and finished
+states alongside textual progress (`2 of 5 models` or `3 of 10 runs`). The queue
+keeps final states visible, including models not run after an interruption;
+completed results and evidence remain available.
+
 The model row shows the latest scored round's top candidate, an Evidence status,
-and a separate Probability. Evidence statuses are Complete ranking, Partial
-ranking, Uncalibrated ranking, No identified reply, and No ranking; they are not
+and a separate Probability. A complete ranking is labelled `Round 1 complete`
+for one requested round, or `Round 1 complete · 1/2 scored` when only one of two
+requested rounds scored. Complete describes that scored round, not completion
+of every requested round. Other evidence statuses are Partial ranking,
+Uncalibrated ranking, No identified reply, and No ranking; they are not
 probabilities. Failed and Stopped describe execution outcomes, so retained
 scored evidence can remain available after a later failure or stop.
 
