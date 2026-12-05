@@ -375,6 +375,28 @@ class LastConfigTests(unittest.TestCase):
             self.assertEqual(saved["reasoning_declarations"], [asdict(declaration)])
             self.assertNotIn("https://example.test", path.read_text())
             self.assertNotIn("results", saved)
+            self.assertNotIn("reasoning_variants", saved)
+            self.assertEqual(saved["reasoning_sweep"], True)
+
+    def test_reasoning_sweep_bool_round_trip(self) -> None:
+        for sweep in (True, False):
+            with self.subTest(sweep=sweep), tempfile.TemporaryDirectory() as root:
+                path = self._path(root)
+                config = LastConfig(reasoning_sweep=sweep, prompt="Keep prompt")
+                save_config(config, path)
+                self.assertEqual(load_config(path), config)
+                self.assertIs(json.loads(path.read_text())["reasoning_sweep"], sweep)
+
+    def test_reasoning_sweep_missing_and_malformed_values_restore_true(self) -> None:
+        for setting in ({}, *({"reasoning_sweep": value} for value in (None, 0, 1, 1.5, "false", [], {}))):
+            with self.subTest(setting=setting), tempfile.TemporaryDirectory() as root:
+                path = self._path(root)
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps(dict(setting, prompt="Kept", reasoning_timeout_s=600)))
+                loaded = load_config(path)
+                self.assertIs(loaded.reasoning_sweep, True)
+                self.assertEqual(loaded.prompt, "Kept")
+                self.assertEqual(loaded.reasoning_timeout_s, 600)
 
     def test_reasoning_limits_fall_back_independently(self) -> None:
         for value in (None, True, "100", 1.5, -1, 0, 32769):

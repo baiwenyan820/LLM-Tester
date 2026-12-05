@@ -67,8 +67,20 @@ _Avoid_: Content, internal thoughts
 ### Reasoning controls
 
 **Reasoning-control check**:
-A separate workflow checking an endpoint model's advertised off/on controls, not a speed Comparison or Fingerprint detection.
+A separate workflow checking an advertised-off endpoint model's reasoning controls, optionally through a multi-variant Parameter sweep, not a speed Comparison or Fingerprint detection.
 _Avoid_: Reasoning compliance proof, model-quality benchmark
+
+**Control variant**:
+One exact disabling request paired with its matching enabling request. Different payload pairs are different variants; request acceptance and reasoning evidence belong to the variant, not the model name alone.
+_Avoid_: Model capability, interchangeable dialect
+
+**Parameter sweep**:
+One reasoning-control check trying multiple control variants for the same eligible endpoint model and protocol.
+_Avoid_: Effort-magnitude benchmark, arbitrary parameter guessing
+
+**Request acceptance**:
+Whether the endpoint accepted an attempted request, separate from whether its reasoning control was honored. A rejection does not identify which field caused it.
+_Avoid_: Off observed, verified control
 
 **Reasoning off**:
 An explicit request to disable reasoning; low/minimal effort is not off.

@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 import httpx
@@ -17,7 +17,7 @@ PROMPTS: tuple[str, ...] = (
     "Five people A, B, C, D, and E occupy seats 1 through 5, one per seat. A is left of C. B is immediately right of D. E is not in an end seat. C is in seat 5. D is not in seat 1. List every valid left-to-right ordering, one per line, and nothing else.",
     "Find the minimum-cost path from S to T in this directed graph: S->A costs 4; S->B costs 2; B->A costs 1; A->C costs 5; B->C costs 8; B->D costs 10; C->D costs 2; D->T costs 3; C->T costs 6; A->T costs 15. Return only the total cost and the path.",
 )
-REJECTION_SKIP_REASON = "Advertised request rejected earlier in this direction"
+REJECTION_SKIP_REASON = "Request rejected earlier in this direction"
 
 
 @dataclass(frozen=True)
@@ -48,15 +48,23 @@ class ReasoningEligibility:
 
 
 @dataclass(frozen=True)
+class ReasoningVariant:
+    off_json: str
+    on_json: str
+
+
+@dataclass(frozen=True)
 class ReasoningConfig:
     max_tokens: int = 4096
     timeout_s: float = 120.0
     protocol: str = CHAT_COMPLETIONS
+    sweep: bool = True
 
 
 @dataclass(frozen=True)
 class ReasoningAttempt:
     model: str
+    variant_index: int
     prompt_index: int
     mode: str
     result: StreamResult | None = None
@@ -73,11 +81,15 @@ class ReasoningProgress:
     total: int = 0
     attempt: ReasoningAttempt | None = None
     reason: str = ""
+    variant_index: int | None = None
 
 
 @dataclass(frozen=True)
 class ReasoningSummary:
     model: str
+    variant_index: int
+    off_acceptance: str
+    on_acceptance: str
     off_status: str
     on_status: str
     attempted: int
@@ -295,6 +307,52 @@ def matching_reasoning_preset(off_json: str, on_json: str, *, protocol: str) -> 
     return "Advanced JSON"
 
 
+def reasoning_variants(
+    target: ReasoningTarget, *, protocol: str, sweep: bool = True,
+) -> tuple[ReasoningVariant, ...]:
+    off_json, on_json = validate_reasoning_controls(target.off_json, target.on_json, protocol=protocol)
+    configured = ReasoningVariant(off_json=off_json, on_json=on_json)
+    if not sweep:
+        return (configured,)
+    on_fields = json.loads(on_json)
+    effort = on_fields.get("reasoning_effort")
+    if isinstance(on_fields.get("reasoning"), dict):
+        effort = on_fields["reasoning"].get("effort")
+    positive = effort if isinstance(effort, str) and effort in POSITIVE_EFFORTS else "high"
+    if protocol == RESPONSES:
+        catalogue = (
+            reasoning_preset_controls("Reasoning effort", protocol=protocol, effort=positive),
+            reasoning_preset_controls("Reasoning enabled", protocol=protocol),
+        )
+    else:
+        catalogue = (
+            reasoning_preset_controls("OpenAI effort", protocol=protocol, effort=positive),
+            reasoning_preset_controls("Reasoning effort", protocol=protocol, effort=positive),
+            reasoning_preset_controls("Reasoning enabled", protocol=protocol),
+            reasoning_preset_controls("Thinking type", protocol=protocol),
+            validate_reasoning_controls(
+                _canonical({"enable_thinking": False}),
+                _canonical({"enable_thinking": True}),
+                protocol=protocol,
+            ),
+            reasoning_preset_controls("Template thinking", protocol=protocol),
+            validate_reasoning_controls(
+                _canonical({"chat_template_kwargs": {"thinking": False}}),
+                _canonical({"chat_template_kwargs": {"thinking": True}}),
+                protocol=protocol,
+            ),
+        )
+    return tuple(dict.fromkeys((configured, *(ReasoningVariant(off_json=off, on_json=on) for off, on in catalogue))))
+
+
+def classify_reasoning_acceptance(result: StreamResult) -> str:
+    if result.http_status == 200:
+        return "Accepted"
+    if result.http_status in (400, 422):
+        return "Rejected"
+    return "Unknown"
+
+
 def classify_reasoning_result(result: StreamResult) -> str:
     if result.http_status == 200:
         if (type(result.reasoning_tokens) is int and result.reasoning_tokens > 0) or result.reasoning.strip() or result.reasoning_signals:
@@ -325,77 +383,157 @@ def run_reasoning_queue(
     client: httpx.Client, targets: Sequence[ReasoningTarget], *, base_url: str, api_key: str,
     config: ReasoningConfig, emit: Callable[[ReasoningProgress], None], stop: threading.Event,
 ) -> None:
-    # Validate the entire frozen selection before any model can receive traffic.
-    controls = [
-        tuple(json.loads(fields) for fields in validate_reasoning_controls(target.off_json, target.on_json, protocol=config.protocol))
+    # Validate and enumerate the entire frozen selection before any model can receive traffic.
+    variants_by_target = [
+        reasoning_variants(target, protocol=config.protocol, sweep=config.sweep)
         for target in targets
     ]
-    total = len(targets) * 6
+    total = sum(len(variants) * len(PROMPTS) * 2 for variants in variants_by_target)
     completed = 0
 
     def done(reason: str) -> None:
-        emit(ReasoningProgress("queue_done", completed=completed, total=total, reason=reason))
+        emit(ReasoningProgress(kind="queue_done", completed=completed, total=total, reason=reason))
 
-    for target, pair in zip(targets, controls):
+    for target, variants in zip(targets, variants_by_target):
         if stop.is_set():
             done("stopped")
             return
-        emit(ReasoningProgress("model_started", model=target.model, completed=completed, total=total))
-        rejected: set[str] = set()
-        for prompt_index, prompt in enumerate(PROMPTS, 1):
-            for mode, fields in zip(("off", "on"), pair):
-                if stop.is_set():
-                    done("stopped")
-                    return
-                if mode in rejected:
-                    attempt = ReasoningAttempt(target.model, prompt_index, mode, skip_reason=REJECTION_SKIP_REASON)
-                else:
-                    emit(ReasoningProgress("probe_started", target.model, prompt_index, mode, completed, total))
+        emit(ReasoningProgress(kind="model_started", model=target.model, completed=completed, total=total))
+        for variant_index, variant in enumerate(variants):
+            pair = (json.loads(variant.off_json), json.loads(variant.on_json))
+            rejected: set[str] = set()
+            for prompt_index, prompt in enumerate(PROMPTS, 1):
+                for mode, fields in zip(("off", "on"), pair):
                     if stop.is_set():
                         done("stopped")
                         return
-                    result = measure_stream(
-                        client, base_url=base_url, api_key=api_key, model=target.model,
-                        protocol=config.protocol, prompt=prompt, max_tokens=config.max_tokens,
-                        request_usage=True, stall_timeout_s=config.timeout_s, max_duration_s=config.timeout_s,
-                        should_stop=stop.is_set, reasoning_fields=fields,
+                    if mode in rejected:
+                        attempt = ReasoningAttempt(
+                            model=target.model,
+                            variant_index=variant_index,
+                            prompt_index=prompt_index,
+                            mode=mode,
+                            skip_reason=REJECTION_SKIP_REASON,
+                        )
+                    else:
+                        emit(
+                            ReasoningProgress(
+                                kind="probe_started",
+                                model=target.model,
+                                prompt_index=prompt_index,
+                                mode=mode,
+                                completed=completed,
+                                total=total,
+                                variant_index=variant_index,
+                            )
+                        )
+                        if stop.is_set():
+                            done("stopped")
+                            return
+                        result = measure_stream(
+                            client, base_url=base_url, api_key=api_key, model=target.model,
+                            protocol=config.protocol, prompt=prompt, max_tokens=config.max_tokens,
+                            request_usage=True, stall_timeout_s=config.timeout_s, max_duration_s=config.timeout_s,
+                            should_stop=stop.is_set, reasoning_fields=fields,
+                        )
+                        attempt = ReasoningAttempt(
+                            model=target.model,
+                            variant_index=variant_index,
+                            prompt_index=prompt_index,
+                            mode=mode,
+                            result=_redact_result(result, api_key),
+                        )
+                        if result.http_status in (400, 422):
+                            rejected.add(mode)
+                    completed += 1
+                    emit(
+                        ReasoningProgress(
+                            kind="probe_finished",
+                            model=target.model,
+                            prompt_index=prompt_index,
+                            mode=mode,
+                            completed=completed,
+                            total=total,
+                            attempt=attempt,
+                            variant_index=variant_index,
+                        )
                     )
-                    attempt = ReasoningAttempt(target.model, prompt_index, mode, _redact_result(result, api_key))
-                    if result.http_status in (400, 422):
-                        rejected.add(mode)
-                completed += 1
-                emit(ReasoningProgress("probe_finished", target.model, prompt_index, mode, completed, total, attempt))
-                if attempt.result is not None and attempt.result.http_status in (401, 403):
-                    done("auth")
-                    return
-                if stop.is_set() or attempt.result is not None and attempt.result.status == "cancelled":
-                    done("stopped")
-                    return
+                    if attempt.result is not None and attempt.result.http_status in (401, 403):
+                        done("auth")
+                        return
+                    if stop.is_set() or (attempt.result is not None and attempt.result.status == "cancelled"):
+                        done("stopped")
+                        return
     done("stopped" if stop.is_set() else "completed")
 
 
-def summarize_reasoning(attempts: Sequence[ReasoningAttempt], models: Sequence[str]) -> list[ReasoningSummary]:
-    grouped: dict[str, list[ReasoningAttempt]] = {model: [] for model in models}
+def summarize_reasoning(
+    attempts: Sequence[ReasoningAttempt],
+    variants_by_model: Mapping[str, Sequence[ReasoningVariant]],
+) -> list[ReasoningSummary]:
+    grouped: dict[tuple[str, int], list[ReasoningAttempt]] = {
+        (model, variant_index): []
+        for model, variants in variants_by_model.items()
+        for variant_index in range(len(variants))
+    }
     for attempt in attempts:
-        if attempt.model in grouped:
-            grouped[attempt.model].append(attempt)
-    summaries = []
-    for model in models:
-        records = grouped[model]
+        key = (attempt.model, attempt.variant_index)
+        if key in grouped:
+            grouped[key].append(attempt)
+    summaries: list[ReasoningSummary] = []
+    for (model, variant_index), records in grouped.items():
+        acceptances: list[str] = []
         statuses: list[str] = []
         for mode in ("off", "on"):
             direction = [attempt for attempt in records if attempt.mode == mode]
-            evidence = [classify_reasoning_result(attempt.result) for attempt in direction if attempt.result is not None]
+            dir_acceptances = {
+                classify_reasoning_acceptance(attempt.result)
+                for attempt in direction
+                if attempt.result is not None
+            }
+            if "Accepted" in dir_acceptances and "Rejected" in dir_acceptances:
+                acceptance = "Mixed"
+            elif "Accepted" in dir_acceptances:
+                acceptance = "Accepted"
+            elif "Rejected" in dir_acceptances:
+                acceptance = "Rejected"
+            else:
+                acceptance = "Unknown"
+            acceptances.append(acceptance)
+            evidence = [
+                classify_reasoning_result(attempt.result)
+                for attempt in direction
+                if attempt.result is not None
+            ]
             if "observed" in evidence:
                 status = "Reasoning observed despite off" if mode == "off" else "Reasoning observed"
             elif "rejected" in evidence:
-                status = "Advertised request rejected"
-            elif all(any(attempt.prompt_index == index and attempt.result is not None and classify_reasoning_result(attempt.result) == "zero" for attempt in direction) for index in (1, 2, 3)):
+                status = "Request rejected"
+            elif all(
+                any(
+                    attempt.prompt_index == index
+                    and attempt.result is not None
+                    and classify_reasoning_result(attempt.result) == "zero"
+                    for attempt in direction
+                )
+                for index in range(1, len(PROMPTS) + 1)
+            ):
                 status = "Off observed" if mode == "off" else "Enabled reasoning not observed"
             else:
                 status = "Inconclusive"
             statuses.append(status)
         attempted = sum(attempt.result is not None for attempt in records)
         resolved = sum(attempt.result is not None or attempt.skip_reason == REJECTION_SKIP_REASON for attempt in records)
-        summaries.append(ReasoningSummary(model, statuses[0], statuses[1], attempted, resolved))
+        summaries.append(
+            ReasoningSummary(
+                model=model,
+                variant_index=variant_index,
+                off_acceptance=acceptances[0],
+                on_acceptance=acceptances[1],
+                off_status=statuses[0],
+                on_status=statuses[1],
+                attempted=attempted,
+                resolved=resolved,
+            )
+        )
     return summaries

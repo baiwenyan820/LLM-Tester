@@ -49,6 +49,7 @@ class LastConfig:
     selected_models: tuple[str, ...] = ()
     reasoning_max_tokens: int = 4096
     reasoning_timeout_s: int = 120
+    reasoning_sweep: bool = True
     reasoning_declarations: tuple[ReasoningDeclaration, ...] = ()
 
 
@@ -190,6 +191,7 @@ def load_config(path: Path | None = None) -> LastConfig:
 
     test_type = text("test_type")
     request_usage = data.get("request_usage", defaults.request_usage)
+    reasoning_sweep = data.get("reasoning_sweep", defaults.reasoning_sweep)
     models = data.get("selected_models", defaults.selected_models)
     return LastConfig(
         profile_id=text("profile_id"),
@@ -204,6 +206,7 @@ def load_config(path: Path | None = None) -> LastConfig:
         detection_timeout_s=integer("detection_timeout_s"),
         reasoning_max_tokens=bounded_integer("reasoning_max_tokens", 1, 32768),
         reasoning_timeout_s=bounded_integer("reasoning_timeout_s", 5, 600),
+        reasoning_sweep=reasoning_sweep if type(reasoning_sweep) is bool else defaults.reasoning_sweep,
         reasoning_declarations=_parse_reasoning_declarations(data.get("reasoning_declarations")),
         selected_models=(
             tuple(models)
@@ -231,6 +234,7 @@ def save_config(config: LastConfig, path: Path | None = None) -> None:
         "selected_models": list(config.selected_models),
         "reasoning_max_tokens": config.reasoning_max_tokens,
         "reasoning_timeout_s": config.reasoning_timeout_s,
+        "reasoning_sweep": config.reasoning_sweep,
         "reasoning_declarations": [asdict(declaration) for declaration in config.reasoning_declarations],
     }
     tmp_name: str | None = None

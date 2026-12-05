@@ -149,13 +149,27 @@ on effort, never off; exclude/hide settings only suppress display and are not of
 Settings can be saved without a source for metadata-qualified models, but do not
 grant eligibility if that metadata disappears.
 
-Each eligible model receives three fixed reasoning-demanding prompts, once off
-and once on, in prompt order: up to six sequential requests per model. These are
-stimuli, not answer-quality scores or requests for private thoughts. Independent
-limits default to 4,096 output tokens and 120 seconds per response; usage is always
-requested. There are no retries, dialect substitutions, or extra baseline calls.
+By default, `Try multiple disabling parameters` runs a bounded parameter sweep.
+The configured off/on pair runs first, followed by distinct exploratory controls
+from the existing validated catalogue. Chat Completions tries seven dialects:
+`reasoning_effort`, `reasoning.effort`, `reasoning.enabled`, `thinking.type`,
+`enable_thinking`, `chat_template_kwargs.enable_thinking`, and
+`chat_template_kwargs.thinking`. Responses tries only the two nested `reasoning`
+dialects. Exact off/on pairs are deduplicated; a distinct configured pair can add
+another variant. Exploratory controls are not additional advertised claims and
+may request effort values absent from metadata. No positive-effort magnitude sweep
+is performed. Uncheck the option to test only the configured control.
 
-The result table keeps off and on findings separate:
+Every variant receives three fixed reasoning-demanding prompts, once off and once
+on, in model → variant → prompt → off/on order: six planned slots per variant.
+Setup shows the actual planned request count for the eligible selection and mode.
+These are stimuli, not answer-quality scores or requests for private thoughts.
+Independent limits default to 4,096 output tokens and 120 seconds per response;
+usage is always requested. There are no retries, arbitrary dialect guesses, or
+extra baseline calls.
+
+Each result row shows the model, configured/exploratory origin, exact disabling
+JSON, off-request acceptance, independent off/on findings, and sent count:
 
 - Positive reported reasoning tokens, separately reported reasoning, or structured
   reasoning evidence yields `Reasoning observed despite off` / `Reasoning observed`.
@@ -168,19 +182,31 @@ The result table keeps off and on findings separate:
 - Missing telemetry, incomplete streams, refusals, length/filter limits, missing
   answers, failures, or unrun work are `Inconclusive`, not proof of zero reasoning.
 
-An HTTP 400/422 means `Advertised request rejected`, not proof that a particular
-field caused it. The first rejection skips the two remaining requests in that
-direction; the opposite direction and other models continue. HTTP 401/403 stops
-the whole queue. Stop and errors retain completed and partial responses. Details
-show all six planned slots, `Unavailable` versus `0` counters, signals, and exact
-controls/source claims under `Technical details`. No live-provider finding proves
-hidden internal state or verifies differences between positive effort magnitudes.
+Request acceptance is separate from reasoning evidence: `Accepted` means HTTP
+200, even if the stream later fails or is malformed, not proof the control was
+honored. `Rejected` means HTTP 400/422; another request field may be responsible.
+Both signals in one direction yield `Mixed`; other HTTP statuses, transport
+failures, and unrun work provide no acceptance evidence (`Unknown`). Details retain
+accepted/rejected/unknown/skipped/not-run counts, so Accepted does not mean every
+planned request completed.
+
+An HTTP 400/422 yields `Request rejected` and skips the remaining requests only in
+that variant's rejected direction; the opposite direction, later variants, and
+other models continue. HTTP 401/403 stops the whole queue. Stop and errors retain
+completed and partial responses. Selected-variant details show both exact controls,
+acceptance summaries, all six planned slots, `Unavailable` versus `0` counters,
+and signals. Advertised claims/source provenance remain under `Technical details`.
+No live-provider finding proves hidden internal state or verifies differences
+between positive effort magnitudes.
 
 Declarations and canonical controls are saved with the last configuration for the
 exact profile ID, normalized endpoint scope, protocol, and model ID. Profile rename
 preserves scope; another endpoint/protocol/profile/model does not inherit claims.
-Removing a declaration affects only that offering. Results and frozen provenance
-stay session-only; later edits cannot relabel an existing check.
+Removing a declaration affects only that offering. The sweep choice is restored
+with the last configuration; generated variants and results are never saved.
+Results and frozen provenance stay session-only. Their original mode, request
+count, and exact per-model variant pairs survive later Setup/capability edits,
+Stop, failures, and cancelled replacement; later edits cannot relabel a check.
 
 ## Results and next actions
 

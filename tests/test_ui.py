@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import json
 import os
 import time
 import unittest
@@ -26,8 +27,9 @@ if Gtk is not None and Gdk.Display.get_default() is not None:
     from llm_model_tester import window
     from llm_model_tester.api import CHAT_COMPLETIONS, RESPONSES, DiscoveredModel, StreamResult
     from llm_model_tester.reasoning import (
-        PROMPTS, ReasoningAttempt, ReasoningProgress, ReasoningDeclaration,
-        reasoning_preset_controls, summarize_reasoning,
+        PROMPTS, REJECTION_SKIP_REASON, ReasoningAttempt, ReasoningDeclaration,
+        ReasoningProgress, ReasoningVariant, reasoning_preset_controls, reasoning_variants,
+        summarize_reasoning,
     )
     from llm_model_tester.fingerprint import DetectionProgress
     from llm_model_tester.profiles import LastConfig, Profile, SessionKeyStore
@@ -3498,13 +3500,33 @@ class ReasoningWorkflowTests(UITestCase):
             stream_complete=complete, finish_reason=finish, refused=refused, reasoning_signals=signals)
 
     def complete(self, win, *, off=0, on=8, reason="completed"):
-        for index in range(1, 4):
-            for mode, tokens in (("off", off), ("on", on)):
-                attempt = ReasoningAttempt("model-a", index, mode,
-                    self.evidence(tokens=tokens, reasoning="Reported reasoning" if tokens else ""))
-                win._handle_reasoning_progress(ReasoningProgress("probe_finished", "model-a", index, mode,
-                    (index - 1) * 2 + (1 if mode == "off" else 2), 6, attempt))
-        win._handle_reasoning_progress(ReasoningProgress("queue_done", completed=6, total=6, reason=reason))
+        total = sum(len(variants) * len(PROMPTS) * 2 for variants in win._reasoning_variants.values())
+        completed = 0
+        for model, variants in win._reasoning_variants.items():
+            for variant_index in range(len(variants)):
+                for index in range(1, len(PROMPTS) + 1):
+                    for mode, tokens in (("off", off), ("on", on)):
+                        completed += 1
+                        attempt = ReasoningAttempt(
+                            model=model,
+                            variant_index=variant_index,
+                            prompt_index=index,
+                            mode=mode,
+                            result=self.evidence(tokens=tokens, reasoning="Reported reasoning" if tokens else ""),
+                        )
+                        win._handle_reasoning_progress(
+                            ReasoningProgress(
+                                kind="probe_finished",
+                                model=model,
+                                variant_index=variant_index,
+                                prompt_index=index,
+                                mode=mode,
+                                completed=completed,
+                                total=total,
+                                attempt=attempt,
+                            )
+                        )
+        win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=completed, total=total, reason=reason))
 
     def test_three_modes_restore_and_independent_limits(self):
         config = LastConfig(profile_id="a" * 32, test_type="reasoning", reasoning_max_tokens=8192,
@@ -3515,22 +3537,63 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertEqual(win._start_button.get_label(), "Start reasoning check")
         self.assertEqual(win._reasoning_max_tokens_spin.get_value_as_int(), 8192)
         self.assertEqual(win._reasoning_timeout_spin.get_value_as_int(), 240)
+        self.assertEqual(win._reasoning_sweep_check.get_label(), "Try multiple disabling parameters")
+        self.assertTrue(win._reasoning_sweep_check.get_active())
         win._reasoning_max_tokens_spin.set_value(5000)
         win._reasoning_timeout_spin.set_value(200)
         saved = win._current_config()
         self.assertEqual((saved.max_tokens, saved.max_duration_s), (333, 420))
         self.assertEqual((saved.reasoning_max_tokens, saved.reasoning_timeout_s), (5000, 200))
+        self.assertTrue(saved.reasoning_sweep)
         self.assertEqual(self.buffer_text(win._prompt_view.get_buffer()), "Hi")
         self.assertFalse(win._reasoning_prompts.get_expanded())
         self.assertEqual(win._reasoning_prompts.get_child().get_text(), "\n\n".join(PROMPTS))
         self.assertFalse(win._snapshots["reasoning"])
+
+    def test_sweep_checkbox_restore_toggle_estimates_and_busy_state(self):
+        config = LastConfig(profile_id="a" * 32, test_type="reasoning", reasoning_sweep=False)
+        win = self.ready_reasoning(config=config)
+        self.assertFalse(win._reasoning_sweep_check.get_active())
+        self.assertFalse(win._current_config().reasoning_sweep)
+        self.assertIn("1 eligible of 2 selected · up to 6 requests", win._start_hint.get_text())
+        with self.accessible_calls() as calls:
+            win._reasoning_sweep_check.set_active(True)
+        self.assertTrue(win._current_config().reasoning_sweep)
+        self.assertIn("1 eligible of 2 selected · up to 42 requests", win._start_hint.get_text())
+        self.assertIn("1 eligible of 2 selected · up to 42 requests",
+                      self.accessible_value(calls, win._start_button, Gtk.AccessibleProperty.DESCRIPTION))
+        with self.accessible_calls() as calls:
+            win._reasoning_sweep_check.set_active(False)
+        self.assertFalse(win._current_config().reasoning_sweep)
+        self.assertIn("1 eligible of 2 selected · up to 6 requests", win._start_hint.get_text())
+        self.assertIn("1 eligible of 2 selected · up to 6 requests",
+                      self.accessible_value(calls, win._start_button, Gtk.AccessibleProperty.DESCRIPTION))
+        win._reasoning_sweep_check.set_active(True)
+        win._protocol_dropdown.set_selected(1)
+        win._handle_models_ok([DiscoveredModel("model-a", ('{"mandatory":false,"supported_efforts":["none","high"]}',))],
+                              win._discovery_scope())
+        self.assertIn("1 eligible of 1 selected · up to 12 requests", win._start_hint.get_text())
+        win._reasoning_sweep_check.set_active(False)
+        self.assertIn("1 eligible of 1 selected · up to 6 requests", win._start_hint.get_text())
+        for attr in ("_queue_active", "_replacement_pending"):
+            setattr(win, attr, True)
+            win._update_controls()
+            self.assertFalse(win._reasoning_sweep_check.get_sensitive())
+            setattr(win, attr, False)
+        win._update_controls()
+        self.assertTrue(win._reasoning_sweep_check.get_sensitive())
+        win._reasoning_sweep_check.set_active(False)
+        worker = self.start_without_worker(win)
+        self.assertIs(worker.call_args.args[3].sweep, False)
+        self.assertEqual(dict(win._snapshots["reasoning"].settings)["Requests planned"], 6)
+        self.assertEqual(len(win._reasoning_variants["model-a"]), 1)
 
     def test_eligible_subset_footer_accessibility_and_mode_separation(self):
         with self.accessible_calls() as calls:
             win = self.ready_reasoning()
             win._update_controls()
         self.assertTrue(win._start_button.get_sensitive())
-        self.assertIn("1 eligible of 2 selected · up to 6 requests", win._start_hint.get_text())
+        self.assertIn("1 eligible of 2 selected · up to 42 requests", win._start_hint.get_text())
         self.assertIn("1 skipped", win._start_hint.get_text())
         description = self.accessible_value(calls, win._start_button, Gtk.AccessibleProperty.DESCRIPTION)
         self.assertIn("model-a, model-b", description)
@@ -3712,7 +3775,10 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertTrue(win._has_results("latency"))
         self.assertTrue(win._has_results("fingerprints"))
         self.assertTrue(win._has_results("reasoning"))
-        self.assertEqual(win._reasoning_rows["model-a"].summary.on_status, "Reasoning observed")
+        self.assertEqual(win._reasoning_variants["model-a"][0], ReasoningVariant(off, on))
+        self.assertEqual(len(win._reasoning_variants["model-a"]), 7)
+        self.assertEqual(win._reasoning_rows[("model-a", 0)].summary.on_status, "Reasoning observed")
+
     def test_capability_validation_and_failed_save_roll_back_every_active_value(self):
         win = self.ready_reasoning()
         win._open_capability("model-a")
@@ -3782,43 +3848,87 @@ class ReasoningWorkflowTests(UITestCase):
         worker = self.start_without_worker(win)
         targets, _, actual_key, config = worker.call_args.args
         self.assertEqual(actual_key, key)
-        self.assertEqual((config.max_tokens, config.timeout_s), (8192, 180))
+        self.assertEqual((config.max_tokens, config.timeout_s, config.sweep), (8192, 180, True))
         self.assertEqual(len(targets), 1)
+        variants = win._reasoning_variants["model-a"]
+        self.assertIsInstance(variants, tuple)
+        self.assertEqual(len(variants), 7)
+        with self.assertRaises(FrozenInstanceError):
+            variants[0].off_json = "{}"
         snapshot = win._snapshots["reasoning"]
+        settings = dict(snapshot.settings)
         self.assertNotIn(key, repr(snapshot))
         self.assertNotIn(key, repr(win._reasoning_eligibility))
-        self.assertEqual(dict(snapshot.settings)["Requests per eligible model"], 6)
-        self.assertIn("model-b skipped", dict(snapshot.settings))
-        win._handle_reasoning_progress(ReasoningProgress("probe_finished", "model-a", 1, "off", 1, 6,
-            ReasoningAttempt("model-a", 1, "off", self.evidence(tokens=None, content=key, reasoning="", error=key))))
+        self.assertNotIn(key, repr(win._reasoning_variants))
+        self.assertNotIn("Requests per eligible model", settings)
+        self.assertIs(settings["Parameter sweep"], True)
+        self.assertEqual(settings["Requests planned"], 42)
+        self.assertEqual(settings["model-a Control variants"], 7)
+        self.assertEqual(settings["model-a variant 1 off JSON"], '{"reasoning":{"effort":"none"}}')
+        self.assertIn("model-b skipped", settings)
+        win._handle_reasoning_progress(ReasoningProgress(kind="probe_started", model="model-a", prompt_index=1, mode="off", completed=0, total=42, variant_index=0))
+        self.assertIn("variant 1 of 7", win._reasoning_status.get_text())
+        self.assertEqual(win._waiting_states["reasoning"]["model-a"], "Running variant 1 of 7 · prompt 1 · off")
+        win._handle_reasoning_progress(ReasoningProgress(kind="probe_finished", model="model-a", prompt_index=1, mode="off", completed=1, total=42,
+            attempt=ReasoningAttempt(model="model-a", variant_index=0, prompt_index=1, mode="off",
+                                     result=self.evidence(tokens=None, content=key, reasoning="", error=key)),
+            variant_index=0))
         text = win._reasoning_detail_label.get_text()
         self.assertIn("Reasoning-token count: Unavailable", text)
         self.assertIn("Prompt 3 · on", text)
         self.assertIn("Not run", text)
         self.assertNotIn(key, text)
         self.assertNotIn(key, win._reasoning_technical_label.get_text())
+        win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=1, total=42, reason="stopped"))
+        win._open_capability("model-a")
+        dialog = win._capability_dialog
+        dialog.source_entry.set_text("Updated claim after run")
+        dialog.preset_dropdown.set_selected(dialog.preset_names.index("Reasoning enabled"))
+        win._save_capability(dialog)
+        win._reasoning_sweep_check.set_active(False)
+        win._model_checkboxes[0].set_active(False)
+        win._protocol_dropdown.set_selected(1)
+        win._profile_dropdown.set_selected(1)
+        win._test_type.set_selected(1)
         win._reasoning_declarations = ()
         win._model_discovery = {}
         win._reasoning_max_tokens_spin.set_value(1)
-        win._render_reasoning_detail("model-a")
+        win._render_reasoning_detail("model-a", 0)
         self.assertIs(win._snapshots["reasoning"], snapshot)
+        self.assertEqual(dict(win._snapshots["reasoning"].settings), settings)
+        self.assertIs(win._reasoning_variants["model-a"], variants)
+        self.assertEqual(list(win._reasoning_rows), [("model-a", index) for index in range(7)])
+        self.assertEqual(win._reasoning_rows[("model-a", 0)].get_child().get_child_at(0, 0).get_text(),
+                         'model-a\nConfigured control\n{"reasoning":{"effort":"none"}}')
         self.assertIn("Saved claim [redacted]", win._reasoning_technical_label.get_text())
         self.assertEqual(win._progress.get_fraction(), 0)
-        win._handle_reasoning_progress(ReasoningProgress("queue_done", completed=1, total=6, reason="stopped"))
+        win2 = self.ready_reasoning(claims={f"model-{key}": ('{"mandatory":false,"supported_efforts":["none","high"]}',)}, key=key)
+        self.start_without_worker(win2)
+        self.assertIn("model-[redacted]", win2._reasoning_variants)
+        self.assertNotIn(key, repr(win2._reasoning_variants))
+        self.assertIn(("model-[redacted]", 0), win2._reasoning_rows)
+        win2.destroy()
 
     def test_findings_counts_all_slots_and_skipped_history(self):
         win = self.ready_reasoning()
         self.start_without_worker(win)
         self.complete(win, off=0, on=0)
-        summary = win._reasoning_rows["model-a"].summary
+        summary = win._reasoning_rows[("model-a", 0)].summary
+        self.assertEqual((summary.off_acceptance, summary.on_acceptance), ("Accepted", "Accepted"))
         self.assertEqual((summary.off_status, summary.on_status), ("Off observed", "Enabled reasoning not observed"))
-        self.assertEqual(summary.attempted, 6)
+        self.assertEqual((summary.attempted, summary.resolved), (6, 6))
         self.assertIn("Possible ignored enable control", win._reasoning_interpretation.get_text())
-        self.assertIn("Reasoning-token count: 0", win._reasoning_detail_label.get_text())
-        self.assertIn("zero: 3", win._reasoning_detail_label.get_text())
-        self.assertIn("6 of 6 checks resolved · 6 requests sent · 0 skipped", win._reasoning_progress_count.get_text())
+        detail = win._reasoning_detail_label.get_text()
+        self.assertIn("Origin: Configured control", detail)
+        self.assertIn("Off acceptance: Accepted", detail)
+        self.assertIn("Acceptance: Accepted", detail)
+        self.assertIn("Reasoning-token count: 0", detail)
+        self.assertIn("zero: 3", detail)
+        self.assertIn("42 of 42 checks resolved · 42 requests sent · 0 skipped", win._reasoning_progress_count.get_text())
         self.assertEqual(win._waiting_states["reasoning"]["model-b"], "Not run · No advertised off capability")
-        self.assertTrue(win._waiting_states["reasoning"]["model-a"].startswith("Finished ·"))
+        self.assertEqual(win._waiting_states["reasoning"]["model-a"], "Finished · 42/42 requests sent.")
+        self.assertEqual(win._reasoning_status.get_text(),
+                         "Finished. Select a control variant to review request acceptance and reported reasoning evidence.")
         self.assertFalse(win._queue_disclosures["reasoning"].get_expanded())
         self.assertFalse(win._reasoning_technical.get_expanded())
         self.assertEqual(win._reasoning_content_stack.get_visible_child_name(), "content")
@@ -3828,8 +3938,8 @@ class ReasoningWorkflowTests(UITestCase):
             with self.subTest(terminal=terminal):
                 win = self.ready_reasoning()
                 self.start_without_worker(win)
-                attempt = ReasoningAttempt("model-a", 1, "off", self.evidence(tokens=8))
-                win._handle_reasoning_progress(ReasoningProgress("probe_finished", "model-a", 1, "off", 1, 6, attempt))
+                attempt = ReasoningAttempt(model="model-a", variant_index=0, prompt_index=1, mode="off", result=self.evidence(tokens=8))
+                win._handle_reasoning_progress(ReasoningProgress(kind="probe_finished", model="model-a", prompt_index=1, mode="off", completed=1, total=42, attempt=attempt, variant_index=0))
                 if terminal == "stopped":
                     old_speed_status = win._run_status.get_text()
                     win._on_stop(win._stop_button)
@@ -3840,11 +3950,13 @@ class ReasoningWorkflowTests(UITestCase):
                     win._events.put(("reasoning_error", "worker failed"))
                     win._drain_events()
                 else:
-                    win._handle_reasoning_progress(ReasoningProgress("queue_done", completed=1, total=6, reason=terminal))
+                    win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=1, total=42, reason=terminal))
                 self.assertFalse(win._queue_active)
                 self.assertEqual(len(win._reasoning_attempts), 1)
-                self.assertEqual(win._reasoning_rows["model-a"].summary.off_status, "Reasoning observed despite off")
-                self.assertEqual(win._reasoning_rows["model-a"].summary.on_status, "Inconclusive")
+                self.assertEqual(win._reasoning_rows[("model-a", 0)].summary.off_status, "Reasoning observed despite off")
+                self.assertEqual(win._reasoning_rows[("model-a", 0)].summary.on_status, "Inconclusive")
+                unrun = win._reasoning_rows[("model-a", 1)].summary
+                self.assertEqual((unrun.off_acceptance, unrun.off_status, unrun.attempted), ("Unknown", "Inconclusive", 0))
                 if terminal == "auth":
                     self.assertEqual(win._reasoning_status.get_text(), AUTH_TEXT)
                 win.destroy()
@@ -3873,21 +3985,57 @@ class ReasoningWorkflowTests(UITestCase):
     def test_rejection_skips_unknown_and_zero_remain_distinct(self):
         win = self.ready_reasoning()
         self.start_without_worker(win)
-        attempts = [ReasoningAttempt("model-a", 1, "off", self.evidence(status="http_error", http=400, tokens=None)),
-                    ReasoningAttempt("model-a", 2, "off", skip_reason="Advertised request rejected earlier in this direction"),
-                    ReasoningAttempt("model-a", 3, "off", skip_reason="Advertised request rejected earlier in this direction")]
-        attempts += [ReasoningAttempt("model-a", index, "on", self.evidence(tokens=None)) for index in range(1, 4)]
+        attempts = [
+            ReasoningAttempt(model="model-a", variant_index=0, prompt_index=1, mode="off",
+                             result=self.evidence(status="http_error", http=400, tokens=None)),
+            ReasoningAttempt(model="model-a", variant_index=0, prompt_index=2, mode="off", skip_reason=REJECTION_SKIP_REASON),
+            ReasoningAttempt(model="model-a", variant_index=0, prompt_index=3, mode="off", skip_reason=REJECTION_SKIP_REASON),
+        ]
+        attempts += [ReasoningAttempt(model="model-a", variant_index=0, prompt_index=index, mode="on",
+                                      result=self.evidence(tokens=None)) for index in range(1, 4)]
+        attempts += [ReasoningAttempt(model="model-a", variant_index=1, prompt_index=index, mode=mode,
+                                      result=self.evidence(tokens=0 if mode == "off" else 8))
+                     for index in range(1, 4) for mode in ("off", "on")]
+        attempts += [
+            ReasoningAttempt(model="model-a", variant_index=2, prompt_index=1, mode="off", result=self.evidence(tokens=0)),
+            ReasoningAttempt(model="model-a", variant_index=2, prompt_index=2, mode="off",
+                             result=self.evidence(status="http_error", http=400, tokens=None)),
+            ReasoningAttempt(model="model-a", variant_index=2, prompt_index=3, mode="off", skip_reason=REJECTION_SKIP_REASON),
+        ]
+        attempts += [ReasoningAttempt(model="model-a", variant_index=2, prompt_index=index, mode="on",
+                                      result=self.evidence(tokens=None)) for index in range(1, 4)]
+        for variant_index in range(3, 7):
+            attempts += [ReasoningAttempt(model="model-a", variant_index=variant_index, prompt_index=index, mode=mode,
+                                          result=self.evidence(tokens=0 if mode == "off" else 8))
+                         for index in range(1, 4) for mode in ("off", "on")]
         for index, attempt in enumerate(attempts, 1):
-            win._handle_reasoning_progress(ReasoningProgress("probe_finished", "model-a", attempt.prompt_index,
-                                                            attempt.mode, index, 6, attempt))
-        win._handle_reasoning_progress(ReasoningProgress("queue_done", completed=6, total=6, reason="completed"))
-        summary = win._reasoning_rows["model-a"].summary
-        self.assertEqual((summary.off_status, summary.on_status), ("Advertised request rejected", "Inconclusive"))
-        self.assertEqual((summary.attempted, summary.resolved), (4, 6))
-        self.assertIn("4 requests sent · 2 skipped", win._reasoning_progress_count.get_text())
-        self.assertIn("Skipped: Advertised request rejected earlier", win._reasoning_detail_label.get_text())
+            win._handle_reasoning_progress(
+                ReasoningProgress(kind="probe_finished", model="model-a", prompt_index=attempt.prompt_index, mode=attempt.mode, completed=index, total=42,
+                                  attempt=attempt, variant_index=attempt.variant_index)
+            )
+        win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=42, total=42, reason="completed"))
+        summary0 = win._reasoning_rows[("model-a", 0)].summary
+        self.assertEqual((summary0.off_acceptance, summary0.off_status, summary0.on_acceptance, summary0.on_status),
+                         ("Rejected", "Request rejected", "Accepted", "Inconclusive"))
+        self.assertEqual((summary0.attempted, summary0.resolved), (4, 6))
+        summary1 = win._reasoning_rows[("model-a", 1)].summary
+        self.assertEqual((summary1.off_acceptance, summary1.off_status, summary1.on_status),
+                         ("Accepted", "Off observed", "Reasoning observed"))
+        summary2 = win._reasoning_rows[("model-a", 2)].summary
+        self.assertEqual((summary2.off_acceptance, summary2.off_status, summary2.attempted, summary2.resolved),
+                         ("Mixed", "Request rejected", 5, 6))
+        self.assertIn("39 requests sent · 3 skipped", win._reasoning_progress_count.get_text())
+        self.assertIn(f"Skipped: {REJECTION_SKIP_REASON}", win._reasoning_detail_label.get_text())
         self.assertIn("unknown: 3", win._reasoning_detail_label.get_text())
         self.assertTrue(win._waiting_states["reasoning"]["model-a"].startswith("Finished with errors"))
+        win._reasoning_list.select_row(win._reasoning_rows[("model-a", 2)])
+        self.assertIn("Off acceptance: Mixed", win._reasoning_detail_label.get_text())
+        self.assertIn("accepted: 1 · rejected: 1 · unknown: 0 · skipped: 1 · not run: 0",
+                      win._reasoning_detail_label.get_text())
+        self.assertIn("Off evidence: observed: 0 · zero: 1 · unknown: 1 · skipped: 1 · not run: 0",
+                      win._reasoning_detail_label.get_text())
+        self.assertNotIn("Off evidence: observed: 0 · zero: 1 · unknown: 0 · rejected: 1",
+                         win._reasoning_detail_label.get_text())
 
     def test_replacement_cancel_and_replace_preserve_other_workflows(self):
         win = self.ready_reasoning()
@@ -3895,10 +4043,13 @@ class ReasoningWorkflowTests(UITestCase):
         self.complete(win)
         snapshot = win._snapshots["reasoning"]
         attempts = list(win._reasoning_attempts)
+        variants = win._reasoning_variants
+        row_keys = list(win._reasoning_rows)
         speed = RunRecord("model-a", 1, stream_result())
         win._records = [speed]
         win._capture_snapshot("latency", "https://first.test/v1", ["model-a"], (("Prompt", "Hi"),))
         speed_snapshot = win._snapshots["latency"]
+        win._reasoning_sweep_check.set_active(False)
         calls = self.open_replacement(win)
         dialog, callback = calls[0]
         self.assertEqual(dialog.get_message(), "Replace the reasoning results from this session?")
@@ -3908,16 +4059,162 @@ class ReasoningWorkflowTests(UITestCase):
         self.answer_replacement(dialog, callback, 0)
         self.assertEqual(win._reasoning_attempts, attempts)
         self.assertIs(win._snapshots["reasoning"], snapshot)
+        self.assertIs(win._reasoning_variants, variants)
+        self.assertEqual(list(win._reasoning_rows), row_keys)
         calls = self.open_replacement(win)
         self.answer_replacement(*calls[0], 1)
         self.assertEqual(win._reasoning_attempts, [])
         self.assertIsNot(win._snapshots["reasoning"], snapshot)
+        self.assertEqual(dict(win._snapshots["reasoning"].settings)["Requests planned"], 6)
+        self.assertEqual(list(win._reasoning_rows), [("model-a", 0)])
         self.assertEqual(win._records, [speed])
         self.assertIs(win._snapshots["latency"], speed_snapshot)
-        win._handle_reasoning_progress(ReasoningProgress("queue_done", total=6, reason="stopped"))
+        win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", total=6, reason="stopped"))
         self.assertTrue(win._has_results("reasoning"))
         self.assertEqual(len(self.open_replacement(win)), 1)
         win._replacement_pending = False
+
+    def test_two_variant_rows_isolation_selection_and_accessibility(self):
+        win = self.ready_reasoning()
+        paned = win._result_panes_by_mode["reasoning"]
+        header = self.scroll_child(paned.get_start_child().get_first_child())
+        self.assertEqual(
+            [header.get_child_at(column, 0).get_text() for column in range(5)],
+            ["Model / disabling parameters", "Off acceptance", "Off finding", "On finding", "Requests sent"],
+        )
+        self.start_without_worker(win)
+        variants = win._reasoning_variants["model-a"]
+        self.assertEqual(list(win._reasoning_rows), [("model-a", index) for index in range(len(variants))])
+        for index, variant in enumerate(variants):
+            row = win._reasoning_rows[("model-a", index)]
+            origin = "Configured control" if index == 0 else "Exploratory control"
+            self.assertEqual(row.get_child().get_child_at(0, 0).get_text(), f"model-a\n{origin}\n{variant.off_json}")
+        self.assertFalse(win._reasoning_technical.get_expanded())
+        win._reasoning_list.select_row(win._reasoning_rows[("model-a", 4)])
+        self.assertEqual(win._selected_reasoning_variant, ("model-a", 4))
+        win._handle_reasoning_progress(ReasoningProgress(kind="probe_started", model="model-a", prompt_index=1, mode="off", completed=0, total=42, variant_index=0))
+        self.assertIn("model-a · variant 1 of 7 · prompt 1 · off", win._reasoning_status.get_text())
+        for index in range(1, 4):
+            for mode in ("off", "on"):
+                completed = (index - 1) * 2 + (1 if mode == "off" else 2)
+                attempt = ReasoningAttempt(
+                    model="model-a", variant_index=0, prompt_index=index, mode=mode,
+                    result=self.evidence(tokens=8, content=f"V0_{mode}_{index}", reasoning="V0_REASON"),
+                )
+                win._handle_reasoning_progress(
+                    ReasoningProgress(kind="probe_finished", model="model-a", prompt_index=index, mode=mode, completed=completed, total=42, attempt=attempt, variant_index=0)
+                )
+        v1_attempts = [
+            ReasoningAttempt(model="model-a", variant_index=1, prompt_index=1, mode="off",
+                             result=self.evidence(status="http_error", http=400, tokens=None, error="V1_ERR")),
+            ReasoningAttempt(model="model-a", variant_index=1, prompt_index=2, mode="off", skip_reason=REJECTION_SKIP_REASON),
+            ReasoningAttempt(model="model-a", variant_index=1, prompt_index=3, mode="off", skip_reason=REJECTION_SKIP_REASON),
+        ]
+        for offset, attempt in enumerate(v1_attempts, 7):
+            win._handle_reasoning_progress(
+                ReasoningProgress(kind="probe_finished", model="model-a", prompt_index=attempt.prompt_index, mode=attempt.mode, completed=offset, total=42,
+                                  attempt=attempt, variant_index=1)
+            )
+        self.assertEqual(win._selected_reasoning_variant, ("model-a", 4))
+        self.assertIs(win._reasoning_list.get_selected_row(), win._reasoning_rows[("model-a", 4)])
+        detail_4 = win._reasoning_detail_label.get_text()
+        self.assertIn("Origin: Exploratory control", detail_4)
+        self.assertIn(f"Off JSON: {variants[4].off_json}", detail_4)
+        self.assertIn(f"On JSON: {variants[4].on_json}", detail_4)
+        self.assertIn("Not run", detail_4)
+        self.assertNotIn("V0_off_1", detail_4)
+        self.assertNotIn("V0_REASON", detail_4)
+        self.assertNotIn("V1_ERR", detail_4)
+        tech_4 = win._reasoning_technical_label.get_text()
+        self.assertIn("Origin: Exploratory control", tech_4)
+        self.assertIn(f"Off JSON: {variants[4].off_json}", tech_4)
+        self.assertIn(f"On JSON: {variants[4].on_json}", tech_4)
+        with self.accessible_calls() as calls:
+            for index in range(1, 4):
+                for mode, tokens in (("off", 0), ("on", 8)):
+                    completed = 9 + (index - 1) * 2 + (1 if mode == "off" else 2)
+                    attempt = ReasoningAttempt(
+                        model="model-a", variant_index=4, prompt_index=index, mode=mode,
+                        result=self.evidence(tokens=tokens, content=f"V4_{mode}_{index}", reasoning="V4_REASON" if tokens else ""),
+                    )
+                    win._handle_reasoning_progress(
+                        ReasoningProgress(kind="probe_finished", model="model-a", prompt_index=index, mode=mode, completed=completed, total=42, attempt=attempt, variant_index=4)
+                    )
+        label_0 = self.accessible_value(calls, win._reasoning_rows[("model-a", 0)], Gtk.AccessibleProperty.LABEL)
+        label_1 = self.accessible_value(calls, win._reasoning_rows[("model-a", 1)], Gtk.AccessibleProperty.LABEL)
+        label_4 = self.accessible_value(calls, win._reasoning_rows[("model-a", 4)], Gtk.AccessibleProperty.LABEL)
+        self.assertIn("Configured control", label_0)
+        self.assertIn("Off acceptance: Accepted", label_0)
+        self.assertIn("Off finding: Reasoning observed despite off", label_0)
+        self.assertIn("Requests sent: 6/6", label_0)
+        self.assertIn("Exploratory control", label_1)
+        self.assertIn(variants[1].off_json, label_1)
+        self.assertIn("Off acceptance: Rejected", label_1)
+        self.assertIn("Off finding: Request rejected", label_1)
+        self.assertIn("Requests sent: 1/6. Checks resolved: 3/6", label_1)
+        self.assertIn("Exploratory control", label_4)
+        self.assertIn(variants[4].off_json, label_4)
+        self.assertIn("Off acceptance: Accepted", label_4)
+        self.assertIn("Off finding: Off observed", label_4)
+        self.assertIn("On finding: Reasoning observed", label_4)
+        self.assertIn("Requests sent: 6/6. Checks resolved: 6/6", label_4)
+        self.assertIn("V4_off_1", win._reasoning_detail_label.get_text())
+        self.assertNotIn("V0_off_1", win._reasoning_detail_label.get_text())
+        win._reasoning_list.select_row(win._reasoning_rows[("model-a", 0)])
+        self.assertIn("V0_off_1", win._reasoning_detail_label.get_text())
+        self.assertNotIn("V4_off_1", win._reasoning_detail_label.get_text())
+
+    def test_dynamic_per_model_variant_counts_in_footer_and_queue(self):
+        win = self.ready_reasoning()
+        win._open_capability("model-b")
+        dialog = win._capability_dialog
+        dialog.source_entry.set_text("Vendor docs")
+        dialog.preset_dropdown.set_selected(dialog.preset_names.index("Advanced JSON"))
+        dialog.off_view.get_buffer().set_text('{"reasoning":{"enabled":false}}')
+        dialog.on_view.get_buffer().set_text('{"reasoning":{"enabled":true,"effort":"max"}}')
+        win._save_capability(dialog)
+        self.assertIn("2 eligible of 2 selected · up to 90 requests", win._start_hint.get_text())
+        win._reasoning_sweep_check.set_active(False)
+        self.assertIn("2 eligible of 2 selected · up to 12 requests", win._start_hint.get_text())
+        win._reasoning_sweep_check.set_active(True)
+        self.assertIn("2 eligible of 2 selected · up to 90 requests", win._start_hint.get_text())
+        self.start_without_worker(win)
+        settings = dict(win._snapshots["reasoning"].settings)
+        self.assertEqual(settings["Requests planned"], 90)
+        self.assertEqual(settings["model-a Control variants"], 7)
+        self.assertEqual(settings["model-b Control variants"], 8)
+        self.assertEqual(len(win._reasoning_rows), 15)
+        completed = 0
+        for variant_index in range(7):
+            for prompt_index in range(1, 4):
+                for mode, tokens in (("off", 0), ("on", 8)):
+                    completed += 1
+                    attempt = ReasoningAttempt(
+                        model="model-a", variant_index=variant_index, prompt_index=prompt_index, mode=mode,
+                        result=self.evidence(tokens=tokens),
+                    )
+                    win._handle_reasoning_progress(
+                        ReasoningProgress(kind="probe_finished", model="model-a", prompt_index=prompt_index, mode=mode, completed=completed, total=90, attempt=attempt, variant_index=variant_index)
+                    )
+        win._handle_reasoning_progress(ReasoningProgress(kind="probe_started", model="model-b", prompt_index=1, mode="off", completed=completed, total=90, variant_index=7))
+        self.assertIn("model-b · variant 8 of 8 · prompt 1 · off", win._reasoning_status.get_text())
+        self.assertEqual(win._waiting_states["reasoning"]["model-b"], "Running variant 8 of 8 · prompt 1 · off")
+        for prompt_index in range(1, 4):
+            for mode, tokens in (("off", 0), ("on", 8)):
+                completed += 1
+                attempt = ReasoningAttempt(
+                    model="model-b", variant_index=0, prompt_index=prompt_index, mode=mode,
+                    result=self.evidence(tokens=tokens),
+                )
+                win._handle_reasoning_progress(
+                    ReasoningProgress(kind="probe_finished", model="model-b", prompt_index=prompt_index, mode=mode, completed=completed, total=90, attempt=attempt, variant_index=0)
+                )
+        win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=48, total=90, reason="stopped"))
+        self.assertEqual(win._waiting_states["reasoning"]["model-a"], "Finished · 42/42 requests sent.")
+        self.assertEqual(win._waiting_states["reasoning"]["model-b"], "Stopped · 6/48 requests sent.")
+        self.assertEqual(win._reasoning_rows[("model-a", 6)].get_child().get_child_at(4, 0).get_text(), "6/6")
+        self.assertEqual(win._reasoning_rows[("model-b", 0)].get_child().get_child_at(4, 0).get_text(), "6/6")
+        self.assertEqual(win._reasoning_rows[("model-b", 7)].get_child().get_child_at(4, 0).get_text(), "0/6")
 
     def test_result_actions_and_shortcuts_select_exact_mode(self):
         win = self.ready_reasoning()
@@ -3958,34 +4255,79 @@ class ReasoningWorkflowTests(UITestCase):
             box.set_active(True)
         return server, win, state
 
-    def assert_loopback_result(self, server, win, protocol, behavior):
+    def assert_loopback_result(self, server, win, protocol, behavior, *, sweep=True):
         expected = {
             "honor": ("Off observed", "Reasoning observed"),
             "ignore-off": ("Reasoning observed despite off", "Reasoning observed"),
             "ignore-on": ("Off observed", "Enabled reasoning not observed"),
             "no-usage": ("Inconclusive", "Inconclusive"),
         }
+        expected_pairs = [
+            ({"reasoning": {"effort": "none"}}, {"reasoning": {"effort": "high"}}),
+        ]
+        if sweep:
+            if protocol == CHAT_COMPLETIONS:
+                expected_pairs.extend((
+                    ({"reasoning_effort": "none"}, {"reasoning_effort": "high"}),
+                    ({"reasoning": {"enabled": False}}, {"reasoning": {"enabled": True}}),
+                    ({"thinking": {"type": "disabled"}}, {"thinking": {"type": "enabled"}}),
+                    ({"enable_thinking": False}, {"enable_thinking": True}),
+                    ({"chat_template_kwargs": {"enable_thinking": False}}, {"chat_template_kwargs": {"enable_thinking": True}}),
+                    ({"chat_template_kwargs": {"thinking": False}}, {"chat_template_kwargs": {"thinking": True}}),
+                ))
+            else:
+                expected_pairs.append(({"reasoning": {"enabled": False}}, {"reasoning": {"enabled": True}}))
+        expected_requests = len(expected_pairs) * len(PROMPTS) * 2
+        dialect_keys = {"reasoning_effort", "reasoning", "thinking", "enable_thinking", "chat_template_kwargs"}
         win._start_button.emit("clicked")
-        self.pump_until(lambda: not win._queue_active and len(win._reasoning_attempts) == 6,
+        self.pump_until(lambda: not win._queue_active and len(win._reasoning_attempts) == expected_requests,
                         f"{protocol} {behavior} reasoning completion")
-        self.assertEqual(len(server.request_log), 6)
+        self.assertEqual(len(server.request_log), expected_requests)
         self.assertEqual({body["model"] for body in server.request_log}, {"mock-fast"})
+        self.assertEqual(
+            win._reasoning_variants["mock-fast"],
+            tuple(
+                ReasoningVariant(
+                    off_json=json.dumps(off_fields, sort_keys=True, separators=(",", ":")),
+                    on_json=json.dumps(on_fields, sort_keys=True, separators=(",", ":")),
+                )
+                for off_fields, on_fields in expected_pairs
+            ),
+        )
         for index, body in enumerate(server.request_log):
-            self.assertEqual(body["reasoning"], {"effort": "none" if index % 2 == 0 else "high"})
+            variant_index, slot = divmod(index, len(PROMPTS) * 2)
+            prompt_index, mode_index = divmod(slot, 2)
+            controls = expected_pairs[variant_index][mode_index]
+            for field, value in controls.items():
+                self.assertEqual(body[field], value)
+            self.assertTrue((dialect_keys - set(controls)).isdisjoint(body))
             self.assertEqual(body["max_completion_tokens" if protocol == CHAT_COMPLETIONS else "max_output_tokens"], 4096)
             self.assertNotIn("max_tokens", body)
             self.assertTrue(body["stream"])
             if protocol == CHAT_COMPLETIONS:
-                self.assertEqual(body["messages"], [{"role": "user", "content": PROMPTS[index // 2]}])
+                self.assertEqual(body["messages"], [{"role": "user", "content": PROMPTS[prompt_index]}])
                 self.assertEqual(body["stream_options"], {"include_usage": True})
             else:
-                self.assertEqual(body["input"], PROMPTS[index // 2])
-        summary = win._reasoning_rows["mock-fast"].summary
-        self.assertEqual((summary.off_status, summary.on_status), expected[behavior])
-        self.assertEqual((summary.attempted, summary.resolved), (6, 6))
+                self.assertEqual(body["input"], PROMPTS[prompt_index])
+        self.assertEqual(list(win._reasoning_rows), [("mock-fast", index) for index in range(len(expected_pairs))])
+        for variant_index, (off_fields, _on_fields) in enumerate(expected_pairs):
+            row = win._reasoning_rows[("mock-fast", variant_index)]
+            summary = row.summary
+            self.assertEqual((summary.off_acceptance, summary.on_acceptance), ("Accepted", "Accepted"))
+            self.assertEqual((summary.off_status, summary.on_status), expected[behavior])
+            self.assertEqual((summary.attempted, summary.resolved), (6, 6))
+            origin = "Configured control" if variant_index == 0 else "Exploratory control"
+            off_json = json.dumps(off_fields, sort_keys=True, separators=(",", ":"))
+            grid = row.get_child()
+            self.assertEqual(grid.get_child_at(0, 0).get_text(), f"mock-fast\n{origin}\n{off_json}")
+            self.assertEqual(grid.get_child_at(1, 0).get_text(), "Accepted")
+            self.assertEqual(grid.get_child_at(4, 0).get_text(), "6/6")
+        self.assertEqual(win._waiting_states["reasoning"]["mock-fast"],
+                         f"Finished · {expected_requests}/{expected_requests} requests sent.")
         self.assertEqual(win._waiting_states["reasoning"]["mock-slow"], "Not run · No advertised off capability")
         self.assertNotIn("test-key", repr(win._snapshots["reasoning"]))
         self.assertNotIn("test-key", repr(win._reasoning_eligibility))
+        self.assertNotIn("test-key", repr(win._reasoning_variants))
         self.assertNotIn("test-key", win._reasoning_detail_label.get_text())
         self.assertNotIn("test-key", win._reasoning_technical_label.get_text())
 
@@ -3998,6 +4340,15 @@ class ReasoningWorkflowTests(UITestCase):
                     self.assertTrue(win._start_button.get_sensitive())
                     self.assert_loopback_result(server, win, protocol, behavior)
                     win.destroy()
+
+    def test_real_loopback_single_control_mode_sends_six_requests(self):
+        server, win, _state = self.loopback_reasoning(CHAT_COMPLETIONS, "honor")
+        self.assertTrue(win._reasoning_sweep_check.get_active())
+        self.assertIn("1 eligible of 2 selected · up to 42 requests", win._start_hint.get_text())
+        win._reasoning_sweep_check.set_active(False)
+        self.assertIn("1 eligible of 2 selected · up to 6 requests", win._start_hint.get_text())
+        self.assert_loopback_result(server, win, CHAT_COMPLETIONS, "honor", sweep=False)
+        win.destroy()
 
     def test_real_loopback_id_only_saved_declaration_reopens_without_metadata(self):
         server, win, state = self.loopback_reasoning(CHAT_COMPLETIONS, "honor", metadata=False)
@@ -4018,6 +4369,7 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertEqual(reopened._model_discovery["mock-fast"].reasoning_claims, ())
         self.assertEqual(reopened._checked_models(), ["mock-fast", "mock-slow"])
         self.assertEqual(dict(reopened._editable_reasoning(["mock-fast"]))["mock-fast"].target.claim_source, "Sourced declaration")
+        self.assertTrue(reopened._reasoning_sweep_check.get_active())
         reopened._open_capability("mock-fast")
         self.assertEqual(reopened._capability_dialog.source_entry.get_text(), "Endpoint documentation supplied by operator")
         reopened._capability_dialog.close()
