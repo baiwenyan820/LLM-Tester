@@ -7,6 +7,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, replace
+from itertools import islice
 from typing import Any
 
 import httpx
@@ -50,6 +51,7 @@ from .reasoning import (
 TEST_OPTIONS = (("fingerprints", "Fingerprint detection"), ("latency", "Speed comparison"),
                 ("reasoning", "Reasoning controls"))
 DASH = "—"
+COMPACT_TABS_CSS = ".compact-tabs button { padding-left: 4px; padding-right: 4px; }"
 AUTH_MESSAGE = (
     "Stopped: the endpoint rejected the API key or its permissions (401 or 403). "
     "Check the key and access for this endpoint in Setup, then try again."
@@ -136,6 +138,7 @@ class ResultSnapshot:
     endpoint: str
     models: tuple[str, ...]
     settings: tuple[tuple[str, str | int | float | bool], ...]
+    started_at: str = ""
 
 
 def _contrast(first: tuple[float, float, float], second: tuple[float, float, float]) -> float:
@@ -165,6 +168,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._key_warning: str | None = None
         self._keys_loaded = False
         self._fetching = False
+        self._fetch_generation: int = 0
         self._queue_active = False
         self._queue_generation = 0
         self._replacement_pending = False
@@ -207,6 +211,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._detection_activity = ""
         self._detection_target = ""
         self._snapshots: dict[str, ResultSnapshot | None] = {mode: None for mode, _ in TEST_OPTIONS}
+        self._report_keys: dict[str, str] = {}
         self._model_discovery: dict[str, DiscoveredModel] = {}
         self._models_scope: tuple[str, str, str] | None = None
         self._reasoning_overrides: tuple[ReasoningOverride, ...] = ()
@@ -254,9 +259,12 @@ class MainWindow(Gtk.ApplicationWindow):
         self._stack = Gtk.Stack()
         self._stack.set_hexpand(True)
         self._stack.set_vexpand(True)
+        self._stack.set_vhomogeneous(False)
+        self._stack.set_hhomogeneous(False)
 
         switcher = Gtk.StackSwitcher()
         switcher.set_stack(self._stack)
+        switcher.add_css_class("compact-tabs")
 
         header = Gtk.HeaderBar()
         header.set_title_widget(switcher)
@@ -338,11 +346,11 @@ class MainWindow(Gtk.ApplicationWindow):
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.append(scroller)
 
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         page.set_margin_top(12)
         page.set_margin_bottom(12)
-        page.set_margin_start(18)
-        page.set_margin_end(18)
+        page.set_margin_start(12)
+        page.set_margin_end(12)
         scroller.set_child(page)
         scroller.get_child().set_scroll_to_focus(True)
         type_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -354,12 +362,6 @@ class MainWindow(Gtk.ApplicationWindow):
         type_label.set_text_with_mnemonic("_Task")
         type_row.append(type_label)
         type_row.append(self._test_type)
-        page.append(type_row)
-        self._mode_hint = self._caption("")
-        page.append(self._mode_hint)
-
-        profile_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        profile_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         profile_label = Gtk.Label(label="Profile", xalign=0)
         self._profile_dropdown = Gtk.DropDown()
         self._profile_dropdown.set_hexpand(True)
@@ -370,20 +372,24 @@ class MainWindow(Gtk.ApplicationWindow):
         self._new_button.connect("clicked", self._on_new)
         self._delete_button = Gtk.Button(label="Delete")
         self._delete_button.connect("clicked", self._on_delete)
-        profile_row.append(profile_label)
-        profile_row.append(self._profile_dropdown)
-        profile_row.append(self._new_button)
-        profile_row.append(self._delete_button)
-        profile_section.append(profile_row)
+        type_row.append(profile_label)
+        type_row.append(self._profile_dropdown)
+        type_row.append(self._new_button)
+        type_row.append(self._delete_button)
+        page.append(type_row)
+        self._mode_hint = self._caption("")
+        page.append(self._mode_hint)
         self._profile_caption = self._caption("")
         self._refresh_profile_caption()
-        profile_section.append(self._profile_caption)
-        page.append(profile_section)
 
         connection_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        connection_section.append(self._section_label("Connection"))
-        self._connection_summary = self._caption("")
-        connection_section.append(self._connection_summary)
+        connection_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        connection_header.set_hexpand(True)
+        connection_header.append(self._section_label("Connection"))
+        self._connection_summary = Gtk.Label(xalign=0, hexpand=True)
+        self._connection_summary.set_ellipsize(Pango.EllipsizeMode.END)
+        self._connection_summary.set_width_chars(1)
+        connection_header.append(self._connection_summary)
         connection_grid = Gtk.Grid(column_spacing=12, row_spacing=6)
         connection_grid.set_hexpand(True)
 
@@ -447,12 +453,16 @@ class MainWindow(Gtk.ApplicationWindow):
         self._connection_status = Gtk.Label(xalign=0)
         self._connection_status.set_wrap(True)
         self._connection_status.set_visible(False)
-        connection_section.append(self._connection_status)
-        self._connection_expander = Gtk.Expander(label="Edit connection")
-        self._connection_expander.set_expanded(True)
-        self._connection_expander.set_child(connection_grid)
+        self._connection_expander = Gtk.Expander()
+        self._connection_expander.set_label_widget(connection_header)
+        self._connection_expander.update_property([Gtk.AccessibleProperty.LABEL], ["Connection"])
+        connection_form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        connection_form.append(connection_grid)
+        connection_form.append(self._profile_caption)
+        self._connection_expander.set_child(connection_form)
         self._connection_expander.connect("notify::expanded", self._on_connection_expanded)
         connection_section.append(self._connection_expander)
+        connection_section.append(self._connection_status)
         for entry in (self._name_entry, self._base_entry, self._key_entry):
             entry.connect("changed", self._on_connection_field_changed)
         page.append(connection_section)
@@ -463,8 +473,12 @@ class MainWindow(Gtk.ApplicationWindow):
         models_heading.set_hexpand(True)
         self._fetch_button = Gtk.Button(label="Fetch models")
         self._fetch_button.connect("clicked", self._on_fetch)
+        self._cancel_fetch_button = Gtk.Button(label="Cancel fetch")
+        self._cancel_fetch_button.set_visible(False)
+        self._cancel_fetch_button.connect("clicked", self._cancel_fetch)
         models_header.append(models_heading)
         models_header.append(self._fetch_button)
+        models_header.append(self._cancel_fetch_button)
         models_section.append(models_header)
 
         self._models_status = Gtk.Label(xalign=0)
@@ -479,7 +493,9 @@ class MainWindow(Gtk.ApplicationWindow):
 
         models_scroll = Gtk.ScrolledWindow()
         models_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        models_scroll.set_min_content_height(160)
+        models_scroll.set_min_content_height(96)
+        models_scroll.set_max_content_height(120)
+        models_scroll.set_propagate_natural_height(True)
         models_scroll.set_has_frame(True)
         self._models_list = Gtk.ListBox()
         self._models_list.set_selection_mode(Gtk.SelectionMode.NONE)
@@ -509,7 +525,6 @@ class MainWindow(Gtk.ApplicationWindow):
         models_actions.append(self._models_count)
         models_section.append(models_actions)
         self._models_section = models_section
-        page.append(models_section)
 
         test_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         test_section.append(self._section_label("Test settings"))
@@ -524,7 +539,7 @@ class MainWindow(Gtk.ApplicationWindow):
         prompt_label.set_text_with_mnemonic("Pr_ompt")
         prompt_scroll = Gtk.ScrolledWindow()
         prompt_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        prompt_scroll.set_min_content_height(96)
+        prompt_scroll.set_min_content_height(64)
         prompt_scroll.set_has_frame(True)
         prompt_scroll.set_child(self._prompt_view)
         self._prompt_view.get_buffer().set_text(
@@ -610,11 +625,12 @@ class MainWindow(Gtk.ApplicationWindow):
         self._reasoning_timeout_spin = Gtk.SpinButton.new_with_range(5, 600, 1)
         self._reasoning_timeout_spin.set_value(120)
         for index, (title, widget) in enumerate((
-            ("Max output tokens", self._reasoning_max_tokens_spin),
-            ("Response timeout (s)", self._reasoning_timeout_spin),
+            ("Ma_x output tokens", self._reasoning_max_tokens_spin),
+            ("Response timeo_ut (s)", self._reasoning_timeout_spin),
         )):
             label = Gtk.Label(label=title, xalign=0)
             label.set_mnemonic_widget(widget)
+            label.set_text_with_mnemonic(title)
             limits.attach(label, 0, index, 1, 1)
             limits.attach(widget, 1, index, 1, 1)
             widget.connect("value-changed", lambda *_: self._schedule_config_save())
@@ -634,6 +650,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._test_stack.add_named(reasoning, "reasoning")
         test_section.append(self._test_stack)
         page.append(test_section)
+        page.append(models_section)
 
         action_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         # Keep Start and its scope visible even when the setup list needs to scroll.
@@ -699,8 +716,9 @@ class MainWindow(Gtk.ApplicationWindow):
                 reason = _reasoning_eligibility_text(values[row.model_name].reason)
                 row.reasoning_annotation.set_text(reason)
                 row.update_property([Gtk.AccessibleProperty.LABEL], [f"{row.model_name}: {reason}"])
+                row.capability_button.set_label("Fix controls…" if values[row.model_name].target is None else "Controls…")
                 checkbox.update_property([Gtk.AccessibleProperty.DESCRIPTION], [reason])
-                row.capability_button.update_property([Gtk.AccessibleProperty.LABEL], [f"Edit reasoning controls for {row.model_name}"])
+                row.capability_button.update_property([Gtk.AccessibleProperty.LABEL], [f"{row.capability_button.get_label()} for {row.model_name}"])
             else:
                 row.update_property([Gtk.AccessibleProperty.LABEL], [row.model_name])
                 checkbox.update_property([Gtk.AccessibleProperty.DESCRIPTION], [row.model_name])
@@ -721,7 +739,7 @@ class MainWindow(Gtk.ApplicationWindow):
         dialog.add_css_class(self._window_css_class)
         dialog.set_transient_for(self)
         dialog.set_modal(True)
-        dialog.set_default_size(640, 620)
+        dialog.set_default_size(640, 560)
         dialog.scope = self._discovery_scope()
         dialog.model_id = model
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -735,7 +753,6 @@ class MainWindow(Gtk.ApplicationWindow):
         outer.append(scroll)
         dialog.set_child(outer)
         safe = lambda value: value.replace(self._effective_key(), "[redacted]") if self._effective_key() else value
-        fields.append(self._caption(safe(_safe_endpoint(self._base_entry.get_text())) + " · " + self._protocol_label()))
         discovery = self._model_discovery[model]
         profile_id, scope, protocol = dialog.scope
         matching = [item for item in self._reasoning_overrides
@@ -744,36 +761,6 @@ class MainWindow(Gtk.ApplicationWindow):
             endpoint_scope=scope, protocol=protocol, model=model)
         eligibility = dict(self._editable_reasoning([model]))[model]
         target = eligibility.target
-        fields.append(self._section_label("What the catalog knows"))
-        dialog.eligibility_label = self._caption("")
-        dialog.eligibility_label.set_wrap(True)
-        dialog.eligibility_label.set_text(safe(_reasoning_eligibility_text(eligibility.reason)))
-        fields.append(dialog.eligibility_label)
-        if target is not None:
-            catalog = (f"Catalog revision: {target.catalog_revision}\n"
-                       f"Matched ID: {target.canonical_id or 'No exact match'}\n"
-                       f"Support: {target.support}\n"
-                       f"Starting control: {target.control_origin}")
-            if target.conditions:
-                catalog += f"\nConditions: {target.conditions}"
-            if target.sources:
-                catalog += "\nSources:\n" + "\n".join(f"{url} (retrieved {revision})" for url, revision in target.sources)
-            dialog.catalog_label = self._caption("")
-            dialog.catalog_label.set_wrap(True)
-            dialog.catalog_label.set_text(safe(catalog))
-            fields.append(dialog.catalog_label)
-        fields.append(self._caption("Catalog support is advisory, not a test result. Unknown or reasoning-only models "
-                                    "can still receive an exploratory check. Endpoint availability is separate."))
-        fields.append(self._section_label("Endpoint metadata (advisory)"))
-        metadata = self._reading_label("Read-only endpoint capability metadata")
-        metadata.set_text(safe("\n".join(discovery.reasoning_claims) or "No endpoint metadata about reasoning controls"))
-        dialog.metadata_expander = Gtk.Expander(label="Exact endpoint metadata")
-        dialog.metadata_expander.set_child(metadata)
-        fields.append(dialog.metadata_expander)
-        if target is not None and target.metadata_disagreement:
-            disagreement = self._caption("Support disagreement: " + target.metadata_disagreement)
-            disagreement.set_wrap(True)
-            fields.append(disagreement)
         if isinstance(saved, ReasoningEligibility):
             fields.append(self._caption(safe("This exact scope has duplicate saved controls and blocks testing. "
                                              "Reset to automatic, then save one control pair.")))
@@ -783,7 +770,7 @@ class MainWindow(Gtk.ApplicationWindow):
         presets = reasoning_presets(protocol)
         dialog.preset_names = presets
         dialog.preset_dropdown = Gtk.DropDown(model=Gtk.StringList.new(list(presets)))
-        preset_label = Gtk.Label(label="Control preset", xalign=0)
+        preset_label = Gtk.Label(label="Control _preset", use_underline=True, xalign=0)
         preset_label.set_mnemonic_widget(dialog.preset_dropdown)
         dialog.preset_dropdown.update_property([Gtk.AccessibleProperty.LABEL], ["Control preset"])
         fields.append(preset_label)
@@ -793,7 +780,7 @@ class MainWindow(Gtk.ApplicationWindow):
         efforts = POSITIVE_EFFORTS
         dialog.efforts = efforts
         dialog.effort_dropdown = Gtk.DropDown(model=Gtk.StringList.new(list(efforts)))
-        dialog.effort_label = Gtk.Label(label="On reasoning effort (positive only)", xalign=0)
+        dialog.effort_label = Gtk.Label(label="On reasoning _effort (positive only)", use_underline=True, xalign=0)
         dialog.effort_label.set_mnemonic_widget(dialog.effort_dropdown)
         dialog.effort_dropdown.update_property([Gtk.AccessibleProperty.LABEL], ["On reasoning effort (positive only)"])
         fields.append(dialog.effort_label)
@@ -803,9 +790,12 @@ class MainWindow(Gtk.ApplicationWindow):
         dialog.controls_expander = Gtk.Expander(label="Exact request controls (JSON)")
         controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         dialog.controls_expander.set_child(controls)
+        controls.append(self._caption("Each editor needs one JSON object with a supported reasoning or thinking control. "
+                                     "Off must disable it; on must enable it or use positive effort. Do not include API keys."))
         fields.append(dialog.controls_expander)
-        for label, view in (("Exact off JSON", dialog.off_view), ("Exact on JSON", dialog.on_view)):
-            view_label = Gtk.Label(label=label, xalign=0)
+        for label, mnemonic, view in (("Exact off JSON", "Exact o_ff JSON", dialog.off_view),
+                                      ("Exact on JSON", "Exact o_n JSON", dialog.on_view)):
+            view_label = Gtk.Label(label=mnemonic, use_underline=True, xalign=0)
             view_label.set_mnemonic_widget(view)
             view.update_property([Gtk.AccessibleProperty.LABEL], [label])
             controls.append(view_label)
@@ -844,6 +834,8 @@ class MainWindow(Gtk.ApplicationWindow):
             dialog.controls_expander.set_expanded(advanced)
             dialog.effort_dropdown.set_visible(uses_effort)
             dialog.effort_label.set_visible(uses_effort)
+            if advanced and generate:
+                dialog.off_view.grab_focus()
             if generate and not advanced:
                 effort = efforts[dialog.effort_dropdown.get_selected()] if efforts else "high"
                 off_value, on_value = reasoning_preset_controls(name, protocol=protocol, effort=effort)
@@ -852,11 +844,62 @@ class MainWindow(Gtk.ApplicationWindow):
         dialog.preset_dropdown.connect("notify::selected", update_preset)
         dialog.effort_dropdown.connect("notify::selected", update_preset)
         update_preset(generate=False)
+        dialog.catalog_expander = Gtk.Expander(label="Catalog and endpoint details (advisory)")
+        advisory = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        dialog.catalog_expander.set_child(advisory)
+        fields.append(dialog.catalog_expander)
+        advisory.append(self._caption(safe(_safe_endpoint(self._base_entry.get_text())) + " · " + self._protocol_label()))
+        advisory.append(self._section_label("What the catalog knows"))
+        dialog.eligibility_label = self._caption("")
+        dialog.eligibility_label.set_wrap(True)
+        dialog.eligibility_label.set_text(safe(_reasoning_eligibility_text(eligibility.reason)))
+        advisory.append(dialog.eligibility_label)
+        if target is not None:
+            support = {"off_capable": "Off can be requested", "reasoning_only": "Reasoning cannot be disabled",
+                       "unknown": "Support is unknown"}.get(target.support, target.support)
+            origin = {"catalog": "Documented catalog pair", "metadata": "Endpoint-advertised pair",
+                      "generic": "Exploratory protocol-valid pair", "override": "Saved control override"}.get(target.control_origin, target.control_origin)
+            catalog = (f"Catalog revision: {target.catalog_revision}\n"
+                       f"Matched ID: {target.canonical_id or 'No exact match'}\n"
+                       f"Support: {support} ({target.support})\n"
+                       f"Starting control: {origin} ({target.control_origin})")
+            if target.conditions:
+                catalog += f"\nConditions: {target.conditions}"
+            if target.sources:
+                catalog += "\nSources:\n" + "\n".join(f"{_safe_endpoint(url)} (retrieved {revision})" for url, revision in target.sources)
+            dialog.catalog_label = self._caption("")
+            dialog.catalog_label.set_wrap(True)
+            dialog.catalog_label.set_text(safe(catalog))
+            advisory.append(dialog.catalog_label)
+            dialog.source_links = []
+            for index, (url, revision) in enumerate(target.sources, 1):
+                uri = safe(_safe_endpoint(url))
+                host = urllib.parse.urlsplit(uri).netloc
+                link = Gtk.LinkButton.new_with_label(uri, safe(f"Provider source {index} · {host} (retrieved {revision})"))
+                link.set_halign(Gtk.Align.START)
+                link.get_child().set_wrap(True)
+                link.get_child().set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                link.set_tooltip_text(uri)
+                advisory.append(link)
+                dialog.source_links.append(link)
+        advisory.append(self._caption("Catalog support is advisory, not a test result. Unknown or reasoning-only models "
+                                     "can still receive an exploratory check. Endpoint availability is separate."))
+        advisory.append(self._section_label("Endpoint metadata (advisory)"))
+        metadata = self._reading_label("Read-only endpoint capability metadata")
+        metadata.set_text(safe("\n".join(discovery.reasoning_claims) or "No endpoint metadata about reasoning controls"))
+        dialog.metadata_expander = Gtk.Expander(label="Exact endpoint metadata")
+        dialog.metadata_expander.set_child(metadata)
+        advisory.append(dialog.metadata_expander)
+        if target is not None and target.metadata_disagreement:
+            disagreement = self._caption("Support disagreement: " + target.metadata_disagreement)
+            disagreement.set_wrap(True)
+            advisory.append(disagreement)
         dialog.error_label = self._caption("")
         dialog.error_label.set_focusable(True)
         outer.append(dialog.error_label)
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        cancel = Gtk.Button(label="Cancel")
+        footer.set_halign(Gtk.Align.END)
+        cancel = dialog.cancel_button = Gtk.Button(label="Cancel")
         dialog.remove_button = Gtk.Button(label="Reset to automatic")
         dialog.save_button = Gtk.Button(label="Save")
         dialog.save_button.add_css_class("suggested-action")
@@ -878,6 +921,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._capability_dialog = dialog
         self._update_reasoning_models()
         dialog.present()
+        cancel.grab_focus()
 
     def _save_capability(self, dialog: Gtk.Window, *, remove: bool = False) -> None:
         if self._capability_dialog is not dialog:
@@ -950,6 +994,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._reasoning_finding_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self._reasoning_finding_heading = self._section_label("")
         self._reasoning_finding_heading.set_wrap(True)
+        self._reasoning_finding_heading.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self._reasoning_finding_heading.set_selectable(True)
         self._reasoning_control_heading = self._caption("")
         self._reasoning_interpretation = self._caption("")
@@ -958,7 +1003,6 @@ class MainWindow(Gtk.ApplicationWindow):
         for widget in (self._reasoning_finding_heading, self._reasoning_control_heading, self._reasoning_interpretation):
             self._reasoning_finding_box.append(widget)
         self._reasoning_finding_box.set_visible(False)
-        page.append(self._reasoning_finding_box)
         self._result_context(page, "reasoning")
         self._reasoning_content_stack, self._reasoning_setup_button, self._reasoning_waiting = self._result_empty_state(
             page, "reasoning", "No reasoning results yet",
@@ -967,10 +1011,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self._result_contents["reasoning"] = content
         self._reasoning_content_stack.add_named(content, "content")
         header = Gtk.Grid(column_spacing=8)
-        for index, title in enumerate(("Model / configured control", "Off acceptance", "Off finding", "On finding", "Exploratory controls")):
+        for index, title in enumerate(("Model / configured control", "Off acceptance", "Off finding", "On acceptance", "On finding", "Exploratory controls")):
             label = self._caption(title)
-            label.set_width_chars((28, 12, 20, 20, 26)[index])
-            label.set_max_width_chars((28, 12, 20, 20, 26)[index])
+            label.set_width_chars((28, 12, 20, 12, 20, 26)[index])
+            label.set_max_width_chars((28, 12, 20, 12, 20, 26)[index])
             label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             label.set_tooltip_text(acceptance_explanation)
             label.set_hexpand(index == 0)
@@ -982,13 +1026,14 @@ class MainWindow(Gtk.ApplicationWindow):
         results_scroll = Gtk.ScrolledWindow(vexpand=True)
         results_scroll.set_child(self._reasoning_list)
         reading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        reading.append(self._reasoning_finding_box)
         self._reasoning_variants_expander = Gtk.Expander(label="Compare control variants (0)")
         comparison = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         variant_header = Gtk.Grid(column_spacing=8)
-        for index, title in enumerate(("Control", "Off acceptance", "Off finding", "On finding", "Requests sent")):
+        for index, title in enumerate(("Control", "Off acceptance", "Off finding", "On acceptance", "On finding", "Requests sent")):
             label = self._caption(title)
-            label.set_width_chars((28, 12, 20, 20, 9)[index])
-            label.set_max_width_chars((28, 12, 20, 20, 9)[index])
+            label.set_width_chars((28, 12, 20, 12, 20, 9)[index])
+            label.set_max_width_chars((28, 12, 20, 12, 20, 9)[index])
             label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             label.set_hexpand(index == 0)
             variant_header.attach(label, index, 0, 1, 1)
@@ -997,9 +1042,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self._reasoning_variant_list.update_property([Gtk.AccessibleProperty.LABEL], ["Control variants for selected model"])
         self._reasoning_variant_list.connect("row-selected", self._on_reasoning_variant_selected)
         variant_scroll = Gtk.ScrolledWindow()
-        variant_scroll.set_min_content_height(120)
+        variant_scroll.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
         variant_scroll.set_propagate_natural_height(True)
-        variant_scroll.set_max_content_height(240)
         variant_scroll.set_child(self._reasoning_variant_list)
         variant_adjustment = Gtk.Adjustment()
         variant_scroll.set_hadjustment(variant_adjustment)
@@ -1020,12 +1064,12 @@ class MainWindow(Gtk.ApplicationWindow):
         reading.append(self._reasoning_technical)
         self._reasoning_reading_scroll = Gtk.ScrolledWindow(vexpand=True)
         self._reasoning_reading_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self._reasoning_reading_scroll.set_min_content_height(120)
-        self._reasoning_reading_scroll.set_has_frame(True)
+        self._reasoning_reading_scroll.set_min_content_height(64)
+        self._reasoning_reading_scroll.set_has_frame(False)
         self._reasoning_reading_scroll.set_child(reading)
         self._result_panes("reasoning", content, header, results_scroll, self._reasoning_reading_scroll, None)
         self._reasoning_content_stack.set_visible_child_name("empty")
-        self._stack.add_titled(page, "reasoning", "Reasoning results")
+        self._stack.add_titled(page, "reasoning", "Reasoning · empty")
 
     def _redact_reasoning(self, text: str) -> str:
         return text.replace(self._reasoning_key, "[redacted]") if self._reasoning_key else text
@@ -1112,7 +1156,8 @@ class MainWindow(Gtk.ApplicationWindow):
     def _set_reasoning_progress(self, completed: int, total: int) -> None:
         sent = sum(attempt.result is not None for attempt in self._reasoning_attempts)
         skipped = sum(bool(attempt.skip_reason) for attempt in self._reasoning_attempts)
-        text = f"{completed} of {total} checks resolved · {sent} requests sent · {skipped} skipped"
+        text = (f"{completed} of {_count_text(total, 'check')} resolved · "
+                f"{_count_text(sent, 'request')} sent · {_count_text(skipped, 'check')} skipped")
         self._reasoning_progress.set_fraction(completed / total if total else 0)
         self._reasoning_progress.set_text(text)
         self._reasoning_progress_count.set_text(text)
@@ -1178,8 +1223,9 @@ class MainWindow(Gtk.ApplicationWindow):
             exploratory = len(pairs) - 1
             sent = sum(attempt.result is not None for attempt in self._reasoning_attempts
                        if attempt.model == model and attempt.variant_index > 0)
-            scope = f"{exploratory} exploratory controls planned · {sent} sent requests" if exploratory else "Single control only"
-            row = self._reasoning_summary_row(summary, f"{model}\nConfigured control", scope)
+            scope = (f"{_count_text(exploratory, 'exploratory control')} planned · {_count_text(sent, 'request')} sent"
+                     if exploratory else "Single control only")
+            row = self._reasoning_summary_row(summary, f"{model}\n{self._reasoning_variant_name(pairs[0], 0)}", scope, model_row=True)
             self._reasoning_model_rows[model] = row
             self._reasoning_list.append(row)
         self._selected_reasoning_variant = selected if selected in self._reasoning_summaries else None
@@ -1196,21 +1242,47 @@ class MainWindow(Gtk.ApplicationWindow):
         self._show_result_state("reasoning", bool(self._reasoning_model_rows), self._queue_active)
         self._fit_result_panes("reasoning")
 
-    def _reasoning_summary_row(self, summary: ReasoningSummary, title: str, scope: str) -> Gtk.ListBoxRow:
+    def _reasoning_variant_name(self, pair: ReasoningVariant, index: int) -> str:
+        labels = {"reasoning_effort": "Reasoning effort", "reasoning.effort": "Reasoning effort",
+                  "reasoning.enabled": "Reasoning enabled", "thinking.type": "Thinking type",
+                  "enable_thinking": "Thinking enabled", "chat_template_kwargs.enable_thinking": "Template thinking enabled",
+                  "chat_template_kwargs.thinking": "Template thinking"}
+        def fields(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+            result = {}
+            for name, item in value.items():
+                path = prefix + name
+                if isinstance(item, dict):
+                    result.update(fields(item, path + "."))
+                else:
+                    result[path] = item
+            return result
+        origin = "Configured control" if index == 0 else f"Exploratory control {index}"
+        try:
+            off, on = fields(json.loads(pair.off_json)), fields(json.loads(pair.on_json))
+        except json.JSONDecodeError:
+            return self._redact_reasoning(f"{origin} · Redacted request controls (exact values in Technical details)")
+        paths = tuple(dict.fromkeys((*off, *on)))
+        controls = "; ".join(f"{labels.get(path, 'Request control')} ({path}): "
+                             f"off {json.dumps(off[path], ensure_ascii=False) if path in off else 'not set'} → "
+                             f"on {json.dumps(on[path], ensure_ascii=False) if path in on else 'not set'}" for path in paths)
+        return self._redact_reasoning(f"{origin} · {controls}")
+
+    def _reasoning_summary_row(self, summary: ReasoningSummary, title: str, scope: str, *, model_row: bool = False) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow()
         row.model_name, row.variant_index, row.summary = summary.model, summary.variant_index, summary
         grid = Gtk.Grid(column_spacing=8)
-        for column, value in enumerate((title, summary.off_acceptance, summary.off_status, summary.on_status, scope)):
+        widths = (28, 12, 20, 12, 20, 26 if model_row else 9)
+        for column, value in enumerate((title, summary.off_acceptance, summary.off_status, summary.on_acceptance, summary.on_status, scope)):
             label = self._caption(value)
             label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-            label.set_selectable(True)
-            label.set_width_chars((28, 12, 20, 20, 26 if "\n" in title else 9)[column])
-            label.set_max_width_chars((28, 12, 20, 20, 26 if "\n" in title else 9)[column])
+            label.set_selectable(False)
+            label.set_width_chars(widths[column])
+            label.set_max_width_chars(widths[column])
             label.set_hexpand(column == 0)
             label.set_tooltip_text(value)
             grid.attach(label, column, 0, 1, 1)
         row.set_child(grid)
-        origin = "Configured control" if summary.variant_index == 0 else f"Exploratory control {summary.variant_index}"
+        origin = self._reasoning_variant_name(self._reasoning_variants[summary.model][summary.variant_index], summary.variant_index)
         row.update_property([Gtk.AccessibleProperty.LABEL],
             [f"{summary.model}: {origin}. Off acceptance: {summary.off_acceptance}. On acceptance: {summary.on_acceptance}. "
              f"Off finding: {summary.off_status}. On finding: {summary.on_status}. Requests sent: {summary.attempted}/6. "
@@ -1233,12 +1305,12 @@ class MainWindow(Gtk.ApplicationWindow):
         self._reasoning_rows = {}
         for index in range(len(self._reasoning_variants[model])):
             summary = self._reasoning_summaries[(model, index)]
-            origin = "Configured control" if index == 0 else f"Exploratory control {index}"
-            variant_row = self._reasoning_summary_row(summary, origin, f"{summary.attempted}/6")
+            name = self._reasoning_variant_name(self._reasoning_variants[model][index], index)
+            variant_row = self._reasoning_summary_row(summary, name, f"{summary.attempted}/6")
             self._reasoning_variant_list.append(variant_row)
             self._reasoning_rows[(model, index)] = variant_row
         count = len(self._reasoning_variants[model])
-        self._reasoning_variants_expander.set_label(f"Compare control variants ({count})")
+        self._reasoning_variants_expander.set_label(f"Compare {_count_text(count, 'control variant')}")
         self._reasoning_variants_expander.set_visible(count > 1)
         selected = self._reasoning_rows.get(self._selected_reasoning_variant, self._reasoning_rows[(model, 0)])
         self._reasoning_variant_list.select_row(selected)
@@ -1253,7 +1325,7 @@ class MainWindow(Gtk.ApplicationWindow):
         pair = self._reasoning_variants[model][variant_index]
         origin = "Configured control" if variant_index == 0 else f"Exploratory control {variant_index}"
         self._reasoning_finding_heading.set_text(model)
-        self._reasoning_control_heading.set_text(origin)
+        self._reasoning_control_heading.set_text(self._reasoning_variant_name(pair, variant_index))
         self._reasoning_interpretation.set_text(self._redact_reasoning(
             f"Off: {_reasoning_finding_text(summary.off_status, 'off')}\n"
             f"On: {_reasoning_finding_text(summary.on_status, 'on')}\n"
@@ -1381,8 +1453,12 @@ class MainWindow(Gtk.ApplicationWindow):
         results_scroll.set_child(self._results_list)
 
         self._detail_label = self._reading_label("Speed comparison details")
+        self._detail_label.remove_css_class("monospace")
         self._speed_technical_label = self._reading_label("Speed comparison technical details")
         reading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._speed_interpretation = self._caption("")
+        self._speed_interpretation.set_focusable(True)
+        reading.append(self._speed_interpretation)
         reading.append(self._detail_label)
         self._speed_technical = Gtk.Expander(label="Technical details")
         self._speed_technical.set_child(self._speed_technical_label)
@@ -1390,14 +1466,13 @@ class MainWindow(Gtk.ApplicationWindow):
         self._speed_reading_scroll = Gtk.ScrolledWindow()
         self._speed_reading_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self._speed_reading_scroll.set_vexpand(True)
-        self._speed_reading_scroll.set_min_content_height(120)
-        self._speed_reading_scroll.set_has_frame(True)
+        self._speed_reading_scroll.set_min_content_height(64)
+        self._speed_reading_scroll.set_has_frame(False)
         self._speed_reading_scroll.set_child(reading)
 
-        self._speed_interpretation = self._caption("")
-        self._result_panes("latency", content, header_grid, results_scroll, self._speed_reading_scroll, self._speed_interpretation)
+        self._result_panes("latency", content, header_grid, results_scroll, self._speed_reading_scroll, None)
         self._results_content_stack.set_visible_child_name("empty")
-        self._stack.add_titled(page, "results", "Speed results")
+        self._stack.add_titled(page, "results", "Speed · empty")
 
     def _on_test_type_selected(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
         mode = self._test_type_value()
@@ -1419,6 +1494,8 @@ class MainWindow(Gtk.ApplicationWindow):
         }[mode])
         self._key_entry.set_property("placeholder-text",
             "Required for fingerprint detection" if mode == "fingerprints" else "Optional for local servers")
+        self._show_key_status()
+        self._sync_connection_readiness()
         self._update_controls()
     def _build_fingerprints_page(self) -> None:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -1443,6 +1520,7 @@ class MainWindow(Gtk.ApplicationWindow):
         page.append(self._fp_status)
         self._fp_finding_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self._fp_finding_heading = self._section_label("")
+        self._fp_finding_heading.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self._fp_finding_probability = self._caption("")
         self._fp_interpretation = self._caption("")
         self._fp_interpretation.set_focusable(True)
@@ -1458,7 +1536,6 @@ class MainWindow(Gtk.ApplicationWindow):
             "the models in that library, not among all possible models."))
         self._fp_finding_box.append(self._fp_calibration_expander)
         self._fp_finding_box.set_visible(False)
-        page.append(self._fp_finding_box)
         self._result_context(page, "fingerprints")
         self._fp_content_stack, self._fp_setup_button, self._fp_waiting = self._result_empty_state(
             page, "fingerprints", "No fingerprint results yet",
@@ -1507,28 +1584,24 @@ class MainWindow(Gtk.ApplicationWindow):
         detail.set_right_margin(8)
         self._fp_detail_buffer = detail.get_buffer()
         detail.update_property([Gtk.AccessibleProperty.LABEL], ["Fingerprint detection details"])
-        detail_scroll = Gtk.ScrolledWindow()
+        detail_scroll = Gtk.ScrolledWindow(vexpand=True)
         detail_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        detail_scroll.set_propagate_natural_height(True)
-        detail_scroll.set_max_content_height(320)
+        detail_scroll.set_min_content_height(64)
+        detail_scroll.set_has_frame(False)
         evidence = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        evidence.append(self._fp_finding_box)
         self._fp_failures = self._caption("")
         self._fp_failures.set_focusable(True)
         self._fp_failures.set_visible(False)
         evidence.append(self._fp_failures)
         self._fp_technical = Gtk.Expander(label="Technical details")
-        raw_scroll = Gtk.ScrolledWindow()
-        raw_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        raw_scroll.set_propagate_natural_height(True)
-        raw_scroll.set_max_content_height(180)
-        raw_scroll.set_child(detail)
-        self._fp_technical.set_child(raw_scroll)
+        self._fp_technical.set_child(detail)
         self._fp_technical.connect("notify::expanded", lambda *_: self._fit_result_panes("fingerprints"))
         evidence.append(self._fp_technical)
         detail_scroll.set_child(evidence)
         self._result_panes("fingerprints", content, header, results_scroll, detail_scroll, None)
         self._fp_content_stack.set_visible_child_name("empty")
-        self._stack.add_titled(page, "fingerprints", "Fingerprint results")
+        self._stack.add_titled(page, "fingerprints", "Fingerprint · empty")
 
     def _result_empty_state(
         self, page: Gtk.Box, mode: str, title: str, body: str, action: str
@@ -1739,6 +1812,9 @@ class MainWindow(Gtk.ApplicationWindow):
         else:
             explanation.set_text("Open Queue history to review each model, or return to Setup to try again.")
         stack.set_visible_child_name("content" if has_results else "waiting" if active or has_queue else "empty")
+        title = {"latency": "Speed", "fingerprints": "Fingerprint", "reasoning": "Reasoning"}[mode]
+        state = "running" if active else "populated" if has_results else "empty"
+        self._stack.get_page(stack.get_parent()).set_title(f"{title} · {state}")
 
     def _result_context(self, page: Gtk.Box, mode: str) -> None:
         summary = self._caption("")
@@ -1771,11 +1847,18 @@ class MainWindow(Gtk.ApplicationWindow):
             actions.append(button)
             buttons.append(button)
         page.append(actions)
+        copy = Gtk.Button(label="Copy results")
+        copy.set_tooltip_text("Copy original settings and evidence; excludes prompts, generated text, metadata, and credentials.")
+        copy.connect("clicked", lambda *_: self._copy_result_report(mode))
+        actions.append(copy)
+        buttons.append(copy)
         self._result_actions[mode] = tuple(buttons)
 
     def _capture_snapshot(self, mode: str, endpoint: str, models: list[str], settings: tuple[tuple[str, str | int | float | bool], ...]) -> None:
         profile = self._current_profile
-        snapshot = ResultSnapshot(profile.name if profile else "", _safe_endpoint(endpoint), tuple(models), settings)
+        snapshot = ResultSnapshot(profile.name if profile else "", _safe_endpoint(endpoint), tuple(models), settings,
+                                  time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        self._report_keys[mode] = self._effective_key()
         self._snapshots[mode] = snapshot
         protocol = next((str(value) for name, value in settings if name == "Protocol"), "")
         summary, disclosure, detail = self._provenance[mode]
@@ -1787,6 +1870,91 @@ class MainWindow(Gtk.ApplicationWindow):
         summary.set_visible(True)
         disclosure.set_visible(True)
         disclosure.set_expanded(False)
+
+    def _result_report(self, mode: str) -> str:
+        snapshot = self._snapshots[mode]
+        if snapshot is None:
+            return ""
+        lines = [f"LLM Model Tester — {dict(TEST_OPTIONS)[mode]}", f"Session started: {snapshot.started_at or DASH}",
+                 f"Profile: {snapshot.profile_name}", f"Endpoint: {_safe_endpoint(snapshot.endpoint)}",
+                 "Models: " + ", ".join(snapshot.models), "", "Original test settings"]
+        allowed = {"Protocol", "Runs per model", "Max tokens", "Stall timeout (s)", "Max duration (s)",
+                   "Request token usage", "Rounds requested", "Per-response timeout (s)", "Samples per round",
+                   "Parallel responses", "Update check", "Max output tokens", "Response timeout (s)",
+                   "Parameter sweep", "Requests planned"}
+        for name, value in snapshot.settings:
+            if name in allowed:
+                lines.append(f"{name}: {value}")
+        settings = dict(snapshot.settings)
+        if "Prompt" in settings:
+            lines.append("Prompt: one shared prompt (text excluded)")
+        if "Prompt suite" in settings:
+            lines.append(f"Prompt suite: {settings['Prompt suite']} · three fixed prompts (text excluded)")
+        lines.extend(("", "Per-model evidence"))
+        outcomes = self._waiting_states[mode]
+        if mode == "latency":
+            for summary in summarize(self._records, list(snapshot.models)):
+                lines.extend((summary.model, f"Successful runs: {summary.ok}/{summary.attempted}",
+                    f"Median first text: {_format_ms(summary.ttft_ms)} ms · Total: {_format_seconds(summary.total_ms)} s · Tokens/s: {_format_tps(summary.tps)}",
+                    f"Median first byte: {_format_ms(summary.first_byte_ms)} ms · Stream-gap p95: {_format_ms(summary.gap_p95_ms)} ms · Completion tokens: {_format_tokens(summary.tokens)}"))
+                for record in self._records:
+                    if record.model != summary.model:
+                        continue
+                    result = record.result
+                    lines.append(f"Run {record.run_index}: {result.status} · HTTP {result.http_status if result.http_status is not None else DASH} · First text: {_format_ms(result.ttft_ms)} ms · Total: {_format_seconds(result.total_ms)} s · Tokens/s: {_format_tps(result.tps)}")
+                lines.append("Outcome: " + outcomes.get(summary.model, "No terminal outcome recorded").split(" · ")[0])
+            caveat = "Client-observed responsiveness, not answer quality. Network/proxy buffering is included. Medians use successful runs; — means unavailable, not zero. Stream gaps are not individual token timings."
+        elif mode == "fingerprints":
+            detections = {result.model: result for result in self._detection_results}
+            for model in snapshot.models:
+                lines.append(model)
+                result = detections.get(model)
+                if result is None:
+                    lines.append("Evidence: no result returned")
+                else:
+                    lines.append(f"Rounds scored: {result.scored_rounds}/{result.requested_rounds} · Evidence: {result.evidence_status}")
+                    latest = result.latest_scored_round
+                    candidate = latest.candidates[0] if latest and result.evidence_status != "No identified reply" else None
+                    probability = result.calibrated_probability
+                    lines.append(f"Latest candidate: {candidate.display_name if candidate else DASH} · Probability within library: {f'{probability:.1%}' if probability is not None else DASH}")
+                    for round_ in result.rounds:
+                        lines.append(f"Round {round_.index}: {round_.label} · Samples used: {round_.used_outputs}/{round_.sample_count} · Errors: {len(round_.sample_errors) + bool(round_.error)}")
+                lines.append("Outcome: " + outcomes.get(model, "No terminal outcome recorded").split(" · ")[0])
+            caveat = "Rankings and calibrated probabilities are relative to the fixed fingerprint library, not verified upstream identity or general accuracy. Probability requires three valid samples and a calibrated ranking. — means unavailable."
+        else:
+            summaries = {(item.model, item.variant_index): item for item in summarize_reasoning(self._reasoning_attempts, self._reasoning_variants)}
+            for model in snapshot.models:
+                lines.append(model)
+                for index, pair in enumerate(self._reasoning_variants.get(model, ())):
+                    summary = summaries[(model, index)]
+                    lines.extend((self._reasoning_variant_name(pair, index),
+                        f"Off acceptance: {summary.off_acceptance} · Off finding: {summary.off_status}",
+                        f"On acceptance: {summary.on_acceptance} · On finding: {summary.on_status}",
+                        f"Requests sent: {summary.attempted}/6 · Checks resolved: {summary.resolved}/6"))
+                if model not in self._reasoning_variants:
+                    lines.append("No control evidence; model not run")
+                lines.append("Outcome: " + outcomes.get(model, "No terminal outcome recorded").split(" · ")[0])
+            caveat = "Catalog support is advisory. Accepted means HTTP 200, not that a control was honored; HTTP 400/422 rejection does not identify the responsible field. Missing/incomplete telemetry is Inconclusive, not zero. Reported reasoning cannot prove hidden internal state or effort amounts."
+        lines.extend(("", "Evidence limitations", caveat,
+                      "Session-only evidence. Full prompts, generated text, raw endpoint metadata, and credentials are excluded."))
+        report = "\n".join(lines)
+        for key in (self._report_keys.get(mode, ""), self._effective_key()):
+            if key:
+                report = report.replace(key, "[redacted]")
+        return report
+
+    def _copy_result_report(self, mode: str) -> None:
+        if self._queue_active or self._replacement_pending or not self._has_results(mode):
+            return
+        report = self._result_report(mode)
+        if not report:
+            return
+        try:
+            self.get_clipboard().set(report)
+        except (GLib.Error, RuntimeError, TypeError, ValueError):
+            self._announce_status("Failed to copy result report.")
+        else:
+            self._announce_status("Copied result report to clipboard.")
 
     def _snapshot_protocol(self, mode: str) -> str:
         snapshot = self._snapshots.get(mode)
@@ -1962,7 +2130,7 @@ class MainWindow(Gtk.ApplicationWindow):
         candidates = tuple(color for name in ("theme_text_color", "theme_base_color")
                            if (color := self._theme_color(name)) is not None)
         chosen = _selection_foreground(background, foreground, candidates) if background is not None and foreground is not None else None
-        parts = []
+        parts = [COMPACT_TABS_CSS]
         if chosen is not None:
             red, green, blue = (round(value * 255) for value in chosen)
             parts.append(f".{self._selection_class} row:selected label {{ color: rgb({red}, {green}, {blue}); }}")
@@ -1998,8 +2166,10 @@ class MainWindow(Gtk.ApplicationWindow):
             lower.append(interpretation)
         lower.append(detail)
         paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
-        paned.set_position(250)
-        paned.set_shrink_start_child(True)
+        paned.header_widget = header
+        paned.header_scroll = header_scroll
+        paned.results_scroll = results_scroll
+        paned.set_shrink_start_child(False)
         paned.set_shrink_end_child(True)
         paned.set_resize_start_child(True)
         paned.set_resize_end_child(True)
@@ -2007,23 +2177,29 @@ class MainWindow(Gtk.ApplicationWindow):
         paned.set_end_child(lower)
         content.append(paned)
         self._result_panes_by_mode[mode] = paned
+        results_scroll.get_vadjustment().connect("changed", lambda *_: self._fit_result_panes(mode))
 
     def _fit_result_panes(self, mode: str) -> None:
         paned = self._result_panes_by_mode.get(mode)
+        if paned is None:
+            return
         rows = {"latency": self._result_rows, "fingerprints": self._detection_rows,
                 "reasoning": self._reasoning_model_rows}[mode]
-        count = len(rows)
-        if paned is not None and count > 0:
-            position = min(250, max(120, 36 + count * 44))
-            if mode == "fingerprints" and self._fp_technical.get_expanded():
-                disclosure_height = self._fp_technical.get_child().measure(Gtk.Orientation.VERTICAL, paned.get_width())[1]
-                position = max(64, position - min(180, disclosure_height))
-            height = paned.get_height()
-            if height > 0:
-                lower_minimum = paned.get_end_child().measure(Gtk.Orientation.VERTICAL, paned.get_width())[0]
-                position = min(position, max(0, height - lower_minimum))
-            if paned.get_position() != position:
-                paned.set_position(position)
+        measured_rows = tuple(islice(rows.values(), 4))
+        widgets = (paned.header_widget, *measured_rows)
+        width = max(paned.get_width(), *(widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0] for widget in widgets))
+        header_height = paned.header_widget.measure(Gtk.Orientation.VERTICAL, width)[1]
+        row_heights = [row.measure(Gtk.Orientation.VERTICAL, width)[1] for row in measured_rows]
+        table_minimum = sum(row_heights[:2]) + (8 if row_heights else 0)
+        minimum = header_height + table_minimum
+        for scroller, height in ((paned.header_scroll, header_height), (paned.results_scroll, table_minimum)):
+            if scroller.get_min_content_height() != height:
+                scroller.set_min_content_height(height)
+        position = header_height + sum(row_heights) + (8 if row_heights else 0)
+        if paned.get_height() > 0:
+            position = max(minimum, min(position, paned.get_height() - 64))
+        if paned.get_position() != position:
+            paned.set_position(position)
 
     def _setup_workflow(self, mode: str) -> None:
         if self._queue_active or self._replacement_pending:
@@ -2100,6 +2276,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._fp_interpretation.set_text("")
             self._fp_failures.set_text("")
             self._fp_failures.set_visible(False)
+            self._fit_result_panes("fingerprints")
             return
         target = self._detection_rows.get(previous) if previous else None
         self._fp_list.select_row(target or next(iter(self._detection_rows.values())))
@@ -2438,7 +2615,8 @@ class MainWindow(Gtk.ApplicationWindow):
         return index
 
     def _load_profile_fields(self, profile: Profile | None) -> None:
-        self._expand_connection()
+        self._fetch_focus_hint = False
+        self._stop_watching_models_adjustment()
         self._loading_profile_fields = True
         try:
             if profile is None:
@@ -2460,12 +2638,24 @@ class MainWindow(Gtk.ApplicationWindow):
         self._profile_dropdown.set_tooltip_text(f"{profile.name}\n{_safe_endpoint(profile.base_url)}" if profile else None)
         self._show_key_status()
         self._update_controls()
+        self._sync_connection_readiness(restoring=True)
 
     def _set_connection_status(self, text: str) -> None:
         self._connection_status.set_text(text)
         self._connection_status.set_visible(bool(text))
         if text:
             self._expand_connection()
+
+    def _sync_connection_readiness(self, *, restoring: bool = False) -> None:
+        needs_connection = (
+            bool(validate_base_url(self._base_entry.get_text().strip()))
+            or bool(self._connection_status.get_text())
+            or (self._keys_loaded and self._test_type_value() == "fingerprints" and not self._effective_key())
+        )
+        if needs_connection:
+            self._expand_connection()
+        elif restoring:
+            self._connection_expander.set_expanded(False)
 
     def _expand_connection(self) -> None:
         self._fetch_focus_hint = False
@@ -2482,12 +2672,19 @@ class MainWindow(Gtk.ApplicationWindow):
         if entry is self._base_entry and not self._loading_profile_fields:
             self._expand_connection()
         self._show_key_status()
+        if not self._loading_profile_fields:
+            self._sync_connection_readiness()
 
     def _refresh_connection_summary(self) -> None:
         key = self._effective_key()
-        text = " · ".join((self._name_entry.get_text() or "Unnamed profile",
-                            _safe_endpoint(self._base_entry.get_text()), self._protocol_label(), self._key_status.get_text()))
-        self._connection_summary.set_text(text.replace(key, "[redacted]") if key else text)
+        text = " · ".join((_safe_endpoint(self._base_entry.get_text()),
+                            self._protocol_label(), self._key_status.get_text()))
+        if key:
+            text = text.replace(key, "[redacted]")
+        self._connection_summary.set_text(text)
+        self._connection_summary.set_tooltip_text(text)
+        self._connection_summary.update_property([Gtk.AccessibleProperty.DESCRIPTION], [text])
+        self._connection_expander.update_property([Gtk.AccessibleProperty.DESCRIPTION], [text])
 
     def _refresh_profile_caption(self) -> None:
         text = "Settings save automatically and are restored at startup; results last only until you close the app."
@@ -2678,6 +2875,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._key_entry.set_text("")
         self._key_mutations.clear(profile.id)
         self._show_key_status()
+        self._sync_connection_readiness()
         self._update_controls()
 
     def _on_fetch(self, _button: Gtk.Button) -> None:
@@ -2694,23 +2892,38 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._fetching or self._queue_active:
             return
         self._fetching = True
+        self._fetch_generation += 1
         self._fetch_button.set_label("Fetching…")
         self._models_status.set_text("")
         self._update_controls()
         threading.Thread(
             target=self._fetch_worker,
-            args=(base_url.rstrip("/"), self._effective_key(), self._discovery_scope()),
+            args=(base_url.rstrip("/"), self._effective_key(), self._discovery_scope(), self._fetch_generation),
             daemon=True,
         ).start()
 
-    def _fetch_worker(self, base_url: str, api_key: str, scope: tuple[str, str, str]) -> None:
+    def _fetch_worker(self, base_url: str, api_key: str, scope: tuple[str, str, str], generation: int) -> None:
         try:
             with httpx.Client(trust_env=True, follow_redirects=False) as client:
                 models = fetch_models(client, base_url, api_key)
         except Exception as exc:
-            self._events.put(("models_error", _error_text(exc)))
+            self._events.put(("models_error", (generation, scope, _error_text(exc))))
         else:
-            self._events.put(("models_ok", (scope, models)))
+            self._events.put(("models_ok", (generation, scope, models)))
+
+    def _cancel_fetch(self, _button: Gtk.Button) -> None:
+        if not self._fetching:
+            return
+        self._fetch_generation += 1
+        self._fetching = False
+        self._fetch_focus_hint = False
+        self._stop_watching_models_adjustment()
+        self._fetch_button.set_label("Fetch models")
+        message = "Model fetch cancelled. Existing models are unchanged."
+        self._models_status.set_text(message)
+        self._announce_status(message)
+        self._update_controls()
+        self._fetch_button.grab_focus()
 
     def _rebuild_models(self, models: list[str]) -> None:
         self._stop_watching_models_adjustment()
@@ -2745,7 +2958,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 annotation = self._caption("")
                 annotation.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
                 annotation.set_max_width_chars(32)
-                button = Gtk.Button(label="Review reasoning support…")
+                button = Gtk.Button(label="Controls…")
                 button.connect("clicked", lambda _, model=model: self._open_capability(model))
                 line.append(annotation)
                 line.append(button)
@@ -2941,8 +3154,12 @@ class MainWindow(Gtk.ApplicationWindow):
     def _open_replacement(self, mode: str, trigger: Gtk.Widget) -> None:
         workflow = {"fingerprints": "fingerprint", "latency": "speed", "reasoning": "reasoning"}[mode]
         task = {"fingerprints": "fingerprint detection", "latency": "speed comparison", "reasoning": "reasoning check"}[mode]
-        key = self._effective_key()
-        safe = lambda value: str(value).replace(key, "[redacted]") if key else str(value)
+        keys = tuple(value for value in (self._effective_key(), self._report_keys.get(mode, "")) if value)
+        def safe(value: Any) -> str:
+            text = str(value)
+            for key in keys:
+                text = text.replace(key, "[redacted]")
+            return text
         dialog = Gtk.Window(title="Review current setup")
         dialog.add_css_class(self._window_css_class)
         dialog.set_transient_for(self)
@@ -2966,35 +3183,64 @@ class MainWindow(Gtk.ApplicationWindow):
         fields = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         scroll.set_child(fields)
         outer.append(scroll)
-        fields.append(self._section_label("Current setup to run"))
         settings = self._current_test_settings(mode)
+        snapshot = self._snapshots[mode]
+        current = {"Profile": self._name_entry.get_text(), "Endpoint": _safe_endpoint(self._base_entry.get_text()),
+                   "Models": ", ".join(self._checked_models()), **dict(settings)}
+        original = ({"Profile": snapshot.profile_name, "Endpoint": _safe_endpoint(snapshot.endpoint),
+                     "Models": ", ".join(snapshot.models), **dict(snapshot.settings)} if snapshot else None)
         exact = tuple((name, value) for name, value in settings
                       if mode == "reasoning" and name.endswith((" JSON", " Sources", " Conditions",
-                                                                 " Metadata disagreement", " Control variants")))
-        visible = tuple((name, value) for name, value in settings if (name, value) not in exact)
-        dialog.current_preview = self._caption(safe("\n".join((
-            f"Profile: {self._name_entry.get_text()}", f"Endpoint: {_safe_endpoint(self._base_entry.get_text())}",
-            "Models: " + ", ".join(self._checked_models()),
-            *(f"{name}: {_reasoning_eligibility_text(value) if isinstance(value, str) else value}" for name, value in visible)))))
+                          " Metadata disagreement", " Control variants", " Catalog revision", " Catalog ID",
+                          " Catalog support", " Starting control")))
+        prompts = tuple((name, value) for name, value in settings if name in ("Prompt", "Prompts"))
+        hidden = {name for name, _ in (*exact, *prompts)}
+        if original is None:
+            review = "Original settings unavailable for these results. Current setup is shown below."
+        else:
+            changed = [name for name in dict.fromkeys((*original, *current))
+                       if name not in original or name not in current or original[name] != current[name]]
+            lines = []
+            for name in changed:
+                before, after = original.get(name, "Not recorded"), current.get(name, "Not included")
+                long_value = (name in hidden or name.endswith((" JSON", " Sources", " Conditions", " Metadata disagreement"))
+                              or any("\n" in str(value) or len(str(value)) > 100 for value in (before, after)))
+                if long_value:
+                    lines.append(f"{name}: Changed — see complete current and original settings below.")
+                else:
+                    lines.append(f"{name}\n  Original: {before}\n  Current: {after}")
+            review = "\n\n".join(lines) if lines else "Settings are identical to the original test."
+        fields.append(self._section_label("Changes from the original test"))
+        dialog.current_preview = self._caption(safe(review))
         dialog.current_preview.set_selectable(True)
         dialog.current_preview.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         fields.append(dialog.current_preview)
+        dialog.current_expander = Gtk.Expander(label="Complete current setup")
+        dialog.current_settings = self._reading_label("Complete current settings to run")
+        dialog.current_settings.set_text(safe("\n".join(f"{name}: {value}" for name, value in current.items() if name not in hidden)))
+        dialog.current_expander.set_child(dialog.current_settings)
+        dialog.current_expander.set_expanded(snapshot is None)
+        fields.append(dialog.current_expander)
+        dialog.prompts_expander = Gtk.Expander(label="Current prompts (full text)")
+        prompt_preview = self._reading_label("Full current prompts to run")
+        prompt_preview.set_text(safe("\n\n".join(f"{name}: {value}" for name, value in prompts)))
+        dialog.prompts_expander.set_child(prompt_preview)
+        dialog.prompts_expander.set_visible(bool(prompts))
+        fields.append(dialog.prompts_expander)
         dialog.controls_expander = Gtk.Expander(label="Exact planned request controls and sources")
         controls = self._reading_label("Current configured and exploratory request controls and provider sources")
         controls.set_text(safe("\n".join(f"{name}: {value}" for name, value in exact)))
         dialog.controls_expander.set_child(controls)
         dialog.controls_expander.set_visible(bool(exact))
         fields.append(dialog.controls_expander)
-        dialog.original_expander = Gtk.Expander(label="Original test settings")
-        snapshot = self._snapshots[mode]
-        original = ("Original settings unavailable for these results." if snapshot is None else "\n".join((
-            f"Profile: {snapshot.profile_name}", f"Endpoint: {_safe_endpoint(snapshot.endpoint)}",
-            "Models: " + ", ".join(snapshot.models), *(f"{name}: {value}" for name, value in snapshot.settings))))
+        dialog.original_expander = Gtk.Expander(label="Complete original test settings")
         dialog.original_preview = self._reading_label("Original test settings for retained results")
-        dialog.original_preview.set_text(safe(original))
+        dialog.original_preview.set_text(safe("Original settings unavailable for these results." if original is None else
+                                             "\n".join(f"{name}: {value}" for name, value in original.items())))
         dialog.original_expander.set_child(dialog.original_preview)
         fields.append(dialog.original_expander)
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        footer.set_halign(Gtk.Align.END)
         dialog.cancel_button = Gtk.Button(label="Cancel")
         dialog.replace_button = Gtk.Button(label="Replace and run")
         dialog.replace_button.add_css_class("destructive-action")
@@ -3210,6 +3456,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._detail_label.set_text("")
             self._speed_technical_label.set_text("")
             self._speed_interpretation.set_text("")
+            self._fit_result_panes("latency")
             return
         target = self._result_rows.get(previous) if previous is not None else None
         if target is None:
@@ -3268,6 +3515,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 f"Run {record.run_index}: {result.status} "
                 f"(HTTP {result.http_status if result.http_status is not None else DASH})"
             )
+            lines.append(f"First text: {_format_ms(result.ttft_ms)} ms · Total: {_format_seconds(result.total_ms)} s · Tokens/s: {_format_tps(result.tps)}")
             technical.append(
                 f"Run {record.run_index}: first byte {_format_ms(result.first_byte_ms)} ms | "
                 f"Time to first text {_format_ms(result.ttft_ms)} ms | "
@@ -3308,6 +3556,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._key_warning = warning
             self._key_status.set_tooltip_text(warning)
         self._show_key_status()
+        self._sync_connection_readiness()
         self._update_controls()
 
     def _handle_key_error(self, message: str) -> None:
@@ -3321,13 +3570,20 @@ class MainWindow(Gtk.ApplicationWindow):
         self._show_key_status()
         self._update_controls()
 
-    def _handle_models_ok(self, models: list[DiscoveredModel], scope: tuple[str, str, str]) -> None:
+    def _finish_model_fetch(self, scope: tuple[str, str, str]) -> bool:
         self._fetching = False
+        self._fetch_focus_hint = False
+        self._stop_watching_models_adjustment()
         self._fetch_button.set_label("Fetch models")
+        self._update_controls()
         if scope != self._discovery_scope():
             self._expand_connection()
             self._models_status.set_text("Connection changed; fetch models again")
-            self._update_controls()
+            return False
+        return True
+
+    def _handle_models_ok(self, models: list[DiscoveredModel], scope: tuple[str, str, str]) -> None:
+        if not self._finish_model_fetch(scope):
             return
         self._models_scope = scope
         self._model_discovery = {model.id: model for model in models}
@@ -3336,15 +3592,18 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fetch_focus_hint = bool(models)
         if models:
             self._connection_expander.set_expanded(False)
+            self._sync_connection_readiness()
             self._refresh_connection_summary()
-            message = (f"{_count_text(len(models), 'model')} found. "
-                       "Focus moved to the first model; press Space to toggle it.")
+            message = f"{_count_text(len(models), 'model')} found. " + (
+                "Focus moved to the first model; press Space to toggle it." if self._fetch_focus_hint
+                else "Check the connection details before starting."
+            )
             self._models_status.set_text(message)
             self._announce_status(message)
         else:
             self._expand_connection()
             self._models_status.set_text("No models returned. Check the Base URL and API key, then try Fetch models again.")
-        if models:
+        if self._fetch_focus_hint:
             GLib.idle_add(self._reveal_models)
 
     def _clear_fetch_focus_hint(self) -> None:
@@ -3352,13 +3611,11 @@ class MainWindow(Gtk.ApplicationWindow):
             self._fetch_focus_hint = False
             self._models_status.set_text(f"{_count_text(self._models_fetched_count, 'model')} found.")
 
-    def _handle_models_error(self, message: str) -> None:
+    def _handle_models_error(self, message: str, scope: tuple[str, str, str]) -> None:
+        if not self._finish_model_fetch(scope):
+            return
         self._expand_connection()
-        self._fetch_focus_hint = False
-        self._fetching = False
-        self._fetch_button.set_label("Fetch models")
         self._models_status.set_text(message)
-        self._update_controls()
 
     def _handle_progress(self, progress: Progress) -> None:
         self._progress.set_fraction(progress.completed / progress.total if progress.total else 0.0)
@@ -3429,11 +3686,14 @@ class MainWindow(Gtk.ApplicationWindow):
                     self._update_controls()
             elif kind == "key_error":
                 self._handle_key_error(payload)
-            elif kind == "models_ok":
-                scope, models = payload
-                self._handle_models_ok(models, scope)
-            elif kind == "models_error":
-                self._handle_models_error(payload)
+            elif kind in ("models_ok", "models_error"):
+                generation, scope, value = payload
+                if generation != self._fetch_generation or not self._fetching:
+                    continue
+                if kind == "models_ok":
+                    self._handle_models_ok(value, scope)
+                else:
+                    self._handle_models_error(value, scope)
             elif kind == "progress":
                 self._handle_progress(payload)
             elif kind == "detection_progress":
@@ -3465,7 +3725,13 @@ class MainWindow(Gtk.ApplicationWindow):
         if not self._commit_current_profile():
             self._update_controls()
             return True
-        self._save_config()
+        if not self._save_config():
+            self._update_controls()
+            return True
+        self._fetch_generation += 1
+        self._fetching = False
+        self._fetch_focus_hint = False
+        self._stop_watching_models_adjustment()
         self._stop_event.set()
         if self._fingerprint_session is not None:
             self._fingerprint_session.stop()
@@ -3506,6 +3772,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fetch_button.set_sensitive(
             self._keys_loaded and not self._fetching and not busy
         )
+        self._cancel_fetch_button.set_visible(self._fetching)
+        self._cancel_fetch_button.set_sensitive(self._fetching and not busy)
         requirement = self._start_requirement()
         checked = self._checked_models()
         hint = requirement or _selected_scope_text(checked)
@@ -3539,6 +3807,7 @@ class MainWindow(Gtk.ApplicationWindow):
         for mode, buttons in self._result_actions.items():
             for button in buttons:
                 button.set_sensitive(not busy)
+            buttons[-1].set_sensitive(not busy and self._snapshots[mode] is not None and self._has_results(mode))
             buttons[0].get_parent().set_visible(self._snapshots[mode] is not None or self._has_results(mode))
         stopping = (self._fingerprint_session.stopping if self._fingerprint_session
                     else self._stop_event.is_set())

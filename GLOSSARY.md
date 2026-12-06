@@ -44,6 +44,10 @@ _Avoid_: Session, saved results
 The endpoint profile, models, and measurement, detection, or reasoning-control inputs associated with a result set, fixed when that test starts. They are distinct from the editable last configuration, contain no API key, and last only for the current session.
 _Avoid_: Last configuration, saved results
 
+**Result report**:
+A shareable summary of one workflow's session results, associated with its original test settings and evidence limits; it is not saved application state. Full prompts, generated text, raw endpoint metadata, and API keys are outside its scope.
+_Avoid_: Saved results, raw evidence dump, identity proof
+
 **Run**:
 One measured streaming chat request to one model within a comparison. Repeating a request creates another run even when the model and prompt are unchanged.
 _Avoid_: Comparison, session

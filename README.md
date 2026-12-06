@@ -95,10 +95,15 @@ the filter, not how many are selected. Filtering does not clear hidden selection
 `Select all shown` and `Clear shown` affect only the visible models. Empty and
 no-match guidance appears inside the model list. After a successful fetch,
 focus moves to the first model and a one-time hint explains Space to toggle it.
-The connection starts expanded. A successful, nonempty model fetch compacts it to
-a safe connection summary; `Edit connection` remains available. Connection errors
-reopen the fields for recovery without discarding retained results or typed edits.
-Both workflows require a valid base URL and at least one selected model.
+Ready restored connections start collapsed; new or invalid addresses and connection
+errors open the fields. Fingerprint's missing-key recovery opens after saved keys
+have been checked; Speed and Reasoning keep optional-key behavior. The expandable
+`Connection` summary omits endpoint user information, query, and fragment.
+`Test settings` appears before the compact model list. `Cancel fetch` stops waiting
+and discards late discovery events without changing existing models or selections.
+An already-sent request may still finish in its worker or reach the existing timeout;
+this does not cancel a remote request. Test `Stop` remains separate.
+All workflows require a valid base URL and at least one selected model.
 Fingerprint detection also
 requires a nonempty API key and the installed local detector. `Speed comparison`
 requires a prompt and keeps its optional-key behavior for endpoints that accept
@@ -158,10 +163,11 @@ about future families. Availability is separate from capability, and providers m
 remap old IDs. Source URLs, retrieval revisions, and any conditions are bundled;
 there are no runtime catalog downloads or updates.
 
-The optional `Reasoning controls…` dialog offers guided presets, custom
-`Advanced JSON`, and `Reset to automatic`. No provider documentation or source-note
-field is required. Exact payloads remain visible under `Exact request controls
-(JSON)`. Low/minimal is positive on effort, never off; exclude/hide settings only
+The per-model `Controls…` dialog puts its active preset, applicable positive effort,
+and exact request controls first. `Advanced JSON` exposes the editors immediately,
+with format guidance; advisory catalog provenance, native source links, and endpoint
+metadata stay in secondary disclosures. `Reset to automatic` removes the scoped
+override. Low/minimal is positive on effort, never off; exclude/hide settings only
 suppress display and are not off.
 
 By default, `Try multiple disabling parameters` runs a bounded parameter sweep.
@@ -183,11 +189,11 @@ Independent limits default to 4,096 output tokens and 120 seconds per response;
 usage is always requested. There are no retries, arbitrary dialect guesses, or
 extra baseline calls.
 
-Reasoning results show one row per model, leading with its configured-control
-off/on findings and the exploratory controls planned and requests actually sent.
-Select a model to review the named configured or exploratory control; collapsed
-`Compare control variants` retains independent acceptance, findings, and sent
-counts for each exact variant. A single-control check needs no comparison.
+Reasoning results show one selectable row per model with separate off/on acceptance
+and findings. Control names identify the actual frozen parameter and its off/on
+values, retaining Configured or Exploratory origin. Select a model to read its
+finding below the table; `Compare control variants` retains independent acceptance,
+findings, and sent counts for every exact pair. A single-control check needs no comparison.
 
 - Positive reported reasoning tokens, separately reported reasoning, or structured
   reasoning evidence yields `Reasoning observed despite off` / `Reasoning observed`.
@@ -244,13 +250,14 @@ original selected models and measurement, detection, or reasoning-control settin
 including the full speed prompt. Later Setup or profile edits do not relabel old results.
 These settings contain no API key; endpoint user information, query, and
 fragment are omitted. Results and their original settings disappear when the
-app closes and are not exported or restored. Profiles and the editable last
-configuration save automatically, while keys use the storage described above.
+app closes and are not restored. Profiles and the editable last configuration
+save automatically, while keys use the storage described above.
 
-Starting another test in the same workflow opens a native replacement review with
-`Current setup to run` and collapsed `Original test settings`. Review the current
-profile, safe endpoint, protocol, every selected model (including hidden ones),
-and the active workflow's inputs before choosing `Replace and run`. The dialog
+Starting another test in the same workflow opens a native replacement review that
+leads with changed original/current fields, or states that the settings are unchanged
+or unavailable. Complete current and original settings, long prompts, exact planned
+controls, and source details remain available in labeled disclosures. Review these
+before choosing `Replace and run`. The dialog
 warns that replaced results cannot be recovered. Cancel, Escape, or closing the
 review keeps results and original settings; acceptance clears only that workflow
 after the new test passes validation. Other workflows remain intact.
@@ -261,3 +268,18 @@ settings, through the same validation and replacement review. `Change models`
 returns to that workflow's model picker and fetches models if none are available;
 `Back to Setup` returns without starting a test. Repeat actions and Setup edits
 are unavailable while a test or replacement decision is active.
+
+All result pages keep context and actions above the model table, with selected
+findings and expandable evidence in one lower reading scroller. Expanding long
+evidence does not reduce the table below its measured header and first two rows
+(or the available rows when fewer exist). Speed's primary detail shows each run's
+first-text latency, total duration, and tokens/s without opening technical details.
+Result tabs distinguish empty, running, and populated states in text.
+
+`Copy results` copies a workflow's frozen session report to the clipboard once
+its evidence is no longer running. Reports cover the original model scope and
+non-sensitive settings, available measurements or fingerprint evidence, and
+per-variant reasoning acceptance/findings with their limitations. Full prompts,
+generated answers/reasoning, raw endpoint metadata, and API keys are excluded.
+Setup edits do not change a report's original settings. Clipboard failure leaves
+the results intact; copying never writes a file or restores results on restart.
