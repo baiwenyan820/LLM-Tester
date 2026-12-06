@@ -41,8 +41,8 @@ from .runner import ModelSummary, Progress, RunConfig, RunRecord, run_queue, sum
 
 from .reasoning import (
     POSITIVE_EFFORTS, PROMPTS, PROMPT_SUITE, ReasoningAttempt, ReasoningConfig,
-    ReasoningDeclaration, ReasoningEligibility, ReasoningProgress, ReasoningSummary, ReasoningTarget, ReasoningVariant,
-    classify_reasoning_acceptance, classify_reasoning_result, endpoint_scope, lookup_reasoning_declaration,
+    ReasoningEligibility, ReasoningOverride, ReasoningProgress, ReasoningSummary, ReasoningTarget, ReasoningVariant,
+    classify_reasoning_acceptance, classify_reasoning_result, endpoint_scope, lookup_reasoning_override,
     matching_reasoning_preset, reasoning_preset_controls, reasoning_presets, reasoning_variants,
     resolve_reasoning_target, run_reasoning_queue, summarize_reasoning, validate_reasoning_controls,
 )
@@ -112,8 +112,13 @@ def _safe_endpoint(url: str) -> str:
 
 
 def _reasoning_eligibility_text(reason: str) -> str:
-    return {"No advertised off capability": "No provider claim that reasoning can be turned off",
-            "Advertised off capability": "Provider claims reasoning can be turned off"}.get(reason, reason)
+    return {"Catalog: reasoning can be off": "Catalog: reasoning can be off",
+            "Catalog: reasoning-only model": "Catalog: reasoning-only model",
+            "Catalog: partial off support": "Catalog: partial off support",
+            "Unknown support - exploratory check": "Unknown support — exploratory check",
+            "Saved reasoning override": "Saved reasoning override",
+            "Invalid reasoning controls": "Invalid saved reasoning controls",
+            "Duplicate reasoning overrides": "Duplicate saved reasoning controls"}.get(reason, reason)
 
 
 def _reasoning_finding_text(status: str, mode: str) -> str:
@@ -204,7 +209,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._snapshots: dict[str, ResultSnapshot | None] = {mode: None for mode, _ in TEST_OPTIONS}
         self._model_discovery: dict[str, DiscoveredModel] = {}
         self._models_scope: tuple[str, str, str] | None = None
-        self._reasoning_declarations: tuple[ReasoningDeclaration, ...] = ()
+        self._reasoning_overrides: tuple[ReasoningOverride, ...] = ()
         self._reasoning_attempts: list[ReasoningAttempt] = []
         self._reasoning_eligibility: tuple[tuple[str, ReasoningEligibility], ...] = ()
         self._reasoning_variants: dict[str, tuple[ReasoningVariant, ...]] = {}
@@ -669,15 +674,15 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _editable_reasoning(self, models: list[str]) -> tuple[tuple[str, ReasoningEligibility], ...]:
         if self._models_scope != self._discovery_scope():
-            return tuple((model, ReasoningEligibility("ineligible", "Fetch models for this endpoint and protocol before checking reasoning"))
+            return tuple((model, ReasoningEligibility("invalid", "Fetch models for this endpoint and protocol before checking reasoning"))
                          for model in models)
         profile_id, scope, protocol = self._discovery_scope()
         values = []
         for model in models:
-            declaration = lookup_reasoning_declaration(self._reasoning_declarations, profile_id=profile_id,
+            saved = lookup_reasoning_override(self._reasoning_overrides, profile_id=profile_id,
                 endpoint_scope=scope, protocol=protocol, model=model)
-            eligibility = declaration if isinstance(declaration, ReasoningEligibility) else resolve_reasoning_target(
-                self._model_discovery.get(model, DiscoveredModel(model)), declaration, protocol=protocol)
+            eligibility = saved if isinstance(saved, ReasoningEligibility) else resolve_reasoning_target(
+                self._model_discovery.get(model, DiscoveredModel(model)), saved, protocol=protocol)
             values.append((model, eligibility))
         return tuple(values)
 
@@ -695,7 +700,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 row.reasoning_annotation.set_text(reason)
                 row.update_property([Gtk.AccessibleProperty.LABEL], [f"{row.model_name}: {reason}"])
                 checkbox.update_property([Gtk.AccessibleProperty.DESCRIPTION], [reason])
-                row.capability_button.update_property([Gtk.AccessibleProperty.LABEL], [f"Review reasoning support for {row.model_name}"])
+                row.capability_button.update_property([Gtk.AccessibleProperty.LABEL], [f"Edit reasoning controls for {row.model_name}"])
             else:
                 row.update_property([Gtk.AccessibleProperty.LABEL], [row.model_name])
                 checkbox.update_property([Gtk.AccessibleProperty.DESCRIPTION], [row.model_name])
@@ -712,11 +717,11 @@ class MainWindow(Gtk.ApplicationWindow):
             self._capability_dialog.present()
             return
         key = self._effective_key()
-        dialog = Gtk.Window(title=f"Reasoning support: {model.replace(key, '[redacted]') if key else model}")
+        dialog = Gtk.Window(title=f"Reasoning controls: {model.replace(key, '[redacted]') if key else model}")
         dialog.add_css_class(self._window_css_class)
         dialog.set_transient_for(self)
         dialog.set_modal(True)
-        dialog.set_default_size(640, 560)
+        dialog.set_default_size(640, 620)
         dialog.scope = self._discovery_scope()
         dialog.model_id = model
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -732,41 +737,49 @@ class MainWindow(Gtk.ApplicationWindow):
         safe = lambda value: value.replace(self._effective_key(), "[redacted]") if self._effective_key() else value
         fields.append(self._caption(safe(_safe_endpoint(self._base_entry.get_text())) + " · " + self._protocol_label()))
         discovery = self._model_discovery[model]
-        fields.append(self._section_label("Endpoint’s reported support"))
+        profile_id, scope, protocol = dialog.scope
+        matching = [item for item in self._reasoning_overrides
+                    if (item.profile_id, item.endpoint_scope, item.protocol, item.model) == (*dialog.scope, model)]
+        saved = lookup_reasoning_override(self._reasoning_overrides, profile_id=profile_id,
+            endpoint_scope=scope, protocol=protocol, model=model)
+        eligibility = dict(self._editable_reasoning([model]))[model]
+        target = eligibility.target
+        fields.append(self._section_label("What the catalog knows"))
         dialog.eligibility_label = self._caption("")
+        dialog.eligibility_label.set_wrap(True)
+        dialog.eligibility_label.set_text(safe(_reasoning_eligibility_text(eligibility.reason)))
         fields.append(dialog.eligibility_label)
-        fields.append(self._caption("A provider claim says this exact endpoint model and protocol support turning reasoning off. "
-            "It is not a test result. Use the provider’s documentation or ask the person who supplied your connection; "
-            "do not guess from the model name."))
+        if target is not None:
+            catalog = (f"Catalog revision: {target.catalog_revision}\n"
+                       f"Matched ID: {target.canonical_id or 'No exact match'}\n"
+                       f"Support: {target.support}\n"
+                       f"Starting control: {target.control_origin}")
+            if target.conditions:
+                catalog += f"\nConditions: {target.conditions}"
+            if target.sources:
+                catalog += "\nSources:\n" + "\n".join(f"{url} (retrieved {revision})" for url, revision in target.sources)
+            dialog.catalog_label = self._caption("")
+            dialog.catalog_label.set_wrap(True)
+            dialog.catalog_label.set_text(safe(catalog))
+            fields.append(dialog.catalog_label)
+        fields.append(self._caption("Catalog support is advisory, not a test result. Unknown or reasoning-only models "
+                                    "can still receive an exploratory check. Endpoint availability is separate."))
+        fields.append(self._section_label("Endpoint metadata (advisory)"))
         metadata = self._reading_label("Read-only endpoint capability metadata")
-        metadata.set_text(safe("\n".join(discovery.reasoning_claims) or "No provider claim that reasoning can be turned off"))
+        metadata.set_text(safe("\n".join(discovery.reasoning_claims) or "No endpoint metadata about reasoning controls"))
         dialog.metadata_expander = Gtk.Expander(label="Exact endpoint metadata")
         dialog.metadata_expander.set_child(metadata)
         fields.append(dialog.metadata_expander)
-        profile_id, scope, protocol = dialog.scope
-        saved = lookup_reasoning_declaration(self._reasoning_declarations, profile_id=profile_id,
-            endpoint_scope=scope, protocol=protocol, model=model)
-        matching = [item for item in self._reasoning_declarations
-                    if (item.profile_id, item.endpoint_scope, item.protocol, item.model) == (*dialog.scope, model)]
-        declaration = saved if isinstance(saved, ReasoningDeclaration) else (matching[0] if matching else None)
-        eligibility = dict(self._editable_reasoning([model]))[model]
-        dialog.eligibility_label.set_text(safe(_reasoning_eligibility_text(eligibility.reason)))
-        if len(matching) > 1:
-            fields.append(self._caption(safe("Conflicting saved claims:\n" + "\n".join(
-                f"{item.source_note}\nOff: {item.off_json}\nOn: {item.on_json}" for item in matching))))
-        source_label = Gtk.Label(label="Provider documentation or source note", xalign=0)
-        dialog.source_entry = Gtk.Entry(hexpand=True)
-        dialog.source_entry.set_text(declaration.source_note if declaration else "")
-        source_label.set_mnemonic_widget(dialog.source_entry)
-        fields.append(source_label)
-        fields.append(dialog.source_entry)
-        dialog.source_error = self._caption("")
-        fields.append(dialog.source_error)
-        fields.append(self._caption("Identify the source claiming support and the off/on controls it specifies. A note is enough; a URL is not required."))
-        automatic = resolve_reasoning_target(discovery, None, protocol=protocol)
-        fields.append(self._caption("A blank source saves control choices only because the endpoint metadata already qualifies."
-                                   if automatic.target else
-                                   "A source is required for a provider claim. A note cannot override mandatory, conflicting or invalid endpoint metadata; obtain corrected provider metadata, then fetch again."))
+        if target is not None and target.metadata_disagreement:
+            disagreement = self._caption("Support disagreement: " + target.metadata_disagreement)
+            disagreement.set_wrap(True)
+            fields.append(disagreement)
+        if isinstance(saved, ReasoningEligibility):
+            fields.append(self._caption(safe("This exact scope has duplicate saved controls and blocks testing. "
+                                             "Reset to automatic, then save one control pair.")))
+        elif saved is not None and target is None:
+            fields.append(self._caption(safe("This saved control pair is invalid and blocks testing. "
+                                             "Correct it or use Reset to automatic.")))
         presets = reasoning_presets(protocol)
         dialog.preset_names = presets
         dialog.preset_dropdown = Gtk.DropDown(model=Gtk.StringList.new(list(presets)))
@@ -775,17 +788,9 @@ class MainWindow(Gtk.ApplicationWindow):
         dialog.preset_dropdown.update_property([Gtk.AccessibleProperty.LABEL], ["Control preset"])
         fields.append(preset_label)
         fields.append(dialog.preset_dropdown)
-        fields.append(self._caption("Choose the request shape specified by your source, not the model name. Low and minimal effort are on."))
-        ladder = None
-        for claim in discovery.reasoning_claims:
-            parsed = json.loads(claim)
-            if isinstance(parsed.get("supported_efforts"), list):
-                ladder = parsed["supported_efforts"]
-        efforts = tuple(value for value in POSITIVE_EFFORTS if ladder is None or value in ladder)
-        if not efforts:
-            presets = tuple(name for name in presets if name not in ("OpenAI effort", "Reasoning effort"))
-            dialog.preset_names = presets
-            dialog.preset_dropdown.set_model(Gtk.StringList.new(list(presets)))
+        fields.append(self._caption("Choose the request shape this endpoint accepts. Low and minimal effort are on. "
+                                    "A catalog pair is used only when documented for this protocol; otherwise a protocol-valid candidate is offered."))
+        efforts = POSITIVE_EFFORTS
         dialog.efforts = efforts
         dialog.effort_dropdown = Gtk.DropDown(model=Gtk.StringList.new(list(efforts)))
         dialog.effort_label = Gtk.Label(label="On reasoning effort (positive only)", xalign=0)
@@ -813,9 +818,12 @@ class MainWindow(Gtk.ApplicationWindow):
             editor_scroll.set_has_frame(True)
             editor_scroll.set_child(view)
             controls.append(editor_scroll)
-        off, on = ((declaration.off_json, declaration.on_json) if declaration else
-                   (eligibility.target.off_json, eligibility.target.on_json) if eligibility.target else
-                   reasoning_preset_controls("Reasoning enabled", protocol=protocol))
+        if matching:
+            off, on = matching[0].off_json, matching[0].on_json
+        elif target is not None:
+            off, on = target.off_json, target.on_json
+        else:
+            off, on = reasoning_preset_controls("Reasoning enabled", protocol=protocol)
         dialog.off_view.get_buffer().set_text(off)
         dialog.on_view.get_buffer().set_text(on)
         preset = matching_reasoning_preset(off, on, protocol=protocol)
@@ -825,9 +833,8 @@ class MainWindow(Gtk.ApplicationWindow):
             effort = on_fields.get("reasoning_effort") or on_fields.get("reasoning", {}).get("effort", "high")
         except (ValueError, AttributeError):
             effort = "high"
-        if efforts:
-            dialog.effort_dropdown.set_selected(efforts.index(effort) if effort in efforts else
-                                               efforts.index("high") if "high" in efforts else len(efforts) - 1)
+        dialog.effort_dropdown.set_selected(efforts.index(effort) if effort in efforts else
+                                            efforts.index("high") if "high" in efforts else len(efforts) - 1)
         def update_preset(*_: Any, generate: bool = True) -> None:
             name = presets[dialog.preset_dropdown.get_selected()]
             advanced = name == "Advanced JSON"
@@ -850,7 +857,7 @@ class MainWindow(Gtk.ApplicationWindow):
         outer.append(dialog.error_label)
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         cancel = Gtk.Button(label="Cancel")
-        dialog.remove_button = Gtk.Button(label="Remove declaration")
+        dialog.remove_button = Gtk.Button(label="Reset to automatic")
         dialog.save_button = Gtk.Button(label="Save")
         dialog.save_button.add_css_class("suggested-action")
         for button in (cancel, dialog.remove_button, dialog.save_button):
@@ -875,47 +882,34 @@ class MainWindow(Gtk.ApplicationWindow):
     def _save_capability(self, dialog: Gtk.Window, *, remove: bool = False) -> None:
         if self._capability_dialog is not dialog:
             return
-        def error(message: str, *, source: bool = False) -> None:
+        def error(message: str) -> None:
             key = self._effective_key()
             message = message.replace(key, "[redacted]") if key else message
             dialog.error_label.set_text(message)
-            dialog.source_error.set_text(message if source else "")
-            if source:
-                dialog.source_entry.grab_focus()
-            else:
-                dialog.controls_expander.set_expanded(True)
-                dialog.error_label.grab_focus()
+            dialog.controls_expander.set_expanded(True)
+            dialog.error_label.grab_focus()
             self._announce_status(message)
         if self._queue_active or self._fetching or self._replacement_pending or dialog.scope != self._discovery_scope() or self._models_scope != dialog.scope:
             error("Connection changed; fetch models again")
             return
-        declarations = tuple(item for item in self._reasoning_declarations
-                             if (item.profile_id, item.endpoint_scope, item.protocol, item.model) != (*dialog.scope, dialog.model_id))
+        overrides = tuple(item for item in self._reasoning_overrides
+                          if (item.profile_id, item.endpoint_scope, item.protocol, item.model) != (*dialog.scope, dialog.model_id))
         if not remove:
-            source_error = False
             try:
-                source = dialog.source_entry.get_text()
                 off_text, on_text = self._view_text(dialog.off_view), self._view_text(dialog.on_view)
                 key = self._effective_key()
-                if key and any(key in value for value in (source, off_text, on_text)):
-                    source_error = key in source and key not in off_text and key not in on_text
-                    raise ValueError("Do not include API keys in capability notes or controls")
+                if key and any(key in value for value in (off_text, on_text)):
+                    raise ValueError("Do not include API keys in reasoning controls")
                 off, on = validate_reasoning_controls(off_text, on_text, protocol=dialog.scope[2])
-                declaration = ReasoningDeclaration(*dialog.scope, dialog.model_id, source, off, on)
-                eligibility = resolve_reasoning_target(self._model_discovery[dialog.model_id], declaration, protocol=dialog.scope[2])
-                if eligibility.status != "eligible":
-                    source_error = not declaration.source_note.strip()
-                    raise ValueError(_reasoning_eligibility_text(eligibility.reason) +
-                                     (". A source is required for a provider claim" if not declaration.source_note.strip() else ""))
+                overrides += (ReasoningOverride(*dialog.scope, dialog.model_id, off, on),)
             except ValueError as exc:
-                error(str(exc), source=source_error)
+                error(str(exc))
                 return
-            declarations += (declaration,)
-        previous = self._reasoning_declarations
+        previous = self._reasoning_overrides
         previous_config = self._last_config
-        self._reasoning_declarations = declarations
+        self._reasoning_overrides = overrides
         if not self._save_config():
-            self._reasoning_declarations = previous
+            self._reasoning_overrides = previous
             self._last_config = previous_config
             error(self._connection_status.get_text())
             self._update_controls()
@@ -968,7 +962,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._result_context(page, "reasoning")
         self._reasoning_content_stack, self._reasoning_setup_button, self._reasoning_waiting = self._result_empty_state(
             page, "reasoning", "No reasoning results yet",
-            "Check advertised reasoning-off controls and inspect the endpoint's reported evidence.", "Set up reasoning check")
+            "Check reasoning-off controls and inspect the endpoint's reported evidence.", "Set up reasoning check")
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self._result_contents["reasoning"] = content
         self._reasoning_content_stack.add_named(content, "content")
@@ -1017,7 +1011,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._reasoning_variants_expander.set_child(comparison)
         reading.append(self._reasoning_variants_expander)
         self._reasoning_detail_label = self._reading_label("Reasoning request details")
-        self._reasoning_technical_label = self._reading_label("Original reasoning controls and claims")
+        self._reasoning_technical_label = self._reading_label("Frozen reasoning controls and catalog provenance")
         self._reasoning_technical = Gtk.Expander(label="Technical details")
         self._reasoning_technical.set_child(self._reasoning_technical_label)
         self._reasoning_evidence_expander = Gtk.Expander(label="Request evidence (6 planned checks)")
@@ -1051,9 +1045,14 @@ class MainWindow(Gtk.ApplicationWindow):
         # Redact again at the final presentation boundary; worker results are independently redacted.
         self._reasoning_eligibility = tuple((self._redact_reasoning(model), replace(value,
             reason=self._redact_reasoning(value.reason), target=replace(value.target,
-                model=self._redact_reasoning(value.target.model), claim_source=self._redact_reasoning(value.target.claim_source),
-                claim_json=self._redact_reasoning(value.target.claim_json), off_json=self._redact_reasoning(value.target.off_json),
-                on_json=self._redact_reasoning(value.target.on_json)) if value.target else None))
+                model=self._redact_reasoning(value.target.model),
+                off_json=self._redact_reasoning(value.target.off_json),
+                on_json=self._redact_reasoning(value.target.on_json),
+                conditions=self._redact_reasoning(value.target.conditions),
+                metadata_json=self._redact_reasoning(value.target.metadata_json),
+                metadata_disagreement=self._redact_reasoning(value.target.metadata_disagreement),
+                sources=tuple((self._redact_reasoning(url), self._redact_reasoning(revision))
+                              for url, revision in value.target.sources)) if value.target else None))
             for model, value in eligibility)
         self._reasoning_variants = {
             self._redact_reasoning(model): tuple(ReasoningVariant(
@@ -1147,13 +1146,14 @@ class MainWindow(Gtk.ApplicationWindow):
     def _finish_reasoning(self, reason: str, error: str = "") -> None:
         self._queue_active = False
         self._finish_waiting_queue("reasoning", reason)
-        if reason == "auth":
-            self._expand_connection()
-            message = AUTH_MESSAGE
-        elif reason == "stopped":
+        if reason == "stopped":
             message = "Stopped. Completed checks and partial responses are kept below."
         elif reason == "error":
             message = f"Reasoning check failed: {error}. Completed checks and partial responses are kept below."
+        elif any(attempt.result is not None and attempt.result.status not in ("ok", "cancelled")
+                 for attempt in self._reasoning_attempts):
+            message = ("Finished with request errors. Later controls were still tested. "
+                       "Select a model to review its controls and reported evidence.")
         else:
             message = "Finished. Select a model to review its controls and reported evidence."
         self._reasoning_status.set_text(self._redact_reasoning(message))
@@ -1297,8 +1297,16 @@ class MainWindow(Gtk.ApplicationWindow):
                         f"Finish reason: {result.finish_reason or 'Unavailable'}", f"Error: {result.error or 'None'}"))
         self._reasoning_detail_label.set_text(self._redact_reasoning("\n".join(lines)))
         target = dict(self._reasoning_eligibility)[model].target
+        sources = "\n".join(f"{url} (retrieved {revision})" for url, revision in target.sources) or "None recorded"
         self._reasoning_technical_label.set_text(self._redact_reasoning(
-            f"Claim source: {target.claim_source}\nClaim JSON: {target.claim_json}\nOrigin: {origin}\nOff JSON: {pair.off_json}\nOn JSON: {pair.on_json}"))
+            f"Catalog revision: {target.catalog_revision}\n"
+            f"Matched catalog ID: {target.canonical_id or 'No exact match'}\n"
+            f"Catalog support: {target.support}\n"
+            f"Starting control: {target.control_origin}\n"
+            f"Conditions: {target.conditions or 'None recorded'}\n"
+            f"Sources:\n{sources}\n"
+            f"Metadata disagreement: {target.metadata_disagreement or 'None'}\n"
+            f"Variant: {origin}\nOff JSON: {pair.off_json}\nOn JSON: {pair.on_json}"))
     def _build_results_page(self) -> None:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         page.set_margin_top(12)
@@ -1406,8 +1414,8 @@ class MainWindow(Gtk.ApplicationWindow):
                             "It suggests candidates, not a verified identity.",
             "latency": "Repeats one prompt to measure how quickly responses start and stream. "
                        "It does not judge answer quality.",
-            "reasoning": "Checks advertised reasoning-off and on controls for eligible models only. "
-                         "Accepted requests and reported evidence cannot prove hidden internal state.",
+            "reasoning": "Checks reasoning-off and on controls for every selected model with valid controls. "
+                         "Accepted requests and reported evidence cannot prove hidden internal state or actual effort.",
         }[mode])
         self._key_entry.set_property("placeholder-text",
             "Required for fingerprint detection" if mode == "fingerprints" else "Optional for local servers")
@@ -1655,7 +1663,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 elif len(attempts) == planned:
                     state = f"{'Finished with errors' if errored else 'Finished'} · {sent}/{planned} requests sent."
                 elif attempts or started:
-                    state = f"{'Finished with errors' if reason in ('auth', 'error') else 'Stopped'} · {sent}/{planned} requests sent."
+                    state = f"{'Finished with errors' if reason == 'error' else 'Stopped'} · {sent}/{planned} requests sent."
                 else:
                     state = "Not run"
             elif mode == "fingerprints":
@@ -2295,8 +2303,8 @@ class MainWindow(Gtk.ApplicationWindow):
             reasoning_max_tokens=self._reasoning_max_tokens_spin.get_value_as_int(),
             reasoning_timeout_s=self._reasoning_timeout_spin.get_value_as_int(),
             reasoning_sweep=self._reasoning_sweep_check.get_active(),
-            reasoning_declarations=tuple(item for item in self._reasoning_declarations
-                                         if item.profile_id in {profile.id for profile in self._profiles}),
+            reasoning_overrides=tuple(item for item in self._reasoning_overrides
+                                      if item.profile_id in {profile.id for profile in self._profiles}),
             selected_models=(
                 self._saved_models
                 if self._saved_models is not None
@@ -2332,7 +2340,7 @@ class MainWindow(Gtk.ApplicationWindow):
     def _load_initial_state(self) -> None:
         config = load_config()
         self._last_config = config
-        self._reasoning_declarations = config.reasoning_declarations
+        self._reasoning_overrides = config.reasoning_overrides
         self._saved_models = config.selected_models
         self._restoring_config = True
         messages: list[str] = []
@@ -2845,7 +2853,7 @@ class MainWindow(Gtk.ApplicationWindow):
             if self._models_scope != self._discovery_scope():
                 return "Fetch models for this endpoint and protocol before checking reasoning"
             if not any(value.target is not None for _, value in self._editable_reasoning(self._checked_models())):
-                return "No selected model has a provider claim for turning reasoning off. Choose “Review reasoning support…” beside a model."
+                return "Correct or reset the highlighted reasoning controls before starting."
             return None
         buffer = self._prompt_view.get_buffer()
         if not buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True).strip():
@@ -2891,18 +2899,26 @@ class MainWindow(Gtk.ApplicationWindow):
                     ("Response timeout (s)", float(self._reasoning_timeout_spin.get_value())),
                     ("Parameter sweep", self._reasoning_sweep_check.get_active()),
                     ("Requests planned", sum(len(pairs) * len(PROMPTS) * 2 for pairs in variants.values())),
-                    ("Eligible models", ", ".join(target.model for target in targets))]
+                    ("Testable models", ", ".join(target.model for target in targets))]
         for model, value in eligibility:
             if value.target:
                 target = value.target
-                settings.extend(((f"{model} claim source", target.claim_source), (f"{model} claim JSON", target.claim_json),
-                                 (f"{model} off JSON", target.off_json), (f"{model} on JSON", target.on_json)))
+                settings.extend((
+                    (f"{model} Catalog revision", target.catalog_revision),
+                    (f"{model} Catalog ID", target.canonical_id or "No exact match"),
+                    (f"{model} Catalog support", target.support),
+                    (f"{model} Starting control", target.control_origin),
+                    (f"{model} Conditions", target.conditions),
+                    (f"{model} Sources", "\n".join(f"{url} (retrieved {revision})" for url, revision in target.sources)),
+                    (f"{model} Metadata disagreement", target.metadata_disagreement),
+                    (f"{model} Metadata JSON", target.metadata_json),
+                    (f"{model} off JSON", target.off_json), (f"{model} on JSON", target.on_json)))
                 settings.append((f"{model} Control variants", len(variants[model])))
                 for index, pair in enumerate(variants[model], 1):
                     settings.extend(((f"{model} variant {index} off JSON", pair.off_json),
                                      (f"{model} variant {index} on JSON", pair.on_json)))
             else:
-                settings.append((f"{model} skipped", value.reason))
+                settings.append((f"{model} blocked", value.reason))
         return tuple(settings)
 
     def _on_start(self, _button: Gtk.Button) -> None:
@@ -2953,7 +2969,8 @@ class MainWindow(Gtk.ApplicationWindow):
         fields.append(self._section_label("Current setup to run"))
         settings = self._current_test_settings(mode)
         exact = tuple((name, value) for name, value in settings
-                      if mode == "reasoning" and name.endswith((" JSON", " claim source", " Control variants")))
+                      if mode == "reasoning" and name.endswith((" JSON", " Sources", " Conditions",
+                                                                 " Metadata disagreement", " Control variants")))
         visible = tuple((name, value) for name, value in settings if (name, value) not in exact)
         dialog.current_preview = self._caption(safe("\n".join((
             f"Profile: {self._name_entry.get_text()}", f"Endpoint: {_safe_endpoint(self._base_entry.get_text())}",
@@ -3505,11 +3522,11 @@ class MainWindow(Gtk.ApplicationWindow):
             planned = sum(len(reasoning_variants(value.target, protocol=self._protocol_value(),
                                                  sweep=self._reasoning_sweep_check.get_active())) * 6
                           for _, value in eligible if value.target is not None)
-            scope_text = f"{count} eligible of {len(checked)} selected · up to {planned} requests"
-            skipped = [f"{model}: {_reasoning_eligibility_text(value.reason)}" for model, value in eligible if value.target is None]
+            scope_text = f"{count} testable of {len(checked)} selected · up to {planned} requests"
+            blocked = [f"{model}: {_reasoning_eligibility_text(value.reason)}" for model, value in eligible if value.target is None]
             full_scope = "\n".join((scope_text, _full_scope_text(checked),
-                                      f"{len(skipped)} selected skipped.", *skipped))
-            self._start_hint.set_text(scope_text + (f" · {len(skipped)} skipped" if skipped else "") +
+                                      f"{len(blocked)} selected blocked.", *blocked))
+            self._start_hint.set_text(scope_text + (f" · {len(blocked)} blocked" if blocked else "") +
                                       (f" · {requirement}" if requirement else ""))
             self._start_hint.set_tooltip_text(full_scope + (f"\n{requirement}" if requirement else ""))
             self._start_button.update_property([Gtk.AccessibleProperty.DESCRIPTION],

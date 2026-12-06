@@ -27,7 +27,7 @@ if Gtk is not None and Gdk.Display.get_default() is not None:
     from llm_model_tester import window
     from llm_model_tester.api import CHAT_COMPLETIONS, RESPONSES, DiscoveredModel, StreamResult
     from llm_model_tester.reasoning import (
-        PROMPTS, REJECTION_SKIP_REASON, ReasoningAttempt, ReasoningDeclaration,
+        CATALOG_REVISION, PROMPTS, ReasoningAttempt, ReasoningOverride,
         ReasoningProgress, ReasoningVariant, reasoning_preset_controls, reasoning_variants,
         summarize_reasoning,
     )
@@ -3510,26 +3510,26 @@ class ReasoningWorkflowTests(UITestCase):
         win = self.ready_reasoning(config=config)
         self.assertFalse(win._reasoning_sweep_check.get_active())
         self.assertFalse(win._current_config().reasoning_sweep)
-        self.assertIn("1 eligible of 2 selected · up to 6 requests", win._start_hint.get_text())
+        self.assertIn("2 testable of 2 selected · up to 12 requests", win._start_hint.get_text())
         with self.accessible_calls() as calls:
             win._reasoning_sweep_check.set_active(True)
         self.assertTrue(win._current_config().reasoning_sweep)
-        self.assertIn("1 eligible of 2 selected · up to 42 requests", win._start_hint.get_text())
-        self.assertIn("1 eligible of 2 selected · up to 42 requests",
+        self.assertIn("2 testable of 2 selected · up to 84 requests", win._start_hint.get_text())
+        self.assertIn("2 testable of 2 selected · up to 84 requests",
                       self.accessible_value(calls, win._start_button, Gtk.AccessibleProperty.DESCRIPTION))
         with self.accessible_calls() as calls:
             win._reasoning_sweep_check.set_active(False)
         self.assertFalse(win._current_config().reasoning_sweep)
-        self.assertIn("1 eligible of 2 selected · up to 6 requests", win._start_hint.get_text())
-        self.assertIn("1 eligible of 2 selected · up to 6 requests",
+        self.assertIn("2 testable of 2 selected · up to 12 requests", win._start_hint.get_text())
+        self.assertIn("2 testable of 2 selected · up to 12 requests",
                       self.accessible_value(calls, win._start_button, Gtk.AccessibleProperty.DESCRIPTION))
         win._reasoning_sweep_check.set_active(True)
         win._protocol_dropdown.set_selected(1)
         win._handle_models_ok([DiscoveredModel("model-a", ('{"mandatory":false,"supported_efforts":["none","high"]}',))],
                               win._discovery_scope())
-        self.assertIn("1 eligible of 1 selected · up to 12 requests", win._start_hint.get_text())
+        self.assertIn("1 testable of 1 selected · up to 12 requests", win._start_hint.get_text())
         win._reasoning_sweep_check.set_active(False)
-        self.assertIn("1 eligible of 1 selected · up to 6 requests", win._start_hint.get_text())
+        self.assertIn("1 testable of 1 selected · up to 6 requests", win._start_hint.get_text())
         for attr in ("_queue_active", "_replacement_pending"):
             setattr(win, attr, True)
             win._update_controls()
@@ -3543,40 +3543,67 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertEqual(dict(win._snapshots["reasoning"].settings)["Requests planned"], 6)
         self.assertEqual(len(win._reasoning_variants["model-a"]), 1)
 
-    def test_eligible_subset_footer_accessibility_and_mode_separation(self):
+    def test_all_selected_models_testable_footer_accessibility_and_mode_separation(self):
         with self.accessible_calls() as calls:
             win = self.ready_reasoning()
             win._update_controls()
         self.assertTrue(win._start_button.get_sensitive())
-        self.assertIn("1 eligible of 2 selected · up to 42 requests", win._start_hint.get_text())
-        self.assertIn("1 skipped", win._start_hint.get_text())
+        self.assertIn("2 testable of 2 selected · up to 84 requests", win._start_hint.get_text())
+        self.assertNotIn("skipped", win._start_hint.get_text())
         description = self.accessible_value(calls, win._start_button, Gtk.AccessibleProperty.DESCRIPTION)
         self.assertIn("model-a, model-b", description)
-        self.assertIn("model-b: No provider claim that reasoning can be turned off", description)
+        self.assertIn("0 selected blocked.", description)
         row = win._model_rows[0]
-        self.assertEqual(row.reasoning_annotation.get_text(), "Provider claims reasoning can be turned off")
+        self.assertEqual(row.reasoning_annotation.get_text(), "Unknown support — exploratory check")
         self.assertTrue(row.capability_button.get_sensitive())
-        self.assertIn("Provider claims reasoning can be turned off", self.accessible_value(calls, row, Gtk.AccessibleProperty.LABEL))
+        self.assertIn("Unknown support — exploratory check", self.accessible_value(calls, row, Gtk.AccessibleProperty.LABEL))
         self.assertTrue(win._reasoning_list.has_css_class(win._selection_class))
         win._test_type.set_selected(1)
         self.assertFalse(row.capability_button.get_visible())
         self.assertFalse(row.reasoning_annotation.get_visible())
         self.assertEqual(win._checked_models(), ["model-a", "model-b"])
 
-    def test_unknown_conflicting_and_mandatory_models_never_start(self):
+    def test_catalog_annotations_show_advisory_support_and_sources(self):
+        win = self.ready_reasoning(claims={
+            "gpt-5.1": ('{"mandatory":true}',),
+            "gpt-5.2": (),
+        })
+        self.assertEqual([row.reasoning_annotation.get_text() for row in win._model_rows],
+                         ["Catalog: reasoning can be off", "Catalog: reasoning can be off"])
+        self.assertIn("2 testable of 2 selected · up to 84 requests", win._start_hint.get_text())
+        self.assertTrue(win._start_button.get_sensitive())
+        win._open_capability("gpt-5.1")
+        dialog = win._capability_dialog
+        catalog = dialog.catalog_label.get_text()
+        self.assertIn("Matched ID: gpt-5.1", catalog)
+        self.assertIn("Support: off_capable", catalog)
+        self.assertIn("Starting control: catalog", catalog)
+        self.assertIn("Conditions: Deprecated.", catalog)
+        self.assertIn("https://developers.openai.com/api/docs/models/gpt-5.1.md", catalog)
+        self.assertIsNotNone(self.find_label(dialog,
+            "Support disagreement: Endpoint metadata does not advertise off capability"))
+        self.assertEqual(self.buffer_text(dialog.off_view.get_buffer()), '{"reasoning_effort":"none"}')
+        win._save_capability(dialog)
+        self.assertIsNone(win._capability_dialog)
+        self.assertEqual(win._model_rows[0].reasoning_annotation.get_text(), "Saved reasoning override")
+        self.assertTrue(win._start_button.get_sensitive())
+        worker = self.start_without_worker(win)
+        self.assertEqual(len(worker.call_args.args[0]), 2)
+
+    def test_mandatory_conflicting_and_unknown_models_remain_testable(self):
         win = self.ready_reasoning(claims={
             "model-a": ('{"mandatory":true}',),
             "model-b": ('{"mandatory":false}', '{"mandatory":true}'),
             "unknown": (),
         })
-        self.assertFalse(win._start_button.get_sensitive())
-        self.assertEqual(win._start_requirement(), 'No selected model has a provider claim for turning reasoning off. Choose “Review reasoning support…” beside a model.')
+        self.assertTrue(win._start_button.get_sensitive())
+        self.assertIsNone(win._start_requirement())
         self.assertEqual([row.reasoning_annotation.get_text() for row in win._model_rows],
-                         ["Reasoning is advertised as mandatory", "Conflicting claims", "No provider claim that reasoning can be turned off"])
-        with mock.patch.object(win, "_run_reasoning_worker") as worker:
-            win._on_start(win._start_button)
-            worker.assert_not_called()
-        self.assertIsNone(win._snapshots["reasoning"])
+                         ["Unknown support — exploratory check"] * 3)
+        self.assertEqual({value.target.support for _, value in win._editable_reasoning(
+            ["model-a", "model-b", "unknown"])}, {"unknown"})
+        worker = self.start_without_worker(win)
+        self.assertEqual(len(worker.call_args.args[0]), 3)
 
     def test_scope_changes_during_and_after_fetch_block_claims_and_start(self):
         win = self.ready_reasoning()
@@ -3598,42 +3625,41 @@ class ReasoningWorkflowTests(UITestCase):
         win._handle_models_ok([DiscoveredModel("model-a", ('{"mandatory":false}',))], win._discovery_scope())
         self.assertIsNone(win._start_requirement())
 
-    def test_capability_cancel_save_remove_and_exact_scope_preservation(self):
+    def test_capability_cancel_save_reset_and_exact_scope_preservation(self):
         win = self.ready_reasoning()
         win._open_capability("model-b")
         dialog = win._capability_dialog
         self.assertTrue(dialog.get_modal())
         self.assertIs(dialog.get_transient_for(), win)
-        self.assertEqual(dialog.source_entry.get_text(), "")
-        dialog.source_entry.set_text("Uncommitted source")
+        self.assertFalse(hasattr(dialog, "source_entry"))
         dialog.close()
-        self.assertEqual(win._reasoning_declarations, ())
+        self.assertEqual(win._reasoning_overrides, ())
         win._open_capability("model-b")
         dialog = win._capability_dialog
         win._save_capability(dialog)
-        self.assertIn("source is required", dialog.source_error.get_text())
-        self.assertIs(win._capability_dialog, dialog)
-        dialog.source_entry.set_text("Vendor documentation note")
-        other = ReasoningDeclaration("b" * 32, win._discovery_scope()[1], win._protocol_value(), "model-b", "Other", '{"reasoning":{"enabled":false}}', '{"reasoning":{"enabled":true}}')
-        win._reasoning_declarations = (other,)
-        win._save_capability(dialog)
         self.assertIsNone(win._capability_dialog)
-        self.assertEqual(len(win._reasoning_declarations), 2)
-        self.assertEqual(dict(win._editable_reasoning(["model-b"]))["model-b"].target.claim_source, "Sourced declaration")
+        self.assertEqual(len(win._reasoning_overrides), 1)
+        target = dict(win._editable_reasoning(["model-b"]))["model-b"].target
+        self.assertEqual(target.control_origin, "override")
+        self.assertEqual(target.support, "unknown")
+        other = ReasoningOverride("b" * 32, win._discovery_scope()[1], win._protocol_value(), "model-a", '{"reasoning":{"enabled":false}}', '{"reasoning":{"enabled":true}}')
+        win._reasoning_overrides = (other,)
+        win._save_capability(dialog) if win._capability_dialog else None
         win._open_capability("model-b")
-        self.assertEqual(win._capability_dialog.source_entry.get_text(), "Vendor documentation note")
+        self.assertEqual(self.buffer_text(win._capability_dialog.on_view.get_buffer()), '{"reasoning_effort":"high"}')
         win._save_capability(win._capability_dialog, remove=True)
-        self.assertEqual(win._reasoning_declarations, (other,))
-        self.assertIsNone(dict(win._editable_reasoning(["model-b"]))["model-b"].target)
+        self.assertEqual(win._reasoning_overrides, (other,))
+        self.assertEqual(dict(win._editable_reasoning(["model-b"]))["model-b"].target.control_origin, "generic")
 
-    def test_invalid_saved_controls_and_duplicate_claims_require_explicit_repair(self):
+    def test_invalid_saved_controls_and_duplicates_require_explicit_repair(self):
         win = self.ready_reasoning()
         profile, scope, protocol = win._discovery_scope()
-        invalid = ReasoningDeclaration(profile, scope, protocol, "model-a", "Saved source", "{}", "{}")
-        win._reasoning_declarations = (invalid,)
+        invalid = ReasoningOverride(profile, scope, protocol, "model-a", "{}", "{}")
+        win._reasoning_overrides = (invalid,)
+        win._model_checkboxes[1].set_active(False)
         win._update_controls()
         self.assertFalse(win._start_button.get_sensitive())
-        self.assertEqual(win._model_rows[0].reasoning_annotation.get_text(), "Invalid reasoning controls")
+        self.assertEqual(win._model_rows[0].reasoning_annotation.get_text(), "Invalid saved reasoning controls")
         win._open_capability("model-a")
         dialog = win._capability_dialog
         self.assertEqual(dialog.preset_names[dialog.preset_dropdown.get_selected()], "Advanced JSON")
@@ -3641,47 +3667,55 @@ class ReasoningWorkflowTests(UITestCase):
         dialog.close()
         off, on = reasoning_preset_controls("Reasoning enabled", protocol=protocol)
         first = replace(invalid, off_json=off, on_json=on)
-        second = replace(first, source_note="Different source")
-        win._reasoning_declarations = (first, second)
-        win._update_controls()
-        self.assertEqual(win._model_rows[0].reasoning_annotation.get_text(), "Conflicting claims")
+        second = replace(first, off_json='{"thinking":{"type":"disabled"}}', on_json='{"thinking":{"type":"enabled"}}')
+        for duplicates in ((first, first), (first, second)):
+            win._reasoning_overrides = duplicates
+            win._update_controls()
+            self.assertFalse(win._start_button.get_sensitive())
+            self.assertEqual(win._model_rows[0].reasoning_annotation.get_text(), "Duplicate saved reasoning controls")
         win._open_capability("model-a")
         dialog = win._capability_dialog
-        self.assertIsNotNone(self.find_label(dialog, "Conflicting saved claims:\n" +
-            "\n".join(f"{item.source_note}\nOff: {item.off_json}\nOn: {item.on_json}" for item in (first, second))))
-        win._save_capability(dialog)
-        self.assertEqual(win._reasoning_declarations, (first,))
+        self.assertIsNotNone(self.find_label(dialog, "This exact scope has duplicate saved controls and blocks testing. "
+                                                    "Reset to automatic, then save one control pair."))
+        win._save_capability(dialog, remove=True)
+        self.assertEqual(win._reasoning_overrides, ())
         self.assertTrue(win._start_button.get_sensitive())
+        self.assertEqual(dict(win._editable_reasoning(["model-a"]))["model-a"].target.control_origin, "metadata")
         win._handle_models_ok([DiscoveredModel("model-a", ('{"mandatory":true}',))], win._discovery_scope())
-        self.assertEqual(win._model_rows[0].reasoning_annotation.get_text(), "Conflicting claims")
-        self.assertFalse(win._start_button.get_sensitive())
+        self.assertEqual(win._model_rows[0].reasoning_annotation.get_text(), "Unknown support — exploratory check")
+        self.assertTrue(win._start_button.get_sensitive())
 
-    def test_save_remove_failure_and_scope_changes_cannot_activate_unsaved_controls(self):
+    def test_save_reset_failure_and_scope_changes_cannot_activate_unsaved_controls(self):
         win = self.ready_reasoning()
         win._open_capability("model-a")
         dialog = win._capability_dialog
-        dialog.source_entry.set_text("Keep scoped declaration")
         win._save_capability(dialog)
-        saved = win._reasoning_declarations
+        saved = win._reasoning_overrides
+        self.assertEqual(len(saved), 1)
         win._open_capability("model-a")
         dialog = win._capability_dialog
         with mock.patch.object(window, "save_config", side_effect=OSError("remove failed")):
             win._save_capability(dialog, remove=True)
-        self.assertEqual(win._reasoning_declarations, saved)
+        self.assertEqual(win._reasoning_overrides, saved)
         self.assertIs(win._capability_dialog, dialog)
         self.assertIn("remove failed", dialog.error_label.get_text())
         win._base_entry.set_text("https://other.test/v1")
         self.assertFalse(dialog.save_button.get_sensitive())
         self.assertFalse(dialog.remove_button.get_sensitive())
         win._save_capability(dialog, remove=True)
-        self.assertEqual(win._reasoning_declarations, saved)
+        self.assertEqual(win._reasoning_overrides, saved)
         dialog.close()
         win._base_entry.set_text("https://first.test/v1")
-        win._handle_models_ok([DiscoveredModel("model-a")], win._discovery_scope())
+        win._handle_models_ok([DiscoveredModel("model-a"), DiscoveredModel("model-b")], win._discovery_scope())
         self.assertIsNotNone(dict(win._editable_reasoning(["model-a"]))["model-a"].target)
-        win._reasoning_declarations = (replace(saved[0], source_note=""),)
+        win._reasoning_overrides = (replace(saved[0], off_json="{}", on_json="{}"),)
+        win._model_checkboxes[0].set_active(True)
+        win._model_checkboxes[1].set_active(False)
         win._update_controls()
         self.assertFalse(win._start_button.get_sensitive())
+        win._open_capability("model-a")
+        win._save_capability(win._capability_dialog, remove=True)
+        self.assertTrue(win._start_button.get_sensitive())
 
     def test_reasoning_uses_optional_key_fixed_prompts_and_existing_gate_priority(self):
         win = self.ready_reasoning(key=None)
@@ -3738,31 +3772,33 @@ class ReasoningWorkflowTests(UITestCase):
         win = self.ready_reasoning()
         win._open_capability("model-a")
         dialog = win._capability_dialog
-        self.assertEqual(dialog.efforts, ("high",))
+        self.assertEqual(dialog.efforts, ("minimal", "low", "medium", "high", "xhigh", "max"))
         dialog.preset_dropdown.set_selected(dialog.preset_names.index("Advanced JSON"))
         dialog.off_view.get_buffer().set_text('{"reasoning":{"effort":"low"}}')
         dialog.on_view.get_buffer().set_text('{"reasoning":{"effort":"high"}}')
-        before = win._reasoning_declarations
+        before = win._reasoning_overrides
         previous_config = win._last_config
         win._save_capability(dialog)
         self.assertTrue(dialog.error_label.get_text())
-        self.assertEqual(win._reasoning_declarations, before)
-        dialog.off_view.get_buffer().set_text('{"reasoning":{"effort":"none"}}')
-        dialog.source_entry.set_text("reasoning-test-key")
+        self.assertEqual(win._reasoning_overrides, before)
+        dialog.off_view.get_buffer().set_text('{"note":"reasoning-test-key"}')
         win._save_capability(dialog)
-        self.assertEqual(dialog.error_label.get_text(), "Do not include API keys in capability notes or controls")
-        self.assertEqual(win._reasoning_declarations, before)
-        dialog.source_entry.set_text("Sourced claim")
+        self.assertEqual(dialog.error_label.get_text(), "Do not include API keys in reasoning controls")
+        self.assertEqual(win._reasoning_overrides, before)
+        off = '{"reasoning":{"effort":"none"}}'
+        on = '{"reasoning":{"effort":"high"}}'
+        dialog.off_view.get_buffer().set_text(off)
+        dialog.on_view.get_buffer().set_text(on)
         with mock.patch.object(window, "save_config", side_effect=OSError("disk full")):
             win._save_capability(dialog)
         self.assertIs(win._capability_dialog, dialog)
         self.assertIn("disk full", dialog.error_label.get_text())
-        self.assertEqual(win._reasoning_declarations, before)
+        self.assertEqual(win._reasoning_overrides, before)
         self.assertIs(win._last_config, previous_config)
-        self.assertEqual(dialog.source_entry.get_text(), "Sourced claim")
+        self.assertEqual(self.buffer_text(dialog.on_view.get_buffer()), on)
         win._save_capability(dialog)
         self.assertIsNone(win._capability_dialog)
-        self.assertEqual(win._reasoning_declarations[0].source_note, "Sourced claim")
+        self.assertEqual((win._reasoning_overrides[0].off_json, win._reasoning_overrides[0].on_json), (off, on))
 
     def test_presets_protocol_choices_and_busy_editor_guards(self):
         win = self.ready_reasoning()
@@ -3779,7 +3815,7 @@ class ReasoningWorkflowTests(UITestCase):
             self.assertFalse(dialog.editors.get_sensitive())
             self.assertFalse(dialog.save_button.get_sensitive())
             win._save_capability(dialog)
-            self.assertEqual(win._reasoning_declarations, ())
+            self.assertEqual(win._reasoning_overrides, ())
             setattr(win, attr, False)
         dialog.close()
         win._protocol_dropdown.set_selected(1)
@@ -3794,17 +3830,16 @@ class ReasoningWorkflowTests(UITestCase):
         win = self.ready_reasoning()
         win._name_entry.set_text("Profile " + key)
         win._open_capability("model-a")
-        win._capability_dialog.source_entry.set_text("Saved claim")
         win._save_capability(win._capability_dialog)
-        declaration = win._reasoning_declarations[0]
-        win._reasoning_declarations = (replace(declaration, source_note="Saved claim " + key),)
+        override = win._reasoning_overrides[0]
+        self.assertEqual(override.off_json, '{"reasoning":{"effort":"none"}}')
         win._reasoning_max_tokens_spin.set_value(8192)
         win._reasoning_timeout_spin.set_value(180)
         worker = self.start_without_worker(win)
         targets, _, actual_key, config = worker.call_args.args
         self.assertEqual(actual_key, key)
         self.assertEqual((config.max_tokens, config.timeout_s, config.sweep), (8192, 180, True))
-        self.assertEqual(len(targets), 1)
+        self.assertEqual(len(targets), 2)
         variants = win._reasoning_variants["model-a"]
         self.assertIsInstance(variants, tuple)
         self.assertEqual(len(variants), 7)
@@ -3815,16 +3850,18 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertNotIn(key, repr(snapshot))
         self.assertNotIn(key, repr(win._reasoning_eligibility))
         self.assertNotIn(key, repr(win._reasoning_variants))
-        self.assertNotIn("Requests per eligible model", settings)
         self.assertIs(settings["Parameter sweep"], True)
-        self.assertEqual(settings["Requests planned"], 42)
+        self.assertEqual(settings["Requests planned"], 84)
         self.assertEqual(settings["model-a Control variants"], 7)
+        self.assertEqual(settings["model-a Starting control"], "override")
+        self.assertEqual(settings["model-a Catalog support"], "unknown")
+        self.assertEqual(settings["model-a Catalog revision"], CATALOG_REVISION)
         self.assertEqual(settings["model-a variant 1 off JSON"], '{"reasoning":{"effort":"none"}}')
-        self.assertIn("model-b skipped", settings)
-        win._handle_reasoning_progress(ReasoningProgress(kind="probe_started", model="model-a", prompt_index=1, mode="off", completed=0, total=42, variant_index=0))
+        self.assertIn("model-b Control variants", settings)
+        win._handle_reasoning_progress(ReasoningProgress(kind="probe_started", model="model-a", prompt_index=1, mode="off", completed=0, total=84, variant_index=0))
         self.assertIn("variant 1 of 7", win._reasoning_status.get_text())
         self.assertEqual(win._waiting_states["reasoning"]["model-a"], "Running variant 1 of 7 · prompt 1 · off")
-        win._handle_reasoning_progress(ReasoningProgress(kind="probe_finished", model="model-a", prompt_index=1, mode="off", completed=1, total=42,
+        win._handle_reasoning_progress(ReasoningProgress(kind="probe_finished", model="model-a", prompt_index=1, mode="off", completed=1, total=84,
             attempt=ReasoningAttempt(model="model-a", variant_index=0, prompt_index=1, mode="off",
                                      result=self.evidence(tokens=None, content=key, reasoning="", error=key)),
             variant_index=0))
@@ -3833,11 +3870,13 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertIn("Prompt 3 · on", text)
         self.assertIn("Not run", text)
         self.assertNotIn(key, text)
-        self.assertNotIn(key, win._reasoning_technical_label.get_text())
-        win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=1, total=42, reason="stopped"))
+        technical = win._reasoning_technical_label.get_text()
+        self.assertIn("Catalog revision:", technical)
+        self.assertIn("Starting control: override", technical)
+        self.assertNotIn(key, technical)
+        win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=1, total=84, reason="stopped"))
         win._open_capability("model-a")
         dialog = win._capability_dialog
-        dialog.source_entry.set_text("Updated claim after run")
         dialog.preset_dropdown.set_selected(dialog.preset_names.index("Reasoning enabled"))
         win._save_capability(dialog)
         win._reasoning_sweep_check.set_active(False)
@@ -3845,7 +3884,7 @@ class ReasoningWorkflowTests(UITestCase):
         win._protocol_dropdown.set_selected(1)
         win._profile_dropdown.set_selected(1)
         win._test_type.set_selected(1)
-        win._reasoning_declarations = ()
+        win._reasoning_overrides = ()
         win._model_discovery = {}
         win._reasoning_max_tokens_spin.set_value(1)
         win._render_reasoning_detail("model-a", 0)
@@ -3855,7 +3894,7 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertEqual(list(win._reasoning_rows), [("model-a", index) for index in range(7)])
         self.assertEqual(win._reasoning_rows[("model-a", 0)].get_child().get_child_at(0, 0).get_text(),
                          'Configured control')
-        self.assertIn("Saved claim [redacted]", win._reasoning_technical_label.get_text())
+        self.assertIn("Starting control: override", win._reasoning_technical_label.get_text())
         self.assertEqual(win._progress.get_fraction(), 0)
         win2 = self.ready_reasoning(claims={f"model-{key}": ('{"mandatory":false,"supported_efforts":["none","high"]}',)}, key=key)
         self.start_without_worker(win2)
@@ -3864,7 +3903,7 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertIn(("model-[redacted]", 0), win2._reasoning_rows)
         win2.destroy()
 
-    def test_findings_counts_all_slots_and_skipped_history(self):
+    def test_findings_counts_all_slots(self):
         win = self.ready_reasoning()
         self.start_without_worker(win)
         self.complete(win, off=0, on=0)
@@ -3879,8 +3918,8 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertIn("Acceptance: Accepted", detail)
         self.assertIn("Reasoning-token count: 0", detail)
         self.assertIn("zero: 3", detail)
-        self.assertIn("42 of 42 checks resolved · 42 requests sent · 0 skipped", win._reasoning_progress_count.get_text())
-        self.assertEqual(win._waiting_states["reasoning"]["model-b"], "Not run · No provider claim that reasoning can be turned off")
+        self.assertIn("84 of 84 checks resolved · 84 requests sent · 0 skipped", win._reasoning_progress_count.get_text())
+        self.assertEqual(win._waiting_states["reasoning"]["model-b"], "Finished · 42/42 requests sent.")
         self.assertEqual(win._waiting_states["reasoning"]["model-a"], "Finished · 42/42 requests sent.")
         self.assertEqual(win._reasoning_status.get_text(),
                          "Finished. Select a model to review its controls and reported evidence.")
@@ -3888,34 +3927,40 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertFalse(win._reasoning_technical.get_expanded())
         self.assertEqual(win._reasoning_content_stack.get_visible_child_name(), "content")
 
-    def test_stop_auth_error_retention_and_worker_exception_redaction(self):
-        for terminal in ("stopped", "auth", "error"):
+    def test_stop_error_and_auth_failure_retention(self):
+        for terminal in ("stopped", "error", "completed-with-auth-error"):
             with self.subTest(terminal=terminal):
                 win = self.ready_reasoning()
                 self.start_without_worker(win)
-                attempt = ReasoningAttempt(model="model-a", variant_index=0, prompt_index=1, mode="off", result=self.evidence(tokens=8))
-                win._handle_reasoning_progress(ReasoningProgress(kind="probe_finished", model="model-a", prompt_index=1, mode="off", completed=1, total=42, attempt=attempt, variant_index=0))
+                result = (self.evidence(tokens=8) if terminal != "completed-with-auth-error"
+                          else self.evidence(status="http_error", http=401, tokens=None,
+                                             content="", complete=False, error="Invalid API key."))
+                attempt = ReasoningAttempt(model="model-a", variant_index=0, prompt_index=1, mode="off", result=result)
+                win._handle_reasoning_progress(ReasoningProgress(kind="probe_finished", model="model-a", prompt_index=1, mode="off", completed=1, total=84, attempt=attempt, variant_index=0))
                 if terminal == "stopped":
                     old_speed_status = win._run_status.get_text()
                     win._on_stop(win._stop_button)
                     self.assertTrue(win._stop_event.is_set())
                     self.assertEqual(win._run_status.get_text(), old_speed_status)
                     self.assertIn("Stopping", win._reasoning_status.get_text())
-                if terminal == "error":
+                    win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=1, total=84, reason="stopped"))
+                elif terminal == "error":
                     win._events.put(("reasoning_error", "worker failed"))
                     win._drain_events()
                 else:
                     win._connection_expander.set_expanded(False)
-                    win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=1, total=42, reason=terminal))
+                    win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=1, total=84, reason="completed"))
                 self.assertFalse(win._queue_active)
                 self.assertEqual(len(win._reasoning_attempts), 1)
-                self.assertEqual(win._reasoning_rows[("model-a", 0)].summary.off_status, "Reasoning observed despite off")
+                expected_off = "Inconclusive" if terminal == "completed-with-auth-error" else "Reasoning observed despite off"
+                self.assertEqual(win._reasoning_rows[("model-a", 0)].summary.off_status, expected_off)
                 self.assertEqual(win._reasoning_rows[("model-a", 0)].summary.on_status, "Inconclusive")
                 unrun = win._reasoning_rows[("model-a", 1)].summary
                 self.assertEqual((unrun.off_acceptance, unrun.off_status, unrun.attempted), ("Unknown", "Inconclusive", 0))
-                if terminal == "auth":
-                    self.assertEqual(win._reasoning_status.get_text(), AUTH_TEXT)
-                    self.assertTrue(win._connection_expander.get_expanded())
+                if terminal == "completed-with-auth-error":
+                    self.assertIn("Finished with request errors. Later controls were still tested.",
+                                  win._reasoning_status.get_text())
+                    self.assertFalse(win._connection_expander.get_expanded())
                 win.destroy()
         win = self.ready_reasoning()
         with mock.patch.object(window, "run_reasoning_queue", side_effect=RuntimeError("echo secret-value")):
@@ -3939,14 +3984,12 @@ class ReasoningWorkflowTests(UITestCase):
         win._drain_events()
         self.assertFalse(win._queue_active)
 
-    def test_rejection_skips_unknown_and_zero_remain_distinct(self):
+    def test_rejected_unknown_unrun_and_zero_remain_distinct(self):
         win = self.ready_reasoning()
         self.start_without_worker(win)
         attempts = [
             ReasoningAttempt(model="model-a", variant_index=0, prompt_index=1, mode="off",
                              result=self.evidence(status="http_error", http=400, tokens=None)),
-            ReasoningAttempt(model="model-a", variant_index=0, prompt_index=2, mode="off", skip_reason=REJECTION_SKIP_REASON),
-            ReasoningAttempt(model="model-a", variant_index=0, prompt_index=3, mode="off", skip_reason=REJECTION_SKIP_REASON),
         ]
         attempts += [ReasoningAttempt(model="model-a", variant_index=0, prompt_index=index, mode="on",
                                       result=self.evidence(tokens=None)) for index in range(1, 4)]
@@ -3957,7 +4000,6 @@ class ReasoningWorkflowTests(UITestCase):
             ReasoningAttempt(model="model-a", variant_index=2, prompt_index=1, mode="off", result=self.evidence(tokens=0)),
             ReasoningAttempt(model="model-a", variant_index=2, prompt_index=2, mode="off",
                              result=self.evidence(status="http_error", http=400, tokens=None)),
-            ReasoningAttempt(model="model-a", variant_index=2, prompt_index=3, mode="off", skip_reason=REJECTION_SKIP_REASON),
         ]
         attempts += [ReasoningAttempt(model="model-a", variant_index=2, prompt_index=index, mode="on",
                                       result=self.evidence(tokens=None)) for index in range(1, 4)]
@@ -3970,29 +4012,32 @@ class ReasoningWorkflowTests(UITestCase):
                 ReasoningProgress(kind="probe_finished", model="model-a", prompt_index=attempt.prompt_index, mode=attempt.mode, completed=index, total=42,
                                   attempt=attempt, variant_index=attempt.variant_index)
             )
-        win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=42, total=42, reason="completed"))
+        win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=39, total=42, reason="stopped"))
         summary0 = win._reasoning_rows[("model-a", 0)].summary
         self.assertEqual((summary0.off_acceptance, summary0.off_status, summary0.on_acceptance, summary0.on_status),
                          ("Rejected", "Request rejected", "Accepted", "Inconclusive"))
-        self.assertEqual((summary0.attempted, summary0.resolved), (4, 6))
+        self.assertEqual((summary0.attempted, summary0.resolved), (4, 4))
         summary1 = win._reasoning_rows[("model-a", 1)].summary
         self.assertEqual((summary1.off_acceptance, summary1.off_status, summary1.on_status),
                          ("Accepted", "Off observed", "Reasoning observed"))
         summary2 = win._reasoning_rows[("model-a", 2)].summary
         self.assertEqual((summary2.off_acceptance, summary2.off_status, summary2.attempted, summary2.resolved),
-                         ("Mixed", "Request rejected", 5, 6))
-        self.assertIn("39 requests sent · 3 skipped", win._reasoning_progress_count.get_text())
-        self.assertIn(f"Skipped: {REJECTION_SKIP_REASON}", win._reasoning_detail_label.get_text())
-        self.assertIn("unknown: 3", win._reasoning_detail_label.get_text())
-        self.assertTrue(win._waiting_states["reasoning"]["model-a"].startswith("Finished with errors"))
+                         ("Mixed", "Request rejected", 5, 5))
+        self.assertIn("39 requests sent · 0 skipped", win._reasoning_progress_count.get_text())
+        self.assertTrue(win._waiting_states["reasoning"]["model-a"].startswith("Stopped"))
+        win._reasoning_variant_list.select_row(win._reasoning_rows[("model-a", 0)])
+        self.assertIn("accepted: 0 · rejected: 1 · unknown: 0 · skipped: 0 · not run: 2",
+                      win._reasoning_detail_label.get_text())
+        self.assertIn("Off evidence: observed: 0 · zero: 0 · unknown: 1 · skipped: 0 · not run: 2",
+                      win._reasoning_detail_label.get_text())
+        self.assertIn("Prompt 2 · off", win._reasoning_detail_label.get_text())
+        self.assertIn("Not run", win._reasoning_detail_label.get_text())
         win._reasoning_variant_list.select_row(win._reasoning_rows[("model-a", 2)])
         self.assertIn("Off acceptance: Mixed", win._reasoning_detail_label.get_text())
-        self.assertIn("accepted: 1 · rejected: 1 · unknown: 0 · skipped: 1 · not run: 0",
+        self.assertIn("accepted: 1 · rejected: 1 · unknown: 0 · skipped: 0 · not run: 1",
                       win._reasoning_detail_label.get_text())
-        self.assertIn("Off evidence: observed: 0 · zero: 1 · unknown: 1 · skipped: 1 · not run: 0",
+        self.assertIn("Off evidence: observed: 0 · zero: 1 · unknown: 1 · skipped: 0 · not run: 1",
                       win._reasoning_detail_label.get_text())
-        self.assertNotIn("Off evidence: observed: 0 · zero: 1 · unknown: 0 · rejected: 1",
-                         win._reasoning_detail_label.get_text())
 
     def test_replacement_cancel_and_replace_preserve_other_workflows(self):
         win = self.ready_reasoning()
@@ -4021,11 +4066,11 @@ class ReasoningWorkflowTests(UITestCase):
         self.answer_replacement(dialog, True)
         self.assertEqual(win._reasoning_attempts, [])
         self.assertIsNot(win._snapshots["reasoning"], snapshot)
-        self.assertEqual(dict(win._snapshots["reasoning"].settings)["Requests planned"], 6)
+        self.assertEqual(dict(win._snapshots["reasoning"].settings)["Requests planned"], 12)
         self.assertEqual(list(win._reasoning_rows), [("model-a", 0)])
         self.assertEqual(win._records, [speed])
         self.assertIs(win._snapshots["latency"], speed_snapshot)
-        win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", total=6, reason="stopped"))
+        win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", total=12, reason="stopped"))
         self.assertTrue(win._has_results("reasoning"))
         dialog = self.open_replacement(win)
         self.assertIsNotNone(dialog)
@@ -4033,6 +4078,7 @@ class ReasoningWorkflowTests(UITestCase):
 
     def test_two_variant_rows_isolation_selection_and_accessibility(self):
         win = self.ready_reasoning()
+        win._model_checkboxes[1].set_active(False)
         paned = win._result_panes_by_mode["reasoning"]
         header = self.find_widget(win._reasoning_variants_expander.get_child(),
             lambda widget: isinstance(widget, Gtk.Grid) and widget.get_child_at(0, 0) is not None)
@@ -4063,8 +4109,6 @@ class ReasoningWorkflowTests(UITestCase):
         v1_attempts = [
             ReasoningAttempt(model="model-a", variant_index=1, prompt_index=1, mode="off",
                              result=self.evidence(status="http_error", http=400, tokens=None, error="V1_ERR")),
-            ReasoningAttempt(model="model-a", variant_index=1, prompt_index=2, mode="off", skip_reason=REJECTION_SKIP_REASON),
-            ReasoningAttempt(model="model-a", variant_index=1, prompt_index=3, mode="off", skip_reason=REJECTION_SKIP_REASON),
         ]
         for offset, attempt in enumerate(v1_attempts, 7):
             win._handle_reasoning_progress(
@@ -4082,7 +4126,8 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertNotIn("V0_REASON", detail_4)
         self.assertNotIn("V1_ERR", detail_4)
         tech_4 = win._reasoning_technical_label.get_text()
-        self.assertIn("Origin: Exploratory control", tech_4)
+        self.assertIn("Variant: Exploratory control 4", tech_4)
+        self.assertIn("Starting control: metadata", tech_4)
         self.assertIn(f"Off JSON: {variants[4].off_json}", tech_4)
         self.assertIn(f"On JSON: {variants[4].on_json}", tech_4)
         with self.accessible_calls() as calls:
@@ -4107,7 +4152,7 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertNotIn(variants[1].off_json, label_1)
         self.assertIn("Off acceptance: Rejected", label_1)
         self.assertIn("Off finding: Request rejected", label_1)
-        self.assertIn("Requests sent: 1/6. Checks resolved: 3/6", label_1)
+        self.assertIn("Requests sent: 1/6. Checks resolved: 1/6", label_1)
         self.assertIn("Exploratory control", label_4)
         self.assertNotIn(variants[4].off_json, label_4)
         self.assertIn("Off acceptance: Accepted", label_4)
@@ -4124,16 +4169,15 @@ class ReasoningWorkflowTests(UITestCase):
         win = self.ready_reasoning()
         win._open_capability("model-b")
         dialog = win._capability_dialog
-        dialog.source_entry.set_text("Vendor docs")
         dialog.preset_dropdown.set_selected(dialog.preset_names.index("Advanced JSON"))
         dialog.off_view.get_buffer().set_text('{"reasoning":{"enabled":false}}')
         dialog.on_view.get_buffer().set_text('{"reasoning":{"enabled":true,"effort":"max"}}')
         win._save_capability(dialog)
-        self.assertIn("2 eligible of 2 selected · up to 90 requests", win._start_hint.get_text())
+        self.assertIn("2 testable of 2 selected · up to 90 requests", win._start_hint.get_text())
         win._reasoning_sweep_check.set_active(False)
-        self.assertIn("2 eligible of 2 selected · up to 12 requests", win._start_hint.get_text())
+        self.assertIn("2 testable of 2 selected · up to 12 requests", win._start_hint.get_text())
         win._reasoning_sweep_check.set_active(True)
-        self.assertIn("2 eligible of 2 selected · up to 90 requests", win._start_hint.get_text())
+        self.assertIn("2 testable of 2 selected · up to 90 requests", win._start_hint.get_text())
         self.start_without_worker(win)
         settings = dict(win._snapshots["reasoning"].settings)
         self.assertEqual(settings["Requests planned"], 90)
@@ -4219,68 +4263,78 @@ class ReasoningWorkflowTests(UITestCase):
             "ignore-on": ("Off observed", "Enabled reasoning not observed"),
             "no-usage": ("Inconclusive", "Inconclusive"),
         }
-        expected_pairs = [
+        cc_catalogue = (
+            ({"reasoning_effort": "none"}, {"reasoning_effort": "high"}),
             ({"reasoning": {"effort": "none"}}, {"reasoning": {"effort": "high"}}),
-        ]
-        if sweep:
-            if protocol == CHAT_COMPLETIONS:
-                expected_pairs.extend((
-                    ({"reasoning_effort": "none"}, {"reasoning_effort": "high"}),
-                    ({"reasoning": {"enabled": False}}, {"reasoning": {"enabled": True}}),
-                    ({"thinking": {"type": "disabled"}}, {"thinking": {"type": "enabled"}}),
-                    ({"enable_thinking": False}, {"enable_thinking": True}),
-                    ({"chat_template_kwargs": {"enable_thinking": False}}, {"chat_template_kwargs": {"enable_thinking": True}}),
-                    ({"chat_template_kwargs": {"thinking": False}}, {"chat_template_kwargs": {"thinking": True}}),
-                ))
-            else:
-                expected_pairs.append(({"reasoning": {"enabled": False}}, {"reasoning": {"enabled": True}}))
-        expected_requests = len(expected_pairs) * len(PROMPTS) * 2
+            ({"reasoning": {"enabled": False}}, {"reasoning": {"enabled": True}}),
+            ({"thinking": {"type": "disabled"}}, {"thinking": {"type": "enabled"}}),
+            ({"enable_thinking": False}, {"enable_thinking": True}),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, {"chat_template_kwargs": {"enable_thinking": True}}),
+            ({"chat_template_kwargs": {"thinking": False}}, {"chat_template_kwargs": {"thinking": True}}),
+        )
+        responses_pairs = (
+            ({"reasoning": {"effort": "none"}}, {"reasoning": {"effort": "high"}}),
+            ({"reasoning": {"enabled": False}}, {"reasoning": {"enabled": True}}),
+        )
+        if protocol == RESPONSES:
+            pairs_by_model = {"mock-fast": responses_pairs, "mock-slow": responses_pairs}
+        elif sweep:
+            pairs_by_model = {"mock-fast": (cc_catalogue[1], *cc_catalogue[:1], *cc_catalogue[2:]),
+                              "mock-slow": cc_catalogue}
+        else:
+            pairs_by_model = {"mock-fast": (cc_catalogue[1],), "mock-slow": (cc_catalogue[0],)}
+        models = ("mock-fast", "mock-slow")
+        total_requests = sum(len(pairs) * len(PROMPTS) * 2 for pairs in pairs_by_model.values())
         dialect_keys = {"reasoning_effort", "reasoning", "thinking", "enable_thinking", "chat_template_kwargs"}
         win._start_button.emit("clicked")
-        self.pump_until(lambda: not win._queue_active and len(win._reasoning_attempts) == expected_requests,
+        self.pump_until(lambda: not win._queue_active and len(win._reasoning_attempts) == total_requests,
                         f"{protocol} {behavior} reasoning completion")
-        self.assertEqual(len(server.request_log), expected_requests)
-        self.assertEqual({body["model"] for body in server.request_log}, {"mock-fast"})
-        self.assertEqual(
-            win._reasoning_variants["mock-fast"],
-            tuple(
+        self.assertEqual(len(server.request_log), total_requests)
+        self.assertEqual({body["model"] for body in server.request_log}, set(models))
+        offset = 0
+        for model in models:
+            pairs = pairs_by_model[model]
+            expected_requests = len(pairs) * len(PROMPTS) * 2
+            bodies = server.request_log[offset:offset + expected_requests]
+            offset += expected_requests
+            for index, body in enumerate(bodies):
+                variant_index, slot = divmod(index, len(PROMPTS) * 2)
+                prompt_index, mode_index = divmod(slot, 2)
+                controls = pairs[variant_index][mode_index]
+                for field, value in controls.items():
+                    self.assertEqual(body[field], value)
+                self.assertTrue((dialect_keys - set(controls)).isdisjoint(body))
+                self.assertEqual(body["max_completion_tokens" if protocol == CHAT_COMPLETIONS else "max_output_tokens"], 4096)
+                self.assertNotIn("max_tokens", body)
+                self.assertTrue(body["stream"])
+                if protocol == CHAT_COMPLETIONS:
+                    self.assertEqual(body["messages"], [{"role": "user", "content": PROMPTS[prompt_index]}])
+                    self.assertEqual(body["stream_options"], {"include_usage": True})
+                else:
+                    self.assertEqual(body["input"], PROMPTS[prompt_index])
+        for model in models:
+            pairs = pairs_by_model[model]
+            self.assertEqual(win._reasoning_variants[model], tuple(
                 ReasoningVariant(
                     off_json=json.dumps(off_fields, sort_keys=True, separators=(",", ":")),
                     on_json=json.dumps(on_fields, sort_keys=True, separators=(",", ":")),
                 )
-                for off_fields, on_fields in expected_pairs
-            ),
-        )
-        for index, body in enumerate(server.request_log):
-            variant_index, slot = divmod(index, len(PROMPTS) * 2)
-            prompt_index, mode_index = divmod(slot, 2)
-            controls = expected_pairs[variant_index][mode_index]
-            for field, value in controls.items():
-                self.assertEqual(body[field], value)
-            self.assertTrue((dialect_keys - set(controls)).isdisjoint(body))
-            self.assertEqual(body["max_completion_tokens" if protocol == CHAT_COMPLETIONS else "max_output_tokens"], 4096)
-            self.assertNotIn("max_tokens", body)
-            self.assertTrue(body["stream"])
-            if protocol == CHAT_COMPLETIONS:
-                self.assertEqual(body["messages"], [{"role": "user", "content": PROMPTS[prompt_index]}])
-                self.assertEqual(body["stream_options"], {"include_usage": True})
-            else:
-                self.assertEqual(body["input"], PROMPTS[prompt_index])
-        self.assertEqual(list(win._reasoning_rows), [("mock-fast", index) for index in range(len(expected_pairs))])
-        for variant_index, (off_fields, _on_fields) in enumerate(expected_pairs):
-            row = win._reasoning_rows[("mock-fast", variant_index)]
-            summary = row.summary
-            self.assertEqual((summary.off_acceptance, summary.on_acceptance), ("Accepted", "Accepted"))
-            self.assertEqual((summary.off_status, summary.on_status), expected[behavior])
-            self.assertEqual((summary.attempted, summary.resolved), (6, 6))
-            origin = "Configured control" if variant_index == 0 else f"Exploratory control {variant_index}"
-            grid = row.get_child()
-            self.assertEqual(grid.get_child_at(0, 0).get_text(), origin)
-            self.assertEqual(grid.get_child_at(1, 0).get_text(), "Accepted")
-            self.assertEqual(grid.get_child_at(4, 0).get_text(), "6/6")
-        self.assertEqual(win._waiting_states["reasoning"]["mock-fast"],
-                         f"Finished · {expected_requests}/{expected_requests} requests sent.")
-        self.assertEqual(win._waiting_states["reasoning"]["mock-slow"], "Not run · No provider claim that reasoning can be turned off")
+                for off_fields, on_fields in pairs
+            ))
+            for variant_index in range(len(pairs)):
+                summary = win._reasoning_summaries[(model, variant_index)]
+                self.assertEqual((summary.off_acceptance, summary.on_acceptance), ("Accepted", "Accepted"))
+                self.assertEqual((summary.off_status, summary.on_status), expected[behavior])
+                self.assertEqual((summary.attempted, summary.resolved), (6, 6))
+        self.assertEqual(list(win._reasoning_rows),
+                         [("mock-fast", index) for index in range(len(pairs_by_model["mock-fast"]))])
+        win._reasoning_list.select_row(win._reasoning_model_rows["mock-slow"])
+        self.assertEqual(list(win._reasoning_rows),
+                         [("mock-slow", index) for index in range(len(pairs_by_model["mock-slow"]))])
+        for model in models:
+            count = len(pairs_by_model[model]) * len(PROMPTS) * 2
+            self.assertEqual(win._waiting_states["reasoning"][model],
+                             f"Finished · {count}/{count} requests sent.")
         self.assertNotIn("test-key", repr(win._snapshots["reasoning"]))
         self.assertNotIn("test-key", repr(win._reasoning_eligibility))
         self.assertNotIn("test-key", repr(win._reasoning_variants))
@@ -4297,24 +4351,24 @@ class ReasoningWorkflowTests(UITestCase):
                     self.assert_loopback_result(server, win, protocol, behavior)
                     win.destroy()
 
-    def test_real_loopback_single_control_mode_sends_six_requests(self):
+    def test_real_loopback_single_control_mode_sends_twelve_requests(self):
         server, win, _state = self.loopback_reasoning(CHAT_COMPLETIONS, "honor")
         self.assertTrue(win._reasoning_sweep_check.get_active())
-        self.assertIn("1 eligible of 2 selected · up to 42 requests", win._start_hint.get_text())
+        self.assertIn("2 testable of 2 selected · up to 84 requests", win._start_hint.get_text())
         win._reasoning_sweep_check.set_active(False)
-        self.assertIn("1 eligible of 2 selected · up to 6 requests", win._start_hint.get_text())
+        self.assertIn("2 testable of 2 selected · up to 12 requests", win._start_hint.get_text())
         self.assert_loopback_result(server, win, CHAT_COMPLETIONS, "honor", sweep=False)
         win.destroy()
 
-    def test_real_loopback_id_only_saved_declaration_reopens_without_metadata(self):
+    def test_real_loopback_id_only_override_reopens_without_metadata(self):
         server, win, state = self.loopback_reasoning(CHAT_COMPLETIONS, "honor", metadata=False)
-        self.assertFalse(win._start_button.get_sensitive())
+        self.assertTrue(win._start_button.get_sensitive())
         win._open_capability("mock-fast")
         dialog = win._capability_dialog
-        dialog.source_entry.set_text("Endpoint documentation supplied by operator")
         dialog.preset_dropdown.set_selected(dialog.preset_names.index("Reasoning effort"))
         win._save_capability(dialog)
         self.assertTrue(win._start_button.get_sensitive())
+        self.assertEqual(win._reasoning_overrides[0].model, "mock-fast")
         win._save_config()
         win.destroy()
         _app, reopened = self.make_window(state)
@@ -4324,10 +4378,12 @@ class ReasoningWorkflowTests(UITestCase):
         self.pump_until(lambda: reopened._models_fetched and not reopened._fetching, "ID-only rediscovery")
         self.assertEqual(reopened._model_discovery["mock-fast"].reasoning_claims, ())
         self.assertEqual(reopened._checked_models(), ["mock-fast", "mock-slow"])
-        self.assertEqual(dict(reopened._editable_reasoning(["mock-fast"]))["mock-fast"].target.claim_source, "Sourced declaration")
+        reopened_eligible = dict(reopened._editable_reasoning(["mock-fast"]))["mock-fast"]
+        self.assertEqual(reopened_eligible.target.control_origin, "override")
         self.assertTrue(reopened._reasoning_sweep_check.get_active())
         reopened._open_capability("mock-fast")
-        self.assertEqual(reopened._capability_dialog.source_entry.get_text(), "Endpoint documentation supplied by operator")
+        self.assertEqual(self.buffer_text(reopened._capability_dialog.off_view.get_buffer()),
+                         '{"reasoning":{"effort":"none"}}')
         reopened._capability_dialog.close()
         self.assert_loopback_result(server, reopened, CHAT_COMPLETIONS, "honor")
 
@@ -4479,34 +4535,35 @@ class BeginnerReasoningTests(UITestCase):
     evidence = staticmethod(ReasoningWorkflowTests.evidence)
     complete = ReasoningWorkflowTests.complete
 
-    def test_capability_disclosures_associations_and_source_error_announcement(self):
+    def test_capability_disclosures_associations_and_error_announcement(self):
         win = self.ready_reasoning()
         row = win._model_rows[1]
         self.assertEqual(row.capability_button.get_label(), "Review reasoning support…")
         with self.accessible_calls() as calls:
             win._open_capability("model-b")
         dialog = win._capability_dialog
-        self.assertEqual(dialog.get_title(), "Reasoning support: model-b")
+        self.assertEqual(dialog.get_title(), "Reasoning controls: model-b")
         self.assertTrue(dialog.has_css_class(win._window_css_class))
         self.assertFalse(dialog.metadata_expander.get_expanded())
         self.assertFalse(dialog.controls_expander.get_expanded())
-        self.assertEqual(dialog.eligibility_label.get_text(), "No provider claim that reasoning can be turned off")
-        self.assertFalse(dialog.off_view.get_editable())
-        for text, widget in (("Provider documentation or source note", dialog.source_entry),
-                             ("Control preset", dialog.preset_dropdown)):
+        self.assertEqual(dialog.eligibility_label.get_text(), "Unknown support — exploratory check")
+        catalog = dialog.catalog_label.get_text()
+        self.assertIn(f"Catalog revision: {CATALOG_REVISION}", catalog)
+        self.assertIn("Matched ID: No exact match", catalog)
+        self.assertIn("Support: unknown", catalog)
+        self.assertIn("Starting control: generic", catalog)
+        self.assertIn("Catalog support is advisory, not a test result", self.find_label(
+            dialog, "Catalog support is advisory, not a test result. Unknown or reasoning-only models "
+                    "can still receive an exploratory check. Endpoint availability is separate.").get_text())
+        self.assertFalse(hasattr(dialog, "source_entry"))
+        self.assertEqual(dialog.off_view.get_editable(), False)
+        for text, widget in (("Control preset", dialog.preset_dropdown),):
             self.assertIs(self.find_label(dialog, text).get_mnemonic_widget(), widget)
         for text, widget in (("Exact off JSON", dialog.off_view), ("Exact on JSON", dialog.on_view)):
             self.assertIs(self.find_label(dialog.controls_expander.get_child(), text).get_mnemonic_widget(), widget)
-        with mock.patch.object(win, "_announce_status") as announce, mock.patch.object(dialog.source_entry, "grab_focus") as focus:
-            win._save_capability(dialog)
-        self.assertIn("source is required", dialog.source_error.get_text())
-        focus.assert_called_once()
-        announce.assert_called_once_with(dialog.source_error.get_text())
-        self.assertFalse(dialog.controls_expander.get_expanded())
         dialog.preset_dropdown.set_selected(dialog.preset_names.index("Advanced JSON"))
         self.assertTrue(dialog.controls_expander.get_expanded())
         self.assertTrue(dialog.off_view.get_editable())
-        dialog.source_entry.set_text("Provider note, not a URL")
         dialog.off_view.get_buffer().set_text("invalid JSON")
         dialog.controls_expander.set_expanded(False)
         with mock.patch.object(win, "_announce_status") as announce, mock.patch.object(dialog.error_label, "grab_focus") as focus:
@@ -4514,8 +4571,15 @@ class BeginnerReasoningTests(UITestCase):
         self.assertTrue(dialog.controls_expander.get_expanded())
         focus.assert_called_once()
         announce.assert_called_once_with(dialog.error_label.get_text())
-        self.assertEqual(dialog.source_entry.get_text(), "Provider note, not a URL")
         self.assertEqual(self.buffer_text(dialog.off_view.get_buffer()), "invalid JSON")
+        self.assertEqual(win._reasoning_overrides, ())
+        dialog.off_view.get_buffer().set_text('{"reasoning":{"enabled":false}}')
+        dialog.on_view.get_buffer().set_text('{"reasoning":{"enabled":true}}')
+        win._save_capability(dialog)
+        self.assertIsNone(win._capability_dialog)
+        self.assertEqual(len(win._reasoning_overrides), 1)
+        self.assertEqual(win._model_rows[1].reasoning_annotation.get_text(), "Saved reasoning override")
+        self.assertTrue(row.capability_button.get_sensitive())
 
     def test_model_first_selection_preserves_exploration_and_isolates_evidence(self):
         claim = ('{"mandatory":false,"supported_efforts":["none","high"]}',)
@@ -4546,6 +4610,7 @@ class BeginnerReasoningTests(UITestCase):
 
     def test_single_control_keeps_evidence_but_hides_variant_comparison(self):
         win = self.ready_reasoning()
+        win._model_checkboxes[1].set_active(False)
         win._reasoning_sweep_check.set_active(False)
         self.start_without_worker(win)
         self.complete(win)
@@ -4572,14 +4637,14 @@ class BeginnerReasoningTests(UITestCase):
         win._reasoning_max_tokens_spin.set_value(8192)
         dialog = self.open_replacement(win)
         text = dialog.current_preview.get_text()
-        for value in ("Requests planned: 6", "Max output tokens: 8192", "Parameter sweep: False",
-                      "Eligible models: model-a", "model-b skipped: No provider claim", PROMPTS[0], PROMPTS[2]):
+        for value in ("Requests planned: 12", "Max output tokens: 8192", "Parameter sweep: False",
+                      "Testable models: model-a, model-b", PROMPTS[0], PROMPTS[2]):
             self.assertIn(value, text)
         self.assertTrue(dialog.controls_expander.get_visible())
         self.assertFalse(dialog.controls_expander.get_expanded())
         self.assertIn('model-a variant 1 off JSON:', dialog.controls_expander.get_child().get_text())
         self.assertNotIn("off JSON", text)
-        self.assertIn("Requests planned: 42", dialog.original_preview.get_text())
+        self.assertIn("Requests planned: 84", dialog.original_preview.get_text())
         self.assertIs(win._snapshots["reasoning"], original)
         dialog.cancel_button.emit("clicked")
 
@@ -4722,26 +4787,26 @@ class ReasoningRefinementEdgeTests(UITestCase):
     evidence = staticmethod(ReasoningWorkflowTests.evidence)
     complete = ReasoningWorkflowTests.complete
 
-    def test_source_and_exact_controls_in_preview_are_redacted_without_leaking_unrelated_declarations(self):
-        key = "none"
+    def test_override_controls_in_preview_are_redacted_without_leaking_unrelated_overrides(self):
+        key = "high"
         win = self.ready_reasoning(key=key)
         self.start_without_worker(win)
         self.complete(win)
         profile, scope, protocol = win._discovery_scope()
-        declaration = ReasoningDeclaration(profile, scope, protocol, "model-a", "Provider " + key,
-            '{"reasoning":{"effort":"none"}}',
-            '{"reasoning":{"effort":"high"}}')
-        unrelated = ReasoningDeclaration("b" * 32, scope, protocol, "other-model", "unrelated-private-source",
-                                        declaration.off_json, declaration.on_json)
-        win._reasoning_declarations = (declaration, unrelated)
+        override = ReasoningOverride(profile, scope, protocol, "model-a",
+            '{"reasoning":{"enabled":false}}',
+            '{"reasoning":{"enabled":true,"effort":"high"}}')
+        unrelated = ReasoningOverride("b" * 32, scope, protocol, "other-model",
+            '{"reasoning":{"enabled":false}}',
+            '{"reasoning":{"enabled":true,"effort":"unrelated-private-value"}}')
+        win._reasoning_overrides = (override, unrelated)
         dialog = self.open_replacement(win)
         self.assertIsNotNone(dialog)
         preview = dialog.current_preview.get_text() + dialog.controls_expander.get_child().get_text()
-        self.assertIn("Provider [redacted]", preview)
         self.assertIn('"effort":"[redacted]"', preview)
         self.assertNotIn(key, preview)
-        self.assertNotIn("unrelated-private-source", preview)
-        self.assertEqual(win._reasoning_declarations, (declaration, unrelated))
+        self.assertNotIn("unrelated-private-value", preview)
+        self.assertEqual(win._reasoning_overrides, (override, unrelated))
         dialog.cancel_button.emit("clicked")
 
     def test_new_check_resets_model_variant_selection_and_collapses_comparison(self):
@@ -4758,25 +4823,26 @@ class ReasoningRefinementEdgeTests(UITestCase):
         self.assertEqual(win._reasoning_summaries[("model-a", 0)].attempted, 0)
         win._queue_active = False
 
-    def test_metadata_qualifies_without_note_but_mandatory_claim_cannot_be_overridden(self):
+    def test_metadata_advises_without_vetoing_catalog_or_saved_controls(self):
         win = self.ready_reasoning()
         win._open_capability("model-a")
         dialog = win._capability_dialog
-        self.assertIsNotNone(self.find_label(dialog,
-            "A blank source saves control choices only because the endpoint metadata already qualifies."))
+        self.assertIn("Support: unknown", dialog.catalog_label.get_text())
+        self.assertIn("Starting control: metadata", dialog.catalog_label.get_text())
         win._save_capability(dialog)
         self.assertIsNone(win._capability_dialog)
         self.assertTrue(win._start_button.get_sensitive())
+        self.assertEqual(win._model_rows[0].reasoning_annotation.get_text(), "Saved reasoning override")
         win._handle_models_ok([DiscoveredModel("model-a", ('{"mandatory":true}',))], win._discovery_scope())
+        self.assertTrue(win._start_button.get_sensitive())
         win._open_capability("model-a")
         dialog = win._capability_dialog
-        dialog.source_entry.set_text("Operator says off is possible")
-        with mock.patch.object(win, "_announce_status") as announce:
-            win._save_capability(dialog)
-        self.assertIs(win._capability_dialog, dialog)
-        self.assertIn("Conflicting claims", dialog.error_label.get_text())
-        self.assertFalse(win._start_button.get_sensitive())
-        announce.assert_called_once_with(dialog.error_label.get_text())
+        self.assertIn("Support: unknown", dialog.catalog_label.get_text())
+        dialog.preset_dropdown.set_selected(dialog.preset_names.index("Thinking type"))
+        win._save_capability(dialog)
+        self.assertIsNone(win._capability_dialog)
+        self.assertTrue(win._start_button.get_sensitive())
+        self.assertEqual(win._reasoning_overrides[0].off_json, '{"thinking":{"type":"disabled"}}')
 
 if __name__ == "__main__":
     unittest.main()

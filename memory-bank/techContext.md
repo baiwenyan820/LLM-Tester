@@ -21,7 +21,7 @@ Run from the project root:
 - Arch HTTP dependency (requires approval for privileged installation): `sudo pacman -S python-httpx`
 
 ## Persistence
-Profiles: `$XDG_CONFIG_HOME/llm-model-tester/profiles.json`, defaulting to `~/.config/llm-model-tester/profiles.json`; schema version 1. Last configuration: `$XDG_CONFIG_HOME/llm-model-tester/config.json`, schema version 1, mode 600. API keys are stored separately; measurement and detection results are not persisted.
+Profiles: `$XDG_CONFIG_HOME/llm-model-tester/profiles.json`, defaulting to `~/.config/llm-model-tester/profiles.json`; schema version 1. Last configuration: `$XDG_CONFIG_HOME/llm-model-tester/config.json`, schema version 2, mode 600; version-1 reasoning declarations migrate to scoped overrides without source notes, retaining invalid controls for correction/reset. Unsupported versions use defaults. API keys are stored separately; measurement and detection results are not persisted.
 
 ## Constraints
 Do not commit API keys, user profile data, or `node_modules`. Fingerprint detection requires a nonempty API key; latency comparison keeps an optional key. Detection runs only the project-local pinned detector and never installs or updates it. GUI validation requires a graphical desktop; persistent-key validation requires a working Secret Service. HTTP redirects are disabled in the UI client; environment proxy settings are respected. Never treat SSE chunks as exact tokens or estimate throughput when server token usage is absent. A detection ranking is relative to the detector's reference bank and is not proof of the upstream model's identity.

@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 import httpx
 
 from .api import CHAT_COMPLETIONS, PROTOCOLS, RESPONSES, DiscoveredModel, StreamResult, measure_stream
+from .reasoning_catalog import CATALOG_REVISION, CatalogSupport, lookup_support
 
 POSITIVE_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 PROMPT_SUITE = "reasoning-controls-v1"
@@ -17,16 +18,14 @@ PROMPTS: tuple[str, ...] = (
     "Five people A, B, C, D, and E occupy seats 1 through 5, one per seat. A is left of C. B is immediately right of D. E is not in an end seat. C is in seat 5. D is not in seat 1. List every valid left-to-right ordering, one per line, and nothing else.",
     "Find the minimum-cost path from S to T in this directed graph: S->A costs 4; S->B costs 2; B->A costs 1; A->C costs 5; B->C costs 8; B->D costs 10; C->D costs 2; D->T costs 3; C->T costs 6; A->T costs 15. Return only the total cost and the path.",
 )
-REJECTION_SKIP_REASON = "Request rejected earlier in this direction"
 
 
 @dataclass(frozen=True)
-class ReasoningDeclaration:
+class ReasoningOverride:
     profile_id: str
     endpoint_scope: str
     protocol: str
     model: str
-    source_note: str
     off_json: str
     on_json: str
 
@@ -34,10 +33,16 @@ class ReasoningDeclaration:
 @dataclass(frozen=True)
 class ReasoningTarget:
     model: str
-    claim_source: str
-    claim_json: str
     off_json: str
     on_json: str
+    catalog_revision: str = ""
+    canonical_id: str | None = None
+    support: str = "unknown"
+    control_origin: str = "generic"
+    conditions: str = ""
+    sources: tuple[tuple[str, str], ...] = ()
+    metadata_disagreement: str = ""
+    metadata_json: str = ""
 
 
 @dataclass(frozen=True)
@@ -181,18 +186,18 @@ def endpoint_scope(base_url: str) -> str:
     return hashlib.sha256(base_url.strip().rstrip("/").encode("utf-8")).hexdigest()
 
 
-def lookup_reasoning_declaration(
-    declarations: Sequence[ReasoningDeclaration], *, profile_id: str, endpoint_scope: str,
+def lookup_reasoning_override(
+    overrides: Sequence[ReasoningOverride], *, profile_id: str, endpoint_scope: str,
     protocol: str, model: str,
-) -> ReasoningDeclaration | ReasoningEligibility | None:
-    matches = set(
-        declaration for declaration in declarations
-        if (declaration.profile_id, declaration.endpoint_scope, declaration.protocol, declaration.model)
+) -> ReasoningOverride | ReasoningEligibility | None:
+    matches = [
+        override for override in overrides
+        if (override.profile_id, override.endpoint_scope, override.protocol, override.model)
         == (profile_id, endpoint_scope, protocol, model)
-    )
+    ]
     if len(matches) > 1:
-        return ReasoningEligibility("conflict", "Conflicting claims")
-    return next(iter(matches), None)
+        return ReasoningEligibility("invalid", "Duplicate reasoning overrides")
+    return matches[0] if matches else None
 
 
 def _metadata_claim(text: str) -> tuple[dict[str, object], bool]:
@@ -213,61 +218,128 @@ def _metadata_claim(text: str) -> tuple[dict[str, object], bool]:
     return claim, invalid
 
 
-def resolve_reasoning_target(
-    model: DiscoveredModel, declaration: ReasoningDeclaration | None, *, protocol: str,
-) -> ReasoningEligibility:
-    claims = [_metadata_claim(text) for text in dict.fromkeys(model.reasoning_claims)]
-    sourced = declaration is not None and isinstance(declaration.source_note, str) and bool(declaration.source_note.strip())
-    mandatory = any(claim.get("mandatory") is True for claim, _ in claims)
-    metadata_off = any(
-        claim.get("mandatory") is False
-        or isinstance(claim.get("supported_efforts"), list) and "none" in claim["supported_efforts"]
-        for claim, _ in claims
+def _metadata_claims(model: DiscoveredModel) -> list[tuple[dict[str, object], bool]]:
+    return [_metadata_claim(text) for text in dict.fromkeys(model.reasoning_claims)]
+
+
+def _claim_advertises_off(claim: dict[str, object]) -> bool:
+    if claim.get("mandatory") is True:
+        return False
+    return claim.get("mandatory") is False or (
+        isinstance(claim.get("supported_efforts"), list) and "none" in claim["supported_efforts"]
     )
-    if len(claims) > 1 or mandatory and (metadata_off or sourced):
-        return ReasoningEligibility("conflict", "Conflicting claims")
-    if mandatory:
-        return ReasoningEligibility("ineligible", "Reasoning is advertised as mandatory")
-    if any(invalid for _, invalid in claims):
-        return ReasoningEligibility("invalid", "Invalid capability metadata")
-    claim = claims[0][0] if claims else {}
+
+
+def _metadata_json(claims: Sequence[tuple[dict[str, object], bool]]) -> str:
+    if not claims:
+        return ""
+    values = [claim for claim, _ in claims]
+    return _canonical(values[0] if len(values) == 1 else values)
+
+
+def _metadata_pair(
+    claims: Sequence[tuple[dict[str, object], bool]], protocol: str,
+) -> tuple[str, str] | None:
+    if len(claims) != 1:
+        return None
+    claim, invalid = claims[0]
+    if invalid or not _claim_advertises_off(claim):
+        return None
     ladder = claim.get("supported_efforts")
-    if declaration is not None:
-        try:
-            off_json, on_json = validate_reasoning_controls(declaration.off_json, declaration.on_json, protocol=protocol)
-        except ValueError:
-            return ReasoningEligibility("invalid", "Invalid reasoning controls")
-        if isinstance(ladder, list):
-            for fields in (json.loads(off_json), json.loads(on_json)):
-                effort = fields.get("reasoning_effort")
-                if isinstance(fields.get("reasoning"), dict):
-                    effort = fields["reasoning"].get("effort")
-                if effort is not None and effort not in ladder:
-                    return ReasoningEligibility("conflict", "Conflicting claims")
-    elif metadata_off:
-        positives = [effort for effort in POSITIVE_EFFORTS if isinstance(ladder, list) and effort in ladder]
-        effort = "high" if "high" in positives else positives[-1] if positives else None
-        if isinstance(ladder, list) and "none" in ladder and effort is not None:
-            off, on = {"effort": "none"}, {"effort": effort}
-        else:
-            off, on = {"enabled": False}, {"enabled": True}
-            if effort is not None:
-                on["effort"] = effort
-        try:
-            off_json, on_json = validate_reasoning_controls(_canonical({"reasoning": off}), _canonical({"reasoning": on}), protocol=protocol)
-        except ValueError:
-            return ReasoningEligibility("invalid", "Invalid reasoning controls")
+    positives = [effort for effort in POSITIVE_EFFORTS if isinstance(ladder, list) and effort in ladder]
+    effort = "high" if "high" in positives else positives[-1] if positives else None
+    if isinstance(ladder, list) and "none" in ladder and effort is not None:
+        off, on = {"effort": "none"}, {"effort": effort}
     else:
-        return ReasoningEligibility("ineligible", "No advertised off capability")
-    if not metadata_off and not sourced:
-        return ReasoningEligibility("ineligible", "No advertised off capability")
-    source = "Endpoint metadata + sourced declaration" if metadata_off and sourced else "Endpoint metadata" if metadata_off else "Sourced declaration"
-    evidence: dict[str, object] = {}
-    if claim:
-        evidence["metadata"] = claim
-    if sourced and declaration is not None:
-        evidence["source_note"] = declaration.source_note
-    return ReasoningEligibility("eligible", "Advertised off capability", ReasoningTarget(model.id, source, _canonical(evidence), off_json, on_json))
+        off, on = {"enabled": False}, {"enabled": True}
+        if effort is not None:
+            on["effort"] = effort
+    try:
+        return validate_reasoning_controls(_canonical({"reasoning": off}), _canonical({"reasoning": on}), protocol=protocol)
+    except ValueError:
+        return None
+
+
+def _generic_pair(protocol: str) -> tuple[str, str]:
+    if protocol == RESPONSES:
+        return validate_reasoning_controls(
+            '{"reasoning":{"effort":"none"}}', '{"reasoning":{"effort":"high"}}', protocol=protocol,
+        )
+    return validate_reasoning_controls(
+        '{"reasoning_effort":"none"}', '{"reasoning_effort":"high"}', protocol=protocol,
+    )
+
+
+def _classification(catalog: CatalogSupport) -> tuple[str, str]:
+    if catalog.support == "off_capable":
+        return "catalog_off", "Catalog: reasoning can be off"
+    if catalog.support == "partial_off":
+        return "catalog_partial", "Catalog: partial off support"
+    if catalog.support == "reasoning_only":
+        return "catalog_reasoning_only", "Catalog: reasoning-only model"
+    return "unknown", "Unknown support - exploratory check"
+
+
+def _metadata_disagreement(
+    catalog: CatalogSupport, claims: Sequence[tuple[dict[str, object], bool]],
+) -> str:
+    if not claims:
+        return ""
+    if len(claims) > 1:
+        return "Multiple distinct endpoint capability claims ignored"
+    claim, invalid = claims[0]
+    advertised = _claim_advertises_off(claim)
+    if invalid:
+        return "Invalid endpoint metadata ignored"
+    if catalog.canonical_id is None:
+        return ""
+    if catalog.support in ("off_capable", "partial_off") and not advertised:
+        return "Endpoint metadata does not advertise off capability"
+    if catalog.support == "reasoning_only" and advertised:
+        return "Endpoint metadata advertises off for a reasoning-only model"
+    return ""
+
+
+def resolve_reasoning_target(
+    model: DiscoveredModel, override: ReasoningOverride | None, *, protocol: str,
+) -> ReasoningEligibility:
+    claims = _metadata_claims(model)
+    catalog = lookup_support(model.id)
+    disagreement = _metadata_disagreement(catalog, claims)
+    metadata_json = _metadata_json(claims)
+    status, reason = _classification(catalog)
+
+    def target(off_json: str, on_json: str, origin: str) -> ReasoningTarget:
+        return ReasoningTarget(
+            model.id,
+            off_json,
+            on_json,
+            CATALOG_REVISION,
+            catalog.canonical_id,
+            catalog.support if catalog.canonical_id is not None else "unknown",
+            origin,
+            catalog.conditions,
+            catalog.sources,
+            disagreement,
+            metadata_json,
+        )
+
+    if override is not None:
+        try:
+            off_json, on_json = validate_reasoning_controls(override.off_json, override.on_json, protocol=protocol)
+        except ValueError:
+            return ReasoningEligibility("invalid", "Invalid reasoning controls")
+        return ReasoningEligibility(status, "Saved reasoning override", target(off_json, on_json, "override"))
+
+    pair = catalog.responses_pair if protocol == RESPONSES else catalog.chat_pair
+    origin = "catalog"
+    if pair is None:
+        pair = _metadata_pair(claims, protocol)
+        origin = "metadata"
+    if pair is None:
+        pair = _generic_pair(protocol)
+        origin = "generic"
+    return ReasoningEligibility(status, reason, target(pair[0], pair[1], origin))
 
 
 def reasoning_presets(protocol: str) -> tuple[str, ...]:
@@ -401,50 +473,38 @@ def run_reasoning_queue(
         emit(ReasoningProgress(kind="model_started", model=target.model, completed=completed, total=total))
         for variant_index, variant in enumerate(variants):
             pair = (json.loads(variant.off_json), json.loads(variant.on_json))
-            rejected: set[str] = set()
             for prompt_index, prompt in enumerate(PROMPTS, 1):
                 for mode, fields in zip(("off", "on"), pair):
                     if stop.is_set():
                         done("stopped")
                         return
-                    if mode in rejected:
-                        attempt = ReasoningAttempt(
+                    emit(
+                        ReasoningProgress(
+                            kind="probe_started",
                             model=target.model,
-                            variant_index=variant_index,
                             prompt_index=prompt_index,
                             mode=mode,
-                            skip_reason=REJECTION_SKIP_REASON,
-                        )
-                    else:
-                        emit(
-                            ReasoningProgress(
-                                kind="probe_started",
-                                model=target.model,
-                                prompt_index=prompt_index,
-                                mode=mode,
-                                completed=completed,
-                                total=total,
-                                variant_index=variant_index,
-                            )
-                        )
-                        if stop.is_set():
-                            done("stopped")
-                            return
-                        result = measure_stream(
-                            client, base_url=base_url, api_key=api_key, model=target.model,
-                            protocol=config.protocol, prompt=prompt, max_tokens=config.max_tokens,
-                            request_usage=True, stall_timeout_s=config.timeout_s, max_duration_s=config.timeout_s,
-                            should_stop=stop.is_set, reasoning_fields=fields,
-                        )
-                        attempt = ReasoningAttempt(
-                            model=target.model,
+                            completed=completed,
+                            total=total,
                             variant_index=variant_index,
-                            prompt_index=prompt_index,
-                            mode=mode,
-                            result=_redact_result(result, api_key),
                         )
-                        if result.http_status in (400, 422):
-                            rejected.add(mode)
+                    )
+                    if stop.is_set():
+                        done("stopped")
+                        return
+                    result = measure_stream(
+                        client, base_url=base_url, api_key=api_key, model=target.model,
+                        protocol=config.protocol, prompt=prompt, max_tokens=config.max_tokens,
+                        request_usage=True, stall_timeout_s=config.timeout_s, max_duration_s=config.timeout_s,
+                        should_stop=stop.is_set, reasoning_fields=fields,
+                    )
+                    attempt = ReasoningAttempt(
+                        model=target.model,
+                        variant_index=variant_index,
+                        prompt_index=prompt_index,
+                        mode=mode,
+                        result=_redact_result(result, api_key),
+                    )
                     completed += 1
                     emit(
                         ReasoningProgress(
@@ -458,9 +518,6 @@ def run_reasoning_queue(
                             variant_index=variant_index,
                         )
                     )
-                    if attempt.result is not None and attempt.result.http_status in (401, 403):
-                        done("auth")
-                        return
                     if stop.is_set() or (attempt.result is not None and attempt.result.status == "cancelled"):
                         done("stopped")
                         return
@@ -523,7 +580,7 @@ def summarize_reasoning(
                 status = "Inconclusive"
             statuses.append(status)
         attempted = sum(attempt.result is not None for attempt in records)
-        resolved = sum(attempt.result is not None or attempt.skip_reason == REJECTION_SKIP_REASON for attempt in records)
+        resolved = sum(attempt.result is not None for attempt in records)
         summaries.append(
             ReasoningSummary(
                 model=model,

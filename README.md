@@ -138,24 +138,31 @@ produced a calibrated ranking; it is not general accuracy or identity certainty.
 
 ## Reasoning controls
 
-Choose `Reasoning controls` to check whether an endpoint honors its advertised
-off/on controls. Only selected models with an explicit advertised off capability
-receive requests. The app recognizes supported-off endpoint metadata, not model
-names or family catalogs. Unknown, on-only, invalid, and conflicting models are
-skipped with visible reasons; fresh mandatory-reasoning claims cannot be overridden.
-Fetch models again after changing the endpoint or protocol.
+Choose `Reasoning controls` to check off/on controls for every selected model.
+A reviewed bundled catalog annotates exact IDs and explicit aliases as off-capable,
+reasoning-only, or partial-off. Unknown IDs receive an exploratory check too;
+mandatory, conflicting, or malformed endpoint metadata is advisory, not a veto.
+Fetch models again after changing the endpoint or protocol. Invalid saved controls
+block the affected model until corrected or reset to automatic.
 
-For ID-only discovery, open `Review reasoning support…` beside a model and enter a
-`Provider documentation or source note` identifying who claims support and which
-off/on controls they specify. A provider claim is advertised support, not a test
-result; choose the source's request shape, not the model name. The app does not
-fetch a note's URL or require a URL. Guided presets keep read-only exact payloads
-under collapsed `Exact request controls (JSON)`; `Advanced JSON` opens editable,
-validated controls. Low/minimal is positive on effort, never off; exclude/hide
-settings only suppress display and are not off. Metadata-qualified models can
-save control choices without a source, but those choices do not grant eligibility
-if the metadata disappears. A note cannot override mandatory, conflicting, or
-invalid endpoint metadata; obtain corrected metadata and fetch models again.
+Starting controls follow this precedence: valid scoped override → catalog pair
+documented for the selected protocol → usable endpoint metadata → protocol-valid
+generic candidate. Catalog support guides testing; neither a matching name nor
+HTTP acceptance proves a gateway honors the control. Matching trims/casefolds the
+ID, checks the exact full ID before its final slash basename, and uses explicit
+aliases only. Requests keep the original model ID. There is no substring, family,
+or arbitrary-suffix inference and no public Octalabs identity mapping.
+
+The catalog includes source-verified historical and current IDs, not predictions
+about future families. Availability is separate from capability, and providers may
+remap old IDs. Source URLs, retrieval revisions, and any conditions are bundled;
+there are no runtime catalog downloads or updates.
+
+The optional `Reasoning controls…` dialog offers guided presets, custom
+`Advanced JSON`, and `Reset to automatic`. No provider documentation or source-note
+field is required. Exact payloads remain visible under `Exact request controls
+(JSON)`. Low/minimal is positive on effort, never off; exclude/hide settings only
+suppress display and are not off.
 
 By default, `Try multiple disabling parameters` runs a bounded parameter sweep.
 The configured off/on pair runs first, followed by distinct exploratory controls
@@ -164,13 +171,13 @@ from the existing validated catalogue. Chat Completions tries seven dialects:
 `enable_thinking`, `chat_template_kwargs.enable_thinking`, and
 `chat_template_kwargs.thinking`. Responses tries only the two nested `reasoning`
 dialects. Exact off/on pairs are deduplicated; a distinct configured pair can add
-another variant. Exploratory controls are not additional advertised claims and
-may request effort values absent from metadata. No positive-effort magnitude sweep
-is performed. Uncheck the option to test only the configured control.
+another variant. Exploratory controls are candidates, not additional support claims,
+and may request effort values absent from metadata. No positive-effort magnitude
+sweep is performed. Uncheck the option to test only the starting control.
 
 Every variant receives three fixed reasoning-demanding prompts, once off and once
 on, in model → variant → prompt → off/on order: six planned slots per variant.
-Setup shows the actual planned request count for the eligible selection and mode.
+Setup shows the actual planned request count for all testable selected models and mode.
 These are stimuli, not answer-quality scores or requests for private thoughts.
 Independent limits default to 4,096 output tokens and 120 seconds per response;
 usage is always requested. There are no retries, arbitrary dialect guesses, or
@@ -201,24 +208,32 @@ failures, and unrun work provide no acceptance evidence (`Unknown`). Details ret
 accepted/rejected/unknown/skipped/not-run counts, so Accepted does not mean every
 planned request completed.
 
-An HTTP 400/422 yields `Request rejected` and skips the remaining requests only in
-that variant's rejected direction; the opposite direction, later variants, and
-other models continue. HTTP 401/403 stops the whole queue. Stop and errors retain
-completed and partial responses. `Request evidence (6 planned checks)` retains
-acceptance/evidence counts, all six planned slots, `Unavailable` versus `0`
-counters, answers, reasoning, and failures for the selected control. Frozen source,
-claim, origin, and exact off/on payloads appear once under `Technical details`.
+Every planned slot runs after earlier HTTP 400/422, 401/403, timeout, rate-limit,
+server, or transport failures. Each failure remains attached to its request;
+later controls, prompts, and models are still tested. There are no retries or
+provider error-message parsing. Continuing after an authentication failure can
+consume the entire planned request count; explicit Stop or cancellation stops
+the queue and retains completed and partial responses. Unexpected worker errors
+still terminate through the error boundary.
+
+`Request evidence (6 planned checks)` retains acceptance/evidence counts, all six
+planned slots, `Unavailable` versus `0` counters, answers, reasoning, and failures
+for the selected control. Normal runs have no rejection-based skips; genuinely
+unrun slots remain visible after stopping or a worker error. `Technical details`
+freezes the catalog revision, matched ID/support, conditions, source links,
+starting-control origin, metadata disagreement, and exact off/on payloads.
 No live-provider finding proves hidden internal state or verifies differences
 between positive effort magnitudes.
 
-Declarations and canonical controls are saved with the last configuration for the
-exact profile ID, normalized endpoint scope, protocol, and model ID. Profile rename
-preserves scope; another endpoint/protocol/profile/model does not inherit claims.
-Removing a declaration affects only that offering. The sweep choice is restored
-with the last configuration; generated variants and results are never saved.
-Results and frozen provenance stay session-only. Their original mode, request
-count, and exact per-model variant pairs survive later Setup/capability edits,
-Stop, failures, and cancelled replacement; later edits cannot relabel a check.
+Control overrides are saved for the exact profile ID, normalized endpoint scope,
+protocol, and model ID. Profile rename preserves scope; another endpoint,
+protocol, profile, or model does not inherit the override. Reset affects only
+that offering. Version-1 declarations migrate to version-2 overrides without
+their source notes; invalid controls remain visible for correction or reset.
+The sweep choice is restored with the last configuration; generated variants and
+results are never saved. Results and their original provenance, mode, request
+count, and exact variant pairs remain session-only and survive later Setup edits,
+Stop, failures, and cancelled replacement without being relabelled.
 
 ## Results and next actions
 

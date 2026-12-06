@@ -15,7 +15,7 @@ from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from .api import CHAT_COMPLETIONS, PROTOCOLS
-from .reasoning import ReasoningDeclaration, validate_reasoning_controls
+from .reasoning import ReasoningOverride, validate_reasoning_controls
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "llm-model-tester"
 PROFILES_PATH = CONFIG_DIR / "profiles.json"
@@ -50,7 +50,7 @@ class LastConfig:
     reasoning_max_tokens: int = 4096
     reasoning_timeout_s: int = 120
     reasoning_sweep: bool = True
-    reasoning_declarations: tuple[ReasoningDeclaration, ...] = ()
+    reasoning_overrides: tuple[ReasoningOverride, ...] = ()
 
 
 def new_profile(name: str = "New profile", base_url: str = "") -> Profile:
@@ -137,10 +137,10 @@ def save_profiles(profiles: list[Profile], path: Path = PROFILES_PATH) -> None:
 _CONFIG_TEST_TYPES = {"latency", "fingerprints", "reasoning"}
 
 
-def _parse_reasoning_declarations(value: object) -> tuple[ReasoningDeclaration, ...]:
+def _parse_reasoning_overrides(value: object) -> tuple[ReasoningOverride, ...]:
     if not isinstance(value, list):
         return ()
-    declarations: list[ReasoningDeclaration] = []
+    overrides: list[ReasoningOverride] = []
     for entry in value:
         if not isinstance(entry, dict):
             continue
@@ -152,19 +152,18 @@ def _parse_reasoning_declarations(value: object) -> tuple[ReasoningDeclaration, 
             char not in "0123456789abcdef" for char in endpoint_scope
         ):
             continue
-        source_note, off_json, on_json = (entry.get(name) for name in ("source_note", "off_json", "on_json"))
-        if not all(isinstance(field, str) for field in (source_note, off_json, on_json)):
-            source_note = off_json = on_json = ""
+        off_json, on_json = (entry.get(name) for name in ("off_json", "on_json"))
+        if not all(isinstance(field, str) for field in (off_json, on_json)):
+            off_json = on_json = ""
         else:
             try:
                 off_json, on_json = validate_reasoning_controls(off_json, on_json, protocol=protocol)
             except ValueError:
                 # Keep invalid saved controls visible instead of enabling automatic defaults.
                 pass
-        declaration = ReasoningDeclaration(profile_id, endpoint_scope, protocol, model, source_note, off_json, on_json)
-        if declaration not in declarations:
-            declarations.append(declaration)
-    return tuple(declarations)
+        override = ReasoningOverride(profile_id, endpoint_scope, protocol, model, off_json, on_json)
+        overrides.append(override)
+    return tuple(overrides)
 
 
 def load_config(path: Path | None = None) -> LastConfig:
@@ -174,6 +173,9 @@ def load_config(path: Path | None = None) -> LastConfig:
     except (OSError, ValueError, TypeError):
         return LastConfig()
     if not isinstance(data, dict):
+        return LastConfig()
+    version = data.get("version", 1)
+    if type(version) is not int or version not in (1, 2):
         return LastConfig()
     defaults = LastConfig()
 
@@ -207,7 +209,9 @@ def load_config(path: Path | None = None) -> LastConfig:
         reasoning_max_tokens=bounded_integer("reasoning_max_tokens", 1, 32768),
         reasoning_timeout_s=bounded_integer("reasoning_timeout_s", 5, 600),
         reasoning_sweep=reasoning_sweep if type(reasoning_sweep) is bool else defaults.reasoning_sweep,
-        reasoning_declarations=_parse_reasoning_declarations(data.get("reasoning_declarations")),
+        reasoning_overrides=_parse_reasoning_overrides(data.get(
+            "reasoning_declarations" if version == 1 else "reasoning_overrides"
+        )),
         selected_models=(
             tuple(models)
             if isinstance(models, list) and all(isinstance(item, str) for item in models)
@@ -220,7 +224,7 @@ def save_config(config: LastConfig, path: Path | None = None) -> None:
     target = CONFIG_PATH if path is None else path
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = {
-        "version": 1,
+        "version": 2,
         "profile_id": config.profile_id,
         "prompt": config.prompt,
         "runs": config.runs,
@@ -235,7 +239,7 @@ def save_config(config: LastConfig, path: Path | None = None) -> None:
         "reasoning_max_tokens": config.reasoning_max_tokens,
         "reasoning_timeout_s": config.reasoning_timeout_s,
         "reasoning_sweep": config.reasoning_sweep,
-        "reasoning_declarations": [asdict(declaration) for declaration in config.reasoning_declarations],
+        "reasoning_overrides": [asdict(override) for override in config.reasoning_overrides],
     }
     tmp_name: str | None = None
     try:

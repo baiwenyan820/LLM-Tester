@@ -10,7 +10,8 @@ A single Python package with a GTK application shell and separate networking, qu
 - `llm_model_tester/api.py`: model discovery, incremental SSE decoding, streaming measurements, and response errors.
 - `llm_model_tester/runner.py`: sequential repeated model runs, progress events, stop/auth handling, and summaries using medians of successful measurements.
 - `llm_model_tester/fingerprint.py`: standard-library detector worker. Builds the pinned `fpd` command and environment, streams detector progress from stderr, reads the `fpd-detection-v1` report from a temporary `--output` file, and runs one subprocess per model with sequential rounds.
-- `llm_model_tester/reasoning.py`: pure off/on control validation, exact-scoped capability resolution, and the sequential paired-probe worker and evidence summaries. Imports the API boundary, never persistence or GTK; advertised claims remain distinct from observed telemetry, and missing telemetry never becomes zero.
+- `llm_model_tester/reasoning.py`: pure off/on control validation, scoped override lookup, advisory support classification, and the sequential paired-probe worker and evidence summaries. Imports the API/catalog boundaries, never persistence or GTK; all request failures continue, and missing telemetry never becomes zero.
+- `llm_model_tester/reasoning_catalog.py`: immutable reviewed exact-ID/explicit-alias support snapshot with protocol-specific pairs, conditions, and source revisions; no runtime fetching or family inference.
 - `llm_model_tester/profiles.py`: versioned profile serialization, URL validation, secret-store abstraction, and serialized key mutations.
 - `tests/`: API, queue, persistence, and fingerprint tests; `tests/mock_server.py` supplies a local HTTP fixture.
 

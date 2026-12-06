@@ -16,7 +16,7 @@ Their primary job is to investigate which model an endpoint might serve using fi
 
 ## Product Purpose
 
-LLM Model Tester helps users run fingerprint detection against selected endpoint models and understand the returned evidence and its limits. It also compares models' streaming responsiveness using repeatable requests and checks advertised reasoning-off/on controls as a separate workflow.
+LLM Model Tester helps users run fingerprint detection against selected endpoint models and understand the returned evidence and its limits. It also compares models' streaming responsiveness using repeatable requests and checks reasoning-off/on controls as a separate workflow.
 
 Success means a beginner can choose models, start the intended test, recognize progress or failure, and understand what the result does and does not establish without needing power-user knowledge.
 
@@ -33,11 +33,11 @@ Fingerprint detection, latency comparison, and reasoning-control checks are sepa
 - A fingerprint ranking is evidence relative to a fixed reference bank, not proof of the upstream model's identity. Confidence must not be described as certainty or general accuracy.
 - Response-speed measurements are not answer-quality scores. Missing measurements are unavailable, not zero.
 - Preserve the native desktop workflow; initialization does not authorize replacing the stack, changing detector behavior, or removing existing functionality.
-- Reasoning checks send requests only to models explicitly advertised as supporting off, through endpoint metadata or a user-entered source note. A model name is not capability evidence; conflicting or invalid claims cannot be overridden.
-- Make exact off/on controls visible with guided presets and validated Advanced JSON. Low/minimal is on; excluding or hiding reasoning is not off. After advertised-off qualification, default to a bounded sweep of the configured pair plus exploratory validated dialects; retain a single-control option. Every variant receives three fixed prompts in both directions, six planned slots, with independent output-token and response-time limits and visible variable request estimates.
+- Reasoning checks allow every selected model, including reasoning-only, partial-off, unknown, and contradictory endpoint metadata. A reviewed bundled catalog provides advisory exact-ID support knowledge, not proof or availability. Invalid or unsafe request controls block only the affected model until corrected or reset.
+- Make exact off/on controls visible with optional guided presets and validated Advanced JSON; no source note is required. Starting controls use a valid scoped override, then a catalog pair documented for the selected protocol, then usable endpoint metadata, then a protocol-valid generic candidate. Metadata cannot veto a catalog pair. Low/minimal is on; excluding or hiding reasoning is not off. Default to a bounded sweep and retain a single-control option. Every variant receives three fixed prompts in both directions, six planned slots, with independent output-token and response-time limits and visible request estimates.
 - Report request acceptance and off/on findings separately for each exact control variant. Positive reasoning evidence survives incomplete work; negative findings require three complete explicit zero-token responses with answers and no reasoning evidence within that variant. Missing usage is Inconclusive, not zero. No response proves hidden internal state; HTTP 200 acceptance does not prove the control was honored, and HTTP 400/422 rejection does not identify the responsible field.
-- Rejecting a request with HTTP 400/422 skips only that variant's rejected direction's remaining probes while other work continues. Authentication failure stops the queue; completed and partial evidence remains available.
-- Saved declarations and configured controls apply only to the exact profile, endpoint, protocol, and model. ID-only discovery needs a sourced declaration. Preserve session-only results and immutable original claims/settings, including the sweep mode and concrete variant payloads.
+- Every planned reasoning probe continues after earlier request failures, including HTTP 400/422 and 401/403. No retries or provider-message parsing; explicit Stop or cancellation stops the queue. Completed and partial evidence remains available.
+- Saved control overrides apply only to the exact profile, endpoint, protocol, and model. Legacy declarations migrate without their source-note claim role; invalid controls remain visible for correction or explicit reset. Results freeze catalog revision, matched ID/support, conditions, sources, starting-control origin, metadata disagreement, settings, and concrete variant payloads for the session. Catalog coverage includes source-verified historical IDs and explicit aliases, never future-family or arbitrary-suffix inference.
 
 ## Product Principles
 

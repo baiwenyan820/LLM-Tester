@@ -67,7 +67,7 @@ _Avoid_: Content, internal thoughts
 ### Reasoning controls
 
 **Reasoning-control check**:
-A separate workflow checking an advertised-off endpoint model's reasoning controls, optionally through a multi-variant Parameter sweep, not a speed Comparison or Fingerprint detection.
+A separate workflow checking a selected endpoint model's off/on reasoning controls, optionally through a multi-variant Parameter sweep, not a speed Comparison or Fingerprint detection. Catalog support is advisory; unknown and reasoning-only models remain testable.
 _Avoid_: Reasoning compliance proof, model-quality benchmark
 
 **Control variant**:
@@ -79,11 +79,11 @@ The exact off/on control variant selected before a reasoning-control check. It i
 _Avoid_: Best variant, verified control
 
 **Exploratory control**:
-An additional control variant tested for an eligible model. Its inclusion is not an additional advertised-capability claim.
+An additional control variant tested for a selected model. Its inclusion is not a provider-supported capability claim.
 _Avoid_: Provider-supported control, model-wide verdict
 
 **Parameter sweep**:
-One reasoning-control check trying multiple control variants for the same eligible endpoint model and protocol.
+One reasoning-control check trying multiple control variants for the same selected endpoint model and protocol.
 _Avoid_: Effort-magnitude benchmark, arbitrary parameter guessing
 
 **Request acceptance**:
@@ -99,12 +99,44 @@ A positive requested amount of reasoning; a positive setting does not itself pro
 _Avoid_: Observed reasoning, reasoning off
 
 **Advertised capability**:
-A claim tied to a particular endpoint model and protocol, separate from observed behavior.
+An endpoint-metadata claim tied to a particular model and protocol, separate from catalog support and observed behavior. It guides control choices but does not determine whether a model can be tested.
 _Avoid_: Verified capability, model-family inference
 
 **Provider claim**:
-A statement from endpoint metadata or a user-recorded source that a particular endpoint model and protocol support a reasoning control. It is an advertised capability, not observed test evidence.
+A statement from an endpoint operator about a particular model and protocol's reasoning control. It is not observed test evidence or a prerequisite for testing.
 _Avoid_: Test result, verified support
+
+**Reasoning-control catalog**:
+A reviewed, bundled snapshot of source-backed reasoning-control knowledge for exact model IDs and explicit aliases. It is advisory and separate from endpoint availability and runtime evidence.
+_Avoid_: Live model registry, verified gateway behavior
+
+**Catalog support**:
+The catalog's classification of an exact model as off-capable, reasoning-only, or partial-off, with any documented conditions. It is not a verdict on a gateway's behavior.
+_Avoid_: Test result, request acceptance
+
+**Unknown support**:
+No exact catalog entry matches the selected ID or explicit alias. The model can still receive an exploratory check; unknown does not mean unsupported.
+_Avoid_: Reasoning-only, unavailable
+
+**Model alias**:
+An explicitly recorded alternative identifier for a catalog model. A similar name or unrecorded suffix is not an alias.
+_Avoid_: Family guess, gateway identity proof
+
+**Candidate control**:
+A protocol-valid off/on pair offered for testing without a catalog-documented pair or usable endpoint metadata. Acceptance alone does not establish that it disables reasoning.
+_Avoid_: Documented control, verified control
+
+**Control override**:
+A user's saved off/on pair for one exact profile, endpoint, protocol, and model. It chooses request controls, not support or evidence; resetting returns to automatic choices.
+_Avoid_: Capability declaration, provider claim
+
+**Support disagreement**:
+A difference or ambiguity between endpoint metadata and catalog reasoning support. It is retained as advisory context, not a reason to suppress valid probes.
+_Avoid_: Validation error, failed test
+
+**Request failure**:
+A failed attempted reasoning probe whose response and error remain evidence for that exact slot. Later planned probes still run unless the user stops the check or it is cancelled.
+_Avoid_: Skipped probe, unsupported control
 
 **Observed reasoning**:
 Reasoning-specific response evidence, distinct from answer text and from the request's selected effort.
