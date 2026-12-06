@@ -1134,8 +1134,8 @@ class ScopeAndFooterTests(UITestCase):
         full_scope = "Selected: m1, m2, m3, m4, m5"
         self.assertEqual(win._start_hint.get_text(), "Selected: m1, m2 +3")
         self.assertEqual(win._start_hint.get_tooltip_text(), full_scope)
-        self.assertFalse(win._start_hint.get_wrap())
-        self.assertEqual(win._start_hint.get_ellipsize(), Pango.EllipsizeMode.END)
+        self.assertTrue(win._start_hint.get_wrap())
+        self.assertEqual(win._start_hint.get_ellipsize(), Pango.EllipsizeMode.NONE)
         self.assertEqual(
             self.accessible_value(
                 calls, win._start_button, Gtk.AccessibleProperty.DESCRIPTION
@@ -1339,10 +1339,10 @@ class EmptyStateTests(UITestCase):
         state = FakeState(make_profiles())
         with self.patches(state):
             _app, win = self.make_window(state)
-            self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("results")).get_title(), "Speed · empty")
+            self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("results")).get_title(), "Speed")
             self.assertEqual(
                 win._stack.get_page(win._stack.get_child_by_name("fingerprints")).get_title(),
-                "Fingerprint · empty",
+                "Fingerprint",
             )
 
             speed_empty = win._results_content_stack.get_child_by_name("empty")
@@ -1467,12 +1467,12 @@ class EmptyStateTests(UITestCase):
         win._detection_results = [parsed()]
         win._rebuild_fingerprints()
         self.assertEqual(win._fp_content_stack.get_visible_child_name(), "content")
-        self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("fingerprints")).get_title(), "Fingerprint · populated")
+        self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("fingerprints")).get_title(), "Fingerprint · results")
 
         win._detection_results = []
         win._rebuild_fingerprints()
         self.assertEqual(win._fp_content_stack.get_visible_child_name(), "empty")
-        self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("fingerprints")).get_title(), "Fingerprint · empty")
+        self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("fingerprints")).get_title(), "Fingerprint")
 
     def test_status_widgets_live_outside_the_empty_content_stack(self) -> None:
         state = FakeState(make_profiles())
@@ -1731,7 +1731,7 @@ class ReplacementTests(UITestCase):
         self.pump_until(lambda: worker.call_count == 1, "worker start")
         self.assertEqual(win._records, [])
         self.assertEqual(win._selected_model, "model-a")
-        self.assertEqual(win._speed_interpretation.get_text(), "model-a: no runs have finished yet.")
+        self.assertEqual(win._speed_interpretation.get_text(), "No runs have finished yet.")
         self.assertEqual(win._detection_results, before_detection)
         self.assertIs(win._snapshots["fingerprints"], fingerprint_snapshot)
         self.assertEqual(win._selected_models, ["model-a", "model-b"])
@@ -2034,7 +2034,7 @@ class InterpretationTests(UITestCase):
         win._render_detail("model-a")
         self.assertEqual(
             win._speed_interpretation.get_text(),
-            "model-a: no runs have finished yet.",
+            "No runs have finished yet.",
         )
 
         win._records = [
@@ -2044,7 +2044,7 @@ class InterpretationTests(UITestCase):
         win._render_detail("model-a")
         self.assertEqual(
             win._speed_interpretation.get_text(),
-            "model-a: none of 1 attempted run succeeded. Review the errors below before comparing timings.",
+            "None of 1 attempted run succeeded. Review the errors below before comparing timings.",
         )
 
         win._records = [RunRecord("model-a", 1, stream_result())]
@@ -2053,7 +2053,7 @@ class InterpretationTests(UITestCase):
         interpretation = win._speed_interpretation.get_text()
         self.assertEqual(
             interpretation,
-            "model-a: 1 of 1 attempted run succeeded. Median time to first text: 100.0 ms; "
+            "1 of 1 attempted run succeeded. Median time to first text: 100.0 ms; "
             "median total duration: 0.500 s. Speed does not measure answer quality.",
         )
         self.assertNotIn(interpretation, win._detail_label.get_text())
@@ -2688,8 +2688,8 @@ class LayoutAndAccessibilityTests(UITestCase):
             self.assertIs(win._profile_dropdown.get_parent(), first)
             self.assertIsNotNone(self.find_label(first, "Profile"))
             self.assertIsNotNone(self.find_label(sections[2], "Connection"))
-            self.assertIsNotNone(self.find_label(sections[3], "Test settings"))
-            self.assertIsNotNone(self.find_label(sections[4], "Models"))
+            self.assertIsNotNone(self.find_label(sections[3], "Models"))
+            self.assertIsNotNone(self.find_label(sections[4], "Test settings"))
             self.assertFalse(win._test_stack.get_vhomogeneous())
             self.assertEqual([win._stack.get_pages().get_item(index).get_name() for index in range(4)],
                              ["setup", "fingerprints", "results", "reasoning"])
@@ -2701,6 +2701,27 @@ class LayoutAndAccessibilityTests(UITestCase):
             )
             self.assertIs(win._start_hint.get_parent(), win._start_button.get_parent())
             win.destroy()
+
+    def test_models_list_grows_and_start_footer_is_inline(self) -> None:
+        win = self.ready_window()
+        self.assertEqual(win._models_scroll.get_min_content_height(), 150)
+        self.assertEqual(win._models_scroll.get_max_content_height(), 280)
+        self.assertTrue(win._models_scroll.get_vexpand())
+        self.assertTrue(win._models_scroll.get_propagate_natural_height())
+        self.assertTrue(win._start_hint.get_wrap())
+        self.assertEqual(win._start_hint.get_wrap_mode(), Pango.WrapMode.WORD_CHAR)
+        self.assertIs(win._start_button.get_next_sibling(), win._start_hint)
+        self.assertEqual(win._start_button.get_parent().get_orientation(), Gtk.Orientation.HORIZONTAL)
+        page = self.scroll_child(win._setup_scroller)
+        sections = []
+        child = page.get_first_child()
+        while child is not None:
+            sections.append(child)
+            child = child.get_next_sibling()
+        models = next(section for section in sections if self.find_label(section, "Models") is not None)
+        settings = next(section for section in sections if self.find_label(section, "Test settings") is not None)
+        self.assertLess(sections.index(models), sections.index(settings))
+        self.assertNotIn(win._setup_scroller, list(self.ancestors(win._start_button)))
 
     def test_first_model_and_start_fit_the_default_viewport(self) -> None:
         win = self.ready_window()
@@ -2765,7 +2786,8 @@ class LayoutAndAccessibilityTests(UITestCase):
         self.assertEqual(scroller.get_min_content_height(), 64)
         self.assertFalse(scroller.get_has_frame())
         reading = self.scroll_child(scroller)
-        self.assertIs(reading.get_first_child(), win._speed_interpretation)
+        self.assertIs(reading.get_first_child(), win._speed_finding_heading)
+        self.assertIs(win._speed_finding_heading.get_next_sibling(), win._speed_interpretation)
         self.assertIs(win._speed_interpretation.get_next_sibling(), win._detail_label)
         self.assertIs(win._detail_label.get_next_sibling(), win._speed_technical)
         self.assertIs(win._speed_technical.get_child(), win._speed_technical_label)
@@ -3293,14 +3315,16 @@ class ProvenanceAndActionTests(UITestCase):
         app = win.get_application()
         self.assertEqual(app.get_accels_for_action("win.run-again"), ["<Control>r"])
         self.assertEqual(app.get_accels_for_action("win.change-models"), ["<Control>m"])
+        self.assertEqual(app.get_accels_for_action("win.back-to-setup"), ["<Alt>Left"])
+        self.assertEqual(app.get_accels_for_action("win.copy-results"), ["<Shift><Control>c"])
         self.assertEqual(win._shortcut_label("run-again", "F2"), "Ctrl+R")
         self.assertEqual(win._shortcut_label("missing-action", "F2"), "F2")
         run, change, back = win._result_actions["latency"][:3]
         self.assertIn("(Ctrl+R)", run.get_tooltip_text())
         self.assertIn("(Ctrl+M)", change.get_tooltip_text())
-        self.assertEqual(
-            back.get_tooltip_text(), "Return to Setup without starting a test."
-        )
+        self.assertIn("Return to Setup without starting a test.", back.get_tooltip_text())
+        self.assertIn("(Alt+Left)", back.get_tooltip_text())
+        self.assertIn("(Shift+Ctrl+C)", win._result_actions["latency"][-1].get_tooltip_text())
 
         win._update_controls()
         with mock.patch.object(win, "_result_action") as action:
@@ -3409,6 +3433,31 @@ class ProvenanceAndActionTests(UITestCase):
         win._queue_active = True
         win._update_controls()
         self.assertFalse(win._result_actions["latency"][-1].get_sensitive())
+
+    def test_copy_feedback_visible_then_clears(self) -> None:
+        win = self.ready_window()
+        win._capture_snapshot("latency", "https://first.test/v1", ["model-a"], win._current_test_settings("latency"))
+        win._records = [RunRecord("model-a", 1, stream_result())]
+        win._update_controls()
+        feedback = win._copy_feedback["latency"]
+        self.assertFalse(feedback.get_visible())
+        clipboard = mock.Mock()
+        with mock.patch.object(win, "get_clipboard", return_value=clipboard), mock.patch.object(window.GLib, "timeout_add", return_value=0):
+            win._copy_result_report("latency")
+            clipboard.set.assert_called_once_with(win._result_report("latency"))
+            self.assertTrue(feedback.get_visible())
+            self.assertEqual(feedback.get_text(), "Copied report to clipboard.")
+            self.assertFalse(win._copy_feedback["fingerprints"].get_visible())
+            self.assertEqual(win._clear_copy_feedback("latency"), GLib.SOURCE_REMOVE)
+            self.assertFalse(feedback.get_visible())
+            self.assertEqual(feedback.get_text(), "")
+            self.assertNotIn("latency", win._copy_feedback_sources)
+            clipboard.set.side_effect = RuntimeError("clipboard unavailable")
+            win._copy_result_report("latency")
+            self.assertTrue(feedback.get_visible())
+            self.assertEqual(feedback.get_text(), "Failed to copy result report.")
+            win._clear_copy_feedback("latency")
+        self.assertEqual(len(win._records), 1)
 
     def test_duplicate_profile_ordinals_and_full_safe_tooltip_refresh(self) -> None:
         long_name = "Long profile " + "x" * 160
@@ -3585,7 +3634,7 @@ class LoopbackUiTests(UITestCase):
         second_row = win._results_list.get_row_at_index(1)
         win._results_list.select_row(second_row)
         win._on_result_selected(win._results_list, second_row)
-        self.assertIn("no runs have finished yet", win._speed_interpretation.get_text())
+        self.assertIn("No runs have finished yet.", win._speed_interpretation.get_text())
 
 
 @unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
@@ -3642,6 +3691,28 @@ class ReasoningWorkflowTests(UITestCase):
                             )
                         )
         win._handle_reasoning_progress(ReasoningProgress(kind="queue_done", completed=completed, total=total, reason=reason))
+
+
+    def test_reasoning_table_widths_and_scroll_policy(self):
+        win = self.ready_reasoning()
+        self.start_without_worker(win)
+        scroller = win._reasoning_variant_list.get_ancestor(Gtk.ScrolledWindow)
+        self.assertEqual(scroller.get_policy(), (Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC))
+        self.assertEqual(scroller.get_min_content_height(), 150)
+        self.assertEqual(scroller.get_max_content_height(), 220)
+        self.assertTrue(scroller.get_propagate_natural_height())
+        for model, row in win._reasoning_model_rows.items():
+            with self.subTest(model=model):
+                grid = row.get_child()
+                self.assertEqual(tuple(grid.get_child_at(column, 0).get_width_chars() for column in range(4)),
+                                 (22, 20, 20, 13))
+                for column in (1, 2):
+                    cell = grid.get_child_at(column, 0)
+                    self.assertIn("Acceptance:", cell.get_text())
+                    self.assertIn("Finding:", cell.get_text())
+                    self.assertTrue(cell.get_wrap())
+                    self.assertEqual(cell.get_wrap_mode(), Pango.WrapMode.WORD_CHAR)
+        win._queue_active = False
 
     def test_three_modes_restore_and_independent_limits(self):
         config = LastConfig(profile_id="a" * 32, test_type="reasoning", reasoning_max_tokens=8192,
@@ -3736,10 +3807,9 @@ class ReasoningWorkflowTests(UITestCase):
         dialog = win._capability_dialog
         catalog = dialog.catalog_label.get_text()
         self.assertIn("Matched ID: gpt-5.1", catalog)
-        self.assertIn("Support: Off can be requested (off_capable)", catalog)
-        self.assertIn("Starting control: Documented catalog pair (catalog)", catalog)
+        self.assertIn("Support: Off can be requested", catalog)
+        self.assertIn("Starting control: Documented catalog pair", catalog)
         self.assertIn("Conditions: Deprecated.", catalog)
-        self.assertIn("https://developers.openai.com/api/docs/models/gpt-5.1.md", catalog)
         self.assertTrue(dialog.source_links)
         self.assertEqual(dialog.source_links[0].get_uri(), "https://developers.openai.com/api/docs/models/gpt-5.1.md")
         self.assertIn("Provider source 1", dialog.source_links[0].get_label())
@@ -4249,8 +4319,8 @@ class ReasoningWorkflowTests(UITestCase):
         paned = win._result_panes_by_mode["reasoning"]
         header = self.find_widget(win._reasoning_variants_expander.get_child(),
             lambda widget: isinstance(widget, Gtk.Grid) and widget.get_child_at(0, 0) is not None)
-        self.assertEqual([header.get_child_at(column, 0).get_text() for column in range(6)],
-                         ["Control", "Off acceptance", "Off finding", "On acceptance", "On finding", "Requests sent"])
+        self.assertEqual([header.get_child_at(column, 0).get_text() for column in range(4)],
+                         ["Control", "Off", "On", "Requests sent"])
         self.start_without_worker(win)
         variants = win._reasoning_variants["model-a"]
         self.assertEqual(list(win._reasoning_rows), [("model-a", index) for index in range(len(variants))])
@@ -4258,7 +4328,7 @@ class ReasoningWorkflowTests(UITestCase):
             row = win._reasoning_rows[("model-a", index)]
             origin = "Configured control" if index == 0 else f"Exploratory control {index}"
             self.assertTrue(row.get_child().get_child_at(0, 0).get_text().startswith(origin + " · "))
-            for column, width in enumerate((28, 12, 20, 12, 20, 9)):
+            for column, width in enumerate(window.REASONING_VARIANT_WIDTHS):
                 cell = row.get_child().get_child_at(column, 0)
                 self.assertEqual(cell.get_width_chars(), width)
                 self.assertEqual(cell.get_width_chars(), header.get_child_at(column, 0).get_width_chars())
@@ -4386,8 +4456,8 @@ class ReasoningWorkflowTests(UITestCase):
         self.assertEqual(win._waiting_states["reasoning"]["model-b"], "Stopped · 6/48 requests sent.")
         self.assertEqual(win._reasoning_summaries[("model-a", 6)].attempted, 6)
         win._reasoning_list.select_row(win._reasoning_model_rows["model-b"])
-        self.assertEqual(win._reasoning_rows[("model-b", 0)].get_child().get_child_at(5, 0).get_text(), "6/6")
-        self.assertEqual(win._reasoning_rows[("model-b", 7)].get_child().get_child_at(5, 0).get_text(), "0/6")
+        self.assertEqual(win._reasoning_rows[("model-b", 0)].get_child().get_child_at(3, 0).get_text(), "6/6")
+        self.assertEqual(win._reasoning_rows[("model-b", 7)].get_child().get_child_at(3, 0).get_text(), "0/6")
 
     def test_result_actions_and_shortcuts_select_exact_mode(self):
         win = self.ready_reasoning()
@@ -4857,6 +4927,39 @@ class BeginnerReasoningTests(UITestCase):
     evidence = staticmethod(ReasoningWorkflowTests.evidence)
     complete = ReasoningWorkflowTests.complete
 
+    def test_controls_modal_previews_payload_and_live_validates(self):
+        win = self.ready_reasoning(claims={"gpt-5.1": ()})
+        win._open_capability("gpt-5.1")
+        dialog = win._capability_dialog
+        self.assertTrue(dialog.preview_label.get_visible())
+        self.assertTrue(dialog.preview_label.get_selectable())
+        self.assertTrue(dialog.preview_label.get_text().startswith("Off: {"))
+        self.assertIn("On: {", dialog.preview_label.get_text())
+        self.assertFalse(dialog.controls_expander.get_expanded())
+        self.assertTrue(dialog.save_button.get_sensitive())
+        valid_off = self.buffer_text(dialog.off_view.get_buffer())
+        dialog.preset_dropdown.set_selected(dialog.preset_names.index("Advanced JSON"))
+        dialog.off_view.get_buffer().set_text("invalid JSON")
+        self.pump_until(lambda: not dialog.save_button.get_sensitive() and bool(dialog.error_label.get_text()),
+                        "live JSON validation")
+        self.assertTrue(dialog.error_label.has_css_class("error"))
+        self.assertEqual(dialog.preview_label.get_text(), "Will not send: correct the JSON errors above.")
+        win._update_controls()
+        self.assertFalse(dialog.save_button.get_sensitive())
+        dialog.off_view.get_buffer().set_text(valid_off)
+        self.pump_until(dialog.save_button.get_sensitive, "valid controls becoming saveable")
+        self.assertEqual(dialog.error_label.get_text(), "")
+        self.assertFalse(dialog.error_label.has_css_class("error"))
+        self.assertTrue(dialog.preview_label.get_text().startswith("Off: {"))
+        self.assertIn("On: {", dialog.preview_label.get_text())
+        win._queue_active = True
+        win._update_controls()
+        self.assertFalse(dialog.save_button.get_sensitive())
+        win._queue_active = False
+        win._update_controls()
+        self.assertTrue(dialog.save_button.get_sensitive())
+        dialog.cancel_button.emit("clicked")
+
     def test_capability_disclosures_associations_and_error_announcement(self):
         win = self.ready_reasoning()
         row = win._model_rows[1]
@@ -4872,8 +4975,8 @@ class BeginnerReasoningTests(UITestCase):
         catalog = dialog.catalog_label.get_text()
         self.assertIn(f"Catalog revision: {CATALOG_REVISION}", catalog)
         self.assertIn("Matched ID: No exact match", catalog)
-        self.assertIn("Support: Support is unknown (unknown)", catalog)
-        self.assertIn("Starting control: Exploratory protocol-valid pair (generic)", catalog)
+        self.assertIn("Support: Support is unknown", catalog)
+        self.assertIn("Starting control: Exploratory protocol-valid pair", catalog)
         self.assertFalse(dialog.catalog_expander.get_expanded())
         self.assertIs(dialog.controls_expander.get_next_sibling(), dialog.catalog_expander)
         self.assertIs(dialog.get_default_widget(), dialog.cancel_button)
@@ -4900,6 +5003,8 @@ class BeginnerReasoningTests(UITestCase):
         self.assertTrue(dialog.controls_expander.get_expanded())
         self.assertTrue(dialog.off_view.get_editable())
         dialog.off_view.get_buffer().set_text("invalid JSON")
+        self.assertFalse(dialog.save_button.get_sensitive())
+        self.assertTrue(dialog.error_label.get_text())
         dialog.controls_expander.set_expanded(False)
         with mock.patch.object(win, "_announce_status") as announce, mock.patch.object(dialog.error_label, "grab_focus") as focus:
             win._save_capability(dialog)
@@ -4910,6 +5015,7 @@ class BeginnerReasoningTests(UITestCase):
         self.assertEqual(win._reasoning_overrides, ())
         dialog.off_view.get_buffer().set_text('{"reasoning":{"enabled":false}}')
         dialog.on_view.get_buffer().set_text('{"reasoning":{"enabled":true}}')
+        self.assertTrue(dialog.save_button.get_sensitive())
         win._save_capability(dialog)
         self.assertIsNone(win._capability_dialog)
         self.assertEqual(len(win._reasoning_overrides), 1)
@@ -4931,8 +5037,9 @@ class BeginnerReasoningTests(UITestCase):
         self.assertEqual(win._selected_reasoning_variant, ("model-a", 4))
         self.assertTrue(win._reasoning_control_heading.get_text().startswith("Exploratory control 4 · "))
         self.assertNotIn("B-only evidence", win._reasoning_detail_label.get_text())
-        self.assertEqual(win._reasoning_model_rows["model-a"].get_child().get_child_at(5, 0).get_text(),
-                         "6 exploratory controls planned · 0 requests sent")
+        scope_cell = win._reasoning_model_rows["model-a"].get_child().get_child_at(3, 0)
+        self.assertEqual(scope_cell.get_text(), "6 planned · 0 sent")
+        self.assertEqual(scope_cell.get_tooltip_text(), "6 exploratory controls planned · 0 requests sent")
         win._reasoning_list.select_row(win._reasoning_model_rows["model-b"])
         self.assertEqual(win._selected_reasoning_variant, ("model-b", 0))
         self.assertEqual(win._reasoning_finding_heading.get_text(), "model-b")
@@ -4952,7 +5059,7 @@ class BeginnerReasoningTests(UITestCase):
         self.assertEqual(list(win._reasoning_summaries), [("model-a", 0)])
         self.assertEqual(list(win._reasoning_rows), [("model-a", 0)])
         self.assertFalse(win._reasoning_variants_expander.get_visible())
-        self.assertEqual(win._reasoning_model_rows["model-a"].get_child().get_child_at(5, 0).get_text(), "Single control only")
+        self.assertEqual(win._reasoning_model_rows["model-a"].get_child().get_child_at(3, 0).get_text(), "Single control only")
         self.assertTrue(win._reasoning_control_heading.get_text().startswith("Configured control · "))
         self.assertIn("All three completed off requests reported zero reasoning tokens", win._reasoning_interpretation.get_text())
         self.assertFalse(win._reasoning_evidence_expander.get_expanded())
@@ -4972,12 +5079,15 @@ class BeginnerReasoningTests(UITestCase):
         win._reasoning_max_tokens_spin.set_value(8192)
         dialog = self.open_replacement(win)
         text = dialog.current_settings.get_text()
-        for value in ("Requests planned: 12", "Max output tokens: 8192", "Parameter sweep: False",
+        for value in ("Requests planned: 12", "Max output tokens: 8192", "Parameter sweep: Disabled",
                       "Testable models: model-a, model-b"):
             self.assertIn(value, text)
         review = dialog.current_preview.get_text()
         self.assertIn(f"Max output tokens\n  Original: {dict(original.settings)['Max output tokens']}\n  Current: 8192", review)
-        self.assertIn("Parameter sweep\n  Original: True\n  Current: False", review)
+        self.assertIn("Parameter sweep\n  Original: Enabled\n  Current: Disabled", review)
+        for model in ("model-a", "model-b"):
+            self.assertIn(f"{model} planned controls: 7 variants → 1 variant", review)
+        self.assertNotIn("variant 1 off JSON", review)
         self.assertNotIn(PROMPTS[0], review)
         for prompt in PROMPTS:
             self.assertIn(prompt, dialog.prompts_expander.get_child().get_text())
@@ -5018,7 +5128,7 @@ class ReplacementReviewTests(UITestCase):
         for value in ("Profile: Profile [redacted]", "Endpoint: https://first.test/v1", "Protocol: Responses",
                       "Models: model-a, hidden-[redacted]", "Full prompt\nSecond line [redacted]",
                       "Runs per model: 3", "Max tokens: 512", "Stall timeout (s): 25.0",
-                      "Max duration (s): 90.0", "Request token usage: True"):
+                      "Max duration (s): 90.0", "Request token usage: Enabled"):
             self.assertIn(value, text)
         for value in (key, "user:pass", "token=private", "#fragment"):
             self.assertNotIn(value, text + dialog.original_preview.get_text())
@@ -5038,7 +5148,7 @@ class ReplacementReviewTests(UITestCase):
         dialog = self.open_replacement(win)
         text = dialog.current_settings.get_text()
         for value in ("Rounds requested: 4", "Per-response timeout (s): 45", "Samples per round: 3",
-                      "Parallel responses: 1", "Update check: False"):
+                      "Parallel responses: 1", "Update check: Disabled"):
             self.assertIn(value, text)
         self.assertNotIn("Prompt:", text)
         self.assertFalse(dialog.controls_expander.get_visible())
@@ -5174,8 +5284,8 @@ class ReasoningRefinementEdgeTests(UITestCase):
         win = self.ready_reasoning()
         win._open_capability("model-a")
         dialog = win._capability_dialog
-        self.assertIn("Support: Support is unknown (unknown)", dialog.catalog_label.get_text())
-        self.assertIn("Starting control: Endpoint-advertised pair (metadata)", dialog.catalog_label.get_text())
+        self.assertIn("Support: Support is unknown", dialog.catalog_label.get_text())
+        self.assertIn("Starting control: Endpoint-advertised pair", dialog.catalog_label.get_text())
         win._save_capability(dialog)
         self.assertIsNone(win._capability_dialog)
         self.assertTrue(win._start_button.get_sensitive())
@@ -5184,7 +5294,7 @@ class ReasoningRefinementEdgeTests(UITestCase):
         self.assertTrue(win._start_button.get_sensitive())
         win._open_capability("model-a")
         dialog = win._capability_dialog
-        self.assertIn("Support: Support is unknown (unknown)", dialog.catalog_label.get_text())
+        self.assertIn("Support: Support is unknown", dialog.catalog_label.get_text())
         dialog.preset_dropdown.set_selected(dialog.preset_names.index("Thinking type"))
         win._save_capability(dialog)
         self.assertIsNone(win._capability_dialog)
@@ -5228,7 +5338,8 @@ class ReasoningRefinementEdgeTests(UITestCase):
         self.assertEqual(win._reasoning_progress_count.get_text(), "3 of 3 checks resolved · 2 requests sent · 1 check skipped")
         win._rebuild_reasoning()
         grid = win._reasoning_model_rows[model].get_child()
-        self.assertEqual(grid.get_child_at(5, 0).get_text(), "1 exploratory control planned · 1 request sent")
+        self.assertEqual(grid.get_child_at(3, 0).get_text(), "1 planned · 1 sent")
+        self.assertEqual(grid.get_child_at(3, 0).get_tooltip_text(), "1 exploratory control planned · 1 request sent")
         self.assertIn(model, grid.get_child_at(0, 0).get_text())
         self.assertFalse(grid.get_child_at(0, 0).get_selectable())
         self.assertEqual(grid.get_child_at(0, 0).get_wrap_mode(), Pango.WrapMode.WORD_CHAR)

@@ -86,12 +86,11 @@ The fixed detector settings are the profile's protocol (Chat Completions or
 Responses), relaxed scoring, three samples per round, no image, no tokenizer
 probe, and no update check.
 
-Start stays in a compact persistent footer so it remains available while Setup
-scrolls, at the cost of some model-list height. The footer shows the next
-requirement when blocked, otherwise the selected scope (`Selected: model-a,
-model-b +3`); its tooltip and Start's accessible description include every
-selected name. The Models actions row reports how many models are shown by
-the filter, not how many are selected. Filtering does not clear hidden selections;
+Start stays in a compact persistent footer beside a wrapping requirement or scope
+hint so it remains available while Setup scrolls. When ready, the hint shows the
+selected scope (`Selected: model-a, model-b +3`); its tooltip and Start's accessible
+description include every selected name. The Models actions row reports how many
+models are shown by the filter, not how many are selected. Filtering does not clear hidden selections;
 `Select all shown` and `Clear shown` affect only the visible models. Empty and
 no-match guidance appears inside the model list. After a successful fetch,
 focus moves to the first model and a one-time hint explains Space to toggle it.
@@ -99,8 +98,9 @@ Ready restored connections start collapsed; new or invalid addresses and connect
 errors open the fields. Fingerprint's missing-key recovery opens after saved keys
 have been checked; Speed and Reasoning keep optional-key behavior. The expandable
 `Connection` summary omits endpoint user information, query, and fragment.
-`Test settings` appears before the compact model list. `Cancel fetch` stops waiting
-and discards late discovery events without changing existing models or selections.
+`Models` appears before `Test settings`; its list grows from 150 to 280 px and
+scrolls when needed. `Cancel fetch` stops waiting and discards late discovery
+events without changing existing models or selections.
 An already-sent request may still finish in its worker or reach the existing timeout;
 this does not cancel a remote request. Test `Stop` remains separate.
 All workflows require a valid base URL and at least one selected model.
@@ -164,11 +164,13 @@ remap old IDs. Source URLs, retrieval revisions, and any conditions are bundled;
 there are no runtime catalog downloads or updates.
 
 The per-model `Controls…` dialog puts its active preset, applicable positive effort,
-and exact request controls first. `Advanced JSON` exposes the editors immediately,
-with format guidance; advisory catalog provenance, native source links, and endpoint
-metadata stay in secondary disclosures. `Reset to automatic` removes the scoped
-override. Low/minimal is positive on effort, never off; exclude/hide settings only
-suppress display and are not off.
+and an always-visible `Will send` preview of the exact off/on payload first.
+`Advanced JSON` exposes the editors immediately, with format guidance; JSON is
+validated live, and `Save` stays disabled until the controls are valid. Advisory
+catalog provenance, native source links, and endpoint metadata stay in secondary
+disclosures. `Reset to automatic` removes the scoped override. Low/minimal is
+positive on effort, never off; exclude/hide settings only suppress display and
+are not off.
 
 By default, `Try multiple disabling parameters` runs a bounded parameter sweep.
 The configured off/on pair runs first, followed by distinct exploratory controls
@@ -254,10 +256,11 @@ app closes and are not restored. Profiles and the editable last configuration
 save automatically, while keys use the storage described above.
 
 Starting another test in the same workflow opens a native replacement review that
-leads with changed original/current fields, or states that the settings are unchanged
-or unavailable. Complete current and original settings, long prompts, exact planned
-controls, and source details remain available in labeled disclosures. Review these
-before choosing `Replace and run`. The dialog
+leads with changed original/current fields and per-model planned-control summaries,
+or states that the settings are unchanged or unavailable. Boolean settings read
+`Enabled` or `Disabled`. Complete current and original settings, long prompts,
+exact planned controls, and source details remain available in labeled disclosures.
+Review these before choosing `Replace and run`. The dialog
 warns that replaced results cannot be recovered. Cancel, Escape, or closing the
 review keeps results and original settings; acceptance clears only that workflow
 after the new test passes validation. Other workflows remain intact.
@@ -265,21 +268,24 @@ after the new test passes validation. Other workflows remain intact.
 Completed result pages offer `Run current setup`, `Change models`, and `Back to
 Setup`. `Run current setup` (Ctrl+R) uses current Setup, not the recorded original
 settings, through the same validation and replacement review. `Change models`
-returns to that workflow's model picker and fetches models if none are available;
-`Back to Setup` returns without starting a test. Repeat actions and Setup edits
-are unavailable while a test or replacement decision is active.
+(Ctrl+M) returns to that workflow's model picker and fetches models if none are
+available; `Back to Setup` (Alt+Left) returns without starting a test. Repeat
+actions and Setup edits are unavailable while a test or replacement decision is
+active.
 
 All result pages keep context and actions above the model table, with selected
 findings and expandable evidence in one lower reading scroller. Expanding long
 evidence does not reduce the table below its measured header and first two rows
-(or the available rows when fewer exist). Speed's primary detail shows each run's
-first-text latency, total duration, and tokens/s without opening technical details.
-Result tabs distinguish empty, running, and populated states in text.
+(or the available rows when fewer exist). Speed's selected-model detail leads with
+the model name and shows each run's first-text latency, total duration, and tokens/s
+without opening technical details; its measurement caveat appears only with results.
+Result tabs use bare workflow names when empty and the suffixes `running` or `results`.
 
-`Copy results` copies a workflow's frozen session report to the clipboard once
-its evidence is no longer running. Reports cover the original model scope and
+`Copy results` (Ctrl+Shift+C) copies a workflow's frozen session report to the
+clipboard once its evidence is no longer running. Reports cover the original model scope and
 non-sensitive settings, available measurements or fingerprint evidence, and
 per-variant reasoning acceptance/findings with their limitations. Full prompts,
 generated answers/reasoning, raw endpoint metadata, and API keys are excluded.
-Setup edits do not change a report's original settings. Clipboard failure leaves
-the results intact; copying never writes a file or restores results on restart.
+Setup edits do not change a report's original settings. Copying shows a brief inline
+confirmation or failure message. Clipboard failure leaves the results intact;
+copying never writes a file or restores results on restart.
