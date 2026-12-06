@@ -61,11 +61,16 @@ Each endpoint profile chooses Chat Completions (the default) or Responses.
 Responses requests use `/responses`; Responses always reports token usage, so
 the usage option is disabled for those profiles.
 
-The speed results table has four summary columns: Model, Time to first text
-(ms), Total duration (s), and Tokens/s. Select a model for attempted and
-successful run counts, first-byte latency, completion token count, decode
-throughput, all stream-gap statistics, content, reasoning, errors, and finish
-reasons. Summary measurements are medians of successful runs; unavailable
+The speed results table has five summary columns: Model, Runs, Time to first
+text (ms), Total duration (s), and Tokens/s. Runs shows successful/planned runs
+as `1/5 ok · 1 failed · 3 not run` when evidence is incomplete.
+Planned runs come from the original test's `Runs per model`, not later Setup
+edits. Attempted runs were started; successful runs completed successfully;
+failed attempts and unrun work remain separate. Select a model for successful,
+planned, attempted, failed, and unrun counts, first-byte latency, completion token
+count, decode throughput, all stream-gap statistics, content, reasoning, errors,
+and finish reasons. Individual run outcomes read `Succeeded`, `Failed`, or
+`Cancelled`. Summary measurements are medians of successful runs; unavailable
 measurements are not zero. The timing explanation describes how these
 measurements are taken.
 
@@ -97,12 +102,15 @@ focus moves to the first model and a one-time hint explains Space to toggle it.
 Ready restored connections start collapsed; new or invalid addresses and connection
 errors open the fields. Fingerprint's missing-key recovery opens after saved keys
 have been checked; Speed and Reasoning keep optional-key behavior. The expandable
-`Connection` summary omits endpoint user information, query, and fragment.
-`Models` appears before `Test settings`; its list grows from 150 to 280 px and
-scrolls when needed. `Cancel fetch` stops waiting and discards late discovery
-events without changing existing models or selections.
+`Connection` summary shows the safe endpoint, protocol, and key readiness while
+collapsed; opening it leaves detailed key status beside the key field. Endpoint
+user information, query, and fragment are omitted. `Models` appears before
+`Test settings`; its non-expanding list grows from 96 to 200 px and scrolls when
+needed, keeping Setup usable at 820×600. `Cancel fetch` stops waiting and discards
+late discovery events without changing existing models or selections.
 An already-sent request may still finish in its worker or reach the existing timeout;
-this does not cancel a remote request. Test `Stop` remains separate.
+this does not cancel a remote request. Test `Stop` remains separate: it appears
+only while the test queue is active, and stays visible but disabled while stopping.
 All workflows require a valid base URL and at least one selected model.
 Fingerprint detection also
 requires a nonempty API key and the installed local detector. `Speed comparison`
@@ -166,11 +174,16 @@ there are no runtime catalog downloads or updates.
 The per-model `Controls…` dialog puts its active preset, applicable positive effort,
 and an always-visible `Will send` preview of the exact off/on payload first.
 `Advanced JSON` exposes the editors immediately, with format guidance; JSON is
-validated live, and `Save` stays disabled until the controls are valid. Advisory
+validated live, with errors beside the affected controls and exact validation
+details in the tooltip. An invalid preview says `Will not send: correct the JSON
+controls below.` `Save` stays disabled until the controls are valid. Advisory
 catalog provenance, native source links, and endpoint metadata stay in secondary
-disclosures. `Reset to automatic` removes the scoped override. Low/minimal is
-positive on effort, never off; exclude/hide settings only suppress display and
-are not off.
+disclosures. `Reset to automatic` is available only for a matching saved override,
+including an invalid or duplicate override. It asks for confirmation before
+removing the saved pair for the exact profile/endpoint/protocol/model scope and
+using automatic controls next. Cancel preserves the override and unsaved editor
+text; a saving failure preserves the override and dialog. Low/minimal is positive
+on effort, never off; exclude/hide settings only suppress display and are not off.
 
 By default, `Try multiple disabling parameters` runs a bounded parameter sweep.
 The configured off/on pair runs first, followed by distinct exploratory controls
@@ -185,17 +198,23 @@ sweep is performed. Uncheck the option to test only the starting control.
 
 Every variant receives three fixed reasoning-demanding prompts, once off and once
 on, in model → variant → prompt → off/on order: six planned slots per variant.
-Setup shows the actual planned request count for all testable selected models and mode.
-These are stimuli, not answer-quality scores or requests for private thoughts.
+Setup shows the actual planned request count for all testable selected models and
+mode. This is a request-count estimate, not a duration estimate: duration depends
+on endpoint response times. These are stimuli, not answer-quality scores or
+requests for private thoughts.
 Independent limits default to 4,096 output tokens and 120 seconds per response;
 usage is always requested. There are no retries, arbitrary dialect guesses, or
 extra baseline calls.
 
 Reasoning results show one selectable row per model with separate off/on acceptance
 and findings. Control names identify the actual frozen parameter and its off/on
-values, retaining Configured or Exploratory origin. Select a model to read its
-finding below the table; `Compare control variants` retains independent acceptance,
-findings, and sent counts for every exact pair. A single-control check needs no comparison.
+values, retaining Configured or Exploratory origin. Counts distinguish
+`exploratory controls planned` from `requests sent`; terminal progress reports
+`N of M requests sent`, not successful checks. Select a model to read its finding
+below the table; `Compare control variants` retains independent acceptance,
+findings, and sent counts for every exact pair. When multiple variants exist,
+`Scroll to compare all control variants.` and a persistent vertical scrollbar
+make the remaining controls discoverable. A single-control check needs no comparison.
 
 - Positive reported reasoning tokens, separately reported reasoning, or structured
   reasoning evidence yields `Reasoning observed despite off` / `Reasoning observed`.
@@ -246,43 +265,54 @@ Stop, failures, and cancelled replacement without being relabelled.
 ## Results and next actions
 
 Each workflow keeps its own results and immutable original test settings for
-the current session. Its result page shows the originating profile and safe
-endpoint summary, plus a collapsed `Original test settings` disclosure with the
-original selected models and measurement, detection, or reasoning-control settings,
-including the full speed prompt. Later Setup or profile edits do not relabel old results.
+the current session. Its result page leads with an `Original test:` summary of
+the originating profile and safe endpoint, plus a collapsed `Original test
+settings` disclosure with the original selected models and measurement, detection,
+or reasoning-control settings, including the full speed prompt. Later Setup or
+profile edits do not relabel old results.
 These settings contain no API key; endpoint user information, query, and
 fragment are omitted. Results and their original settings disappear when the
 app closes and are not restored. Profiles and the editable last configuration
 save automatically, while keys use the storage described above.
 
-Starting another test in the same workflow opens a native replacement review that
-leads with changed original/current fields and per-model planned-control summaries,
-or states that the settings are unchanged or unavailable. Boolean settings read
-`Enabled` or `Disabled`. Complete current and original settings, long prompts,
-exact planned controls, and source details remain available in labeled disclosures.
-Review these before choosing `Replace and run`. The dialog
+Starting another test in the same workflow opens a native replacement review with
+`Setting`, `Original`, and `Current` columns for changed settings, or a message
+that the settings are unchanged or unavailable. Per-model control-plan changes
+show before/after variant counts; changed payloads are marked even when counts
+match. Boolean settings read `Enabled` or `Disabled`. Long values are summarized
+as changed; complete current and original settings, long prompts, exact planned
+controls, and source details remain available in labeled disclosures.
+Review these before choosing `Replace and run`. Cancel is the default. The dialog
 warns that replaced results cannot be recovered. Cancel, Escape, or closing the
 review keeps results and original settings; acceptance clears only that workflow
 after the new test passes validation. Other workflows remain intact.
 
-Completed result pages offer `Run current setup`, `Change models`, and `Back to
-Setup`. `Run current setup` (Ctrl+R) uses current Setup, not the recorded original
-settings, through the same validation and replacement review. `Change models`
-(Ctrl+M) returns to that workflow's model picker and fetches models if none are
-available; `Back to Setup` (Alt+Left) returns without starting a test. Repeat
-actions and Setup edits are unavailable while a test or replacement decision is
-active.
+Completed result pages offer `Replace results and run`, `Change models`, and
+`Back to Setup`. `Back to Setup` (Alt+Left) is the safe primary navigation and
+returns without starting a test. The destructive `Replace results and run`
+(Ctrl+R) uses current Setup, not the recorded original settings, through the same
+validation and replacement review. `Change models` (Ctrl+M) is secondary and
+returns to that workflow's model picker, fetching models if none are available.
+Repeat actions and Setup edits are unavailable while a test or replacement
+decision is active.
 
-All result pages keep context and actions above the model table, with selected
-findings and expandable evidence in one lower reading scroller. Expanding long
-evidence does not reduce the table below its measured header and first two rows
-(or the available rows when fewer exist). Speed's selected-model detail leads with
-the model name and shows each run's first-text latency, total duration, and tokens/s
-without opening technical details; its measurement caveat appears only with results.
-Result tabs use bare workflow names when empty and the suffixes `running` or `results`.
+All result pages keep context and navigation above the model table, with selected
+findings and expandable evidence in one lower reading scroller. The normal
+two-pane layout preserves the table's measured header and first two rows (or
+the available rows when fewer exist). At window heights of 640 px or less,
+Reasoning prioritizes its header and visible model rows; the lower reading
+scroller can shrink but remains the path to opened findings, request evidence,
+and technical details. Disclosures stay open when explicitly expanded. Speed's
+selected-model detail leads with the model name and shows each run's first-text
+latency, total duration, and tokens/s without opening technical details; its
+measurement caveat appears only with results. Tabs always keep the bare names
+`Setup`, `Fingerprint`, `Speed`, and `Reasoning`; progress and queue history show
+execution state instead of changing tab names.
 
-`Copy results` (Ctrl+Shift+C) copies a workflow's frozen session report to the
-clipboard once its evidence is no longer running. Reports cover the original model scope and
+`Copy results` and its inline feedback occupy a separate secondary row so copying
+does not crowd navigation. `Copy results` (Ctrl+Shift+C) copies a workflow's frozen
+session report to the clipboard once its evidence is no longer running. Reports
+cover the original model scope and
 non-sensitive settings, available measurements or fingerprint evidence, and
 per-variant reasoning acceptance/findings with their limitations. Full prompts,
 generated answers/reasoning, raw endpoint metadata, and API keys are excluded.

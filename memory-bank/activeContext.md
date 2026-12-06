@@ -3,18 +3,19 @@
 Last updated: 2026-12-06
 
 ## Current state
-- The critique fixes are implemented: compact reasoning/fingerprint tables, models-first setup with wrapping footer, live controls validation and payload preview, variant-aware replacement review, honest result states, speed hierarchy, copy feedback, and result shortcuts.
-- Focused verification passes: py_compile, 122 API/runner/profile/reasoning tests, and 189 native UI tests under DISPLAY=:1. GTK deprecation warnings remain non-fatal.
-- Offscreen GTK captures at 1000×760 and 820×600 confirm: Models-first Setup with an inline Start/hint footer; four-column reasoning and fingerprint tables without horizontal clipping; the seven-variant comparison with a visible vertical scrollbar and whole rows; no Speed empty caveat; and a bold model heading leading Speed results.
+- Remaining UI critique fixes are complete and verified in this pass: compilation passes, 200 native UI regression tests pass, and 122 non-UI API/runner/profile/reasoning tests pass. Fingerprint has five summary columns; Reasoning retains four.
+- Setup fits 820×600; stable bare tab names, queue-only Stop visibility, and collapsed key readiness preserve clear state and recovery. Compact result geometry is covered at 820×600 and 1000×760.
+- Bounded Parameter sweep remains enabled by default; configuration persistence, credentials, and session-only results are unchanged.
 
 ## Recent changes
-- Implemented the complete Impeccable critique fix plan across `window.py`, `tests/test_ui.py`, and README.
-- Gave the reasoning variant list a 150 px minimum below its 220 px cap so GTK cannot collapse it to a clipped single row.
-- Updated UI assertions and added coverage for compact table geometry, setup footer, live controls validation, and copy feedback.
+- Added Speed Runs completeness with frozen planned counts and human-readable run statuses; clarified scoped exploratory-control/request counts and the request-count estimate.
+- Adapted compact Reasoning panes; added a discoverable variant scrollbar and scroll cue while preserving expanded evidence access.
+- Separated secondary Copy results, prioritized Back to Setup, labeled Original test provenance, and added a three-column replacement review grid.
+- Moved live capability errors beside their editors and added confirmed exact-scope reset; updated README and regression coverage for the remaining plan.
 
 ## Next steps
-1. Re-run the focused suites and captures after any further UI change.
-2. Optionally verify a real provider when explicitly requested; evidence remains advisory.
+1. Re-run the isolated compile and test suites after any further edits; keep the bounded Parameter sweep default, credential redaction, and session-only evidence unchanged.
+2. Verify a real provider only when explicitly requested; evidence remains advisory.
 3. Confirm the active local profile/config is intended; its prior contents remain unrecovered.
 
 ## Open questions / blockers
