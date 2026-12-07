@@ -34,7 +34,6 @@ class StreamResult:
     tokens: int | None
     tps: float | None
     decode_tps: float | None
-    gaps_ms: list[float]
     gap_p50_ms: float | None
     gap_p95_ms: float | None
     gap_max_ms: float | None
@@ -45,7 +44,6 @@ class StreamResult:
     error: str | None
     reasoning_tokens: int | None = None
     reasoning_signals: tuple[str, ...] = ()
-    stream_complete: bool = False
     refused: bool = False
 
 
@@ -140,7 +138,6 @@ def _build_result(
     error: str | None,
     reasoning_tokens: int | None = None,
     reasoning_signals: tuple[str, ...] = (),
-    stream_complete: bool = False,
     refused: bool = False,
 ) -> StreamResult:
     total_ms = (time.monotonic() - t0) * 1000
@@ -158,7 +155,6 @@ def _build_result(
         tokens=tokens,
         tps=tps,
         decode_tps=decode_tps,
-        gaps_ms=gaps_ms,
         gap_p50_ms=percentile_nearest_rank(gaps_ms, 50),
         gap_p95_ms=percentile_nearest_rank(gaps_ms, 95),
         gap_max_ms=max(gaps_ms) if gaps_ms else None,
@@ -169,7 +165,6 @@ def _build_result(
         error=error,
         reasoning_tokens=reasoning_tokens,
         reasoning_signals=reasoning_signals,
-        stream_complete=stream_complete,
         refused=refused,
     )
 
@@ -246,7 +241,6 @@ def measure_stream(
         previous_text_time = now
     reasoning_tokens: int | None = None
     reasoning_signals: list[str] = []
-    stream_complete = False
     refused = False
 
     def nonblank(value: object) -> bool:
@@ -326,8 +320,6 @@ def measure_stream(
                     break
                 for payload in decoder.feed(chunk):
                     if payload == "[DONE]":
-                        if protocol == CHAT_COMPLETIONS:
-                            stream_complete = True
                         done = True
                         break
                     try:
@@ -370,7 +362,6 @@ def measure_stream(
                         elif event_type in ("response.completed", "response.incomplete"):
                             if event_type == "response.completed":
                                 finish_reason = "stop"
-                                stream_complete = True
                             else:
                                 details = response.get("incomplete_details")
                                 reason = (
@@ -489,6 +480,5 @@ def measure_stream(
         error=error,
         reasoning_tokens=reasoning_tokens,
         reasoning_signals=tuple(reasoning_signals),
-        stream_complete=stream_complete,
         refused=refused,
     )

@@ -187,7 +187,6 @@ class MainWindow(Gtk.ApplicationWindow):
             lambda profile_id: self._events.put(("key_saved", profile_id)),
             lambda message: self._events.put(("key_error", message)),
         )
-        self._last_config = LastConfig()
         self._config_save_source = 0
         self._config_save_pending = False
         self._restoring_config = False
@@ -203,7 +202,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self._report_keys: dict[str, str] = {}
         self._provenance: dict[str, tuple[Gtk.Label, Gtk.Expander, Gtk.Label]] = {}
         self._result_actions: dict[str, tuple[Gtk.Button, ...]] = {}
-        self._result_action_actions: dict[str, Gio.SimpleAction] = {}
         self._result_panes_by_mode: dict[str, Gtk.Paned] = {}
         self._waiting_queues: dict[str, Gtk.ListBox] = {}
         self._waiting_rows: dict[str, dict[str, Gtk.ListBoxRow]] = {}
@@ -1301,7 +1299,6 @@ class MainWindow(Gtk.ApplicationWindow):
             simple = Gio.SimpleAction.new(name, None)
             simple.connect("activate", lambda _action, _parameter, action=action: self._activate_result_shortcut(action))
             self.add_action(simple)
-            self._result_action_actions[name] = simple
             if application is not None:
                 application.set_accels_for_action(f"win.{name}", [shortcut])
 
@@ -1853,7 +1850,6 @@ class MainWindow(Gtk.ApplicationWindow):
         except OSError as exc:
             self._set_connection_status(f"Could not save settings: {exc}")
             return False
-        self._last_config = config
         return True
 
     def _schedule_config_save(self) -> None:
@@ -1869,7 +1865,6 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _load_initial_state(self) -> None:
         config = load_config()
-        self._last_config = config
         self._saved_models = config.selected_models
         self._restoring_config = True
         messages: list[str] = []

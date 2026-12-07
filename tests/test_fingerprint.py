@@ -468,6 +468,8 @@ class BlockingProcess:
         self.terminated = threading.Event()
         self.returncode = None
         self.terminate_calls = 0
+        self.stdout = io.StringIO(report([], cancelled=True))
+        self.stderr = io.StringIO()
 
     def poll(self):
         return self.returncode
@@ -476,22 +478,22 @@ class BlockingProcess:
         self.terminate_calls += 1
         self.terminated.set()
 
-    def communicate(self):
+    def wait(self) -> int:
         self.entered.set()
         if not self.terminated.wait(2):
             raise RuntimeError("fake process was not terminated")
         self.returncode = 143
-        return report([], cancelled=True), ""
+        return self.returncode
 
 
 class CompletedProcess:
     def __init__(
         self, command: list[str], *, report_text: str | None = None,
-        stdout_text: str = "", stderr_text: str = "", returncode: int = 0,
+        stderr_text: str = "", returncode: int = 0,
         stdout_pipe: object | None = None,
     ) -> None:
         self.returncode = returncode
-        self.stdout = stdout_pipe if stdout_pipe is not None else io.StringIO(stdout_text)
+        self.stdout = stdout_pipe if stdout_pipe is not None else io.StringIO()
         self.stderr = io.StringIO(stderr_text)
         self.terminate_calls = 0
         path = output_path(command)
@@ -507,9 +509,6 @@ class CompletedProcess:
     def terminate(self) -> None:
         self.terminate_calls += 1
 
-    def communicate(self) -> tuple[str, str]:
-        return self.stdout.getvalue(), self.stderr.getvalue()
-
 
 def output_path(command: list[str]) -> Path | None:
     try:
@@ -523,13 +522,13 @@ class SessionTests(unittest.TestCase):
         self.events: list[DetectionProgress] = []
         self.calls: list[str] = []
 
-    def session(self, run_model=None, *, models=("m1", "m2"), emit=None, popen=subprocess.Popen, key="secret-key") -> FingerprintSession:
+    def session(self, run_model=None, *, models=("m1", "m2"), emit=None, key="secret-key") -> FingerprintSession:
         if run_model is None:
             def run_model(model):
                 self.calls.append(model)
                 return replace(parsed(), model=model)
         return FingerprintSession(models, "https://endpoint.test/v1", key, CONFIG,
-                                  emit or self.events.append, run_model=run_model, popen=popen)
+                                  emit or self.events.append, run_model=run_model)
 
     def assert_done(self, reason: str, completed: int, total: int = 2) -> None:
         done = [event for event in self.events if event.kind == "queue_done"]
@@ -542,8 +541,8 @@ class SessionTests(unittest.TestCase):
         self.assertEqual([event.kind for event in self.events], [
             "model_started", "model_finished", "model_started", "model_finished", "queue_done",
         ])
-        self.assertEqual([(event.model, event.index, event.completed, event.rounds) for event in self.events[:-1]], [
-            ("m1", 1, 0, 2), ("m1", 1, 1, 2), ("m2", 2, 1, 2), ("m2", 2, 2, 2),
+        self.assertEqual([(event.model, event.completed, event.rounds) for event in self.events[:-1]], [
+            ("m1", 0, 2), ("m1", 1, 2), ("m2", 1, 2), ("m2", 2, 2),
         ])
         self.assert_done("completed", 2)
 

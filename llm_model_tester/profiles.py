@@ -96,20 +96,8 @@ def load_profiles(path: Path = PROFILES_PATH) -> tuple[list[Profile], str | None
     return profiles, None
 
 
-def save_profiles(profiles: list[Profile], path: Path = PROFILES_PATH) -> None:
+def _write_json(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    payload = {
-        "version": 1,
-        "profiles": [
-            {
-                "id": profile.id,
-                "name": profile.name,
-                "base_url": profile.base_url,
-                "protocol": profile.protocol,
-            }
-            for profile in profiles
-        ],
-    }
     tmp_name: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -127,6 +115,22 @@ def save_profiles(profiles: list[Profile], path: Path = PROFILES_PATH) -> None:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name)
         raise
+
+
+def save_profiles(profiles: list[Profile], path: Path = PROFILES_PATH) -> None:
+    payload: dict[str, object] = {
+        "version": 1,
+        "profiles": [
+            {
+                "id": profile.id,
+                "name": profile.name,
+                "base_url": profile.base_url,
+                "protocol": profile.protocol,
+            }
+            for profile in profiles
+        ],
+    }
+    _write_json(path, payload)
 
 
 _CONFIG_TEST_TYPES = {"latency", "fingerprints"}
@@ -177,8 +181,7 @@ def load_config(path: Path | None = None) -> LastConfig:
 
 def save_config(config: LastConfig, path: Path | None = None) -> None:
     target = CONFIG_PATH if path is None else path
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    payload = {
+    payload: dict[str, object] = {
         "version": 2,
         "profile_id": config.profile_id,
         "prompt": config.prompt,
@@ -192,23 +195,7 @@ def save_config(config: LastConfig, path: Path | None = None) -> None:
         "detection_timeout_s": config.detection_timeout_s,
         "selected_models": list(config.selected_models),
     }
-    tmp_name: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", dir=target.parent, delete=False, encoding="utf-8"
-        ) as tmp:
-            tmp_name = tmp.name
-            json.dump(payload, tmp, indent=2)
-            tmp.write("\n")
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, target)
-    except BaseException:
-        if tmp_name is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name)
-        raise
+    _write_json(target, payload)
 
 
 def validate_base_url(text: str) -> str | None:

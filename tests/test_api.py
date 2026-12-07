@@ -66,7 +66,6 @@ def _measure(
     client: httpx.Client,
     *,
     max_duration_s: float = 10.0,
-    max_tokens: int = 8,
     request_usage: bool = False,
     should_stop: Callable[[], bool] = lambda: False,
     protocol: str = CHAT_COMPLETIONS,
@@ -77,7 +76,7 @@ def _measure(
         api_key="",
         model="mock-model",
         prompt="Say hi.",
-        max_tokens=max_tokens,
+        max_tokens=8,
         request_usage=request_usage,
         stall_timeout_s=1.0,
         max_duration_s=max_duration_s,
@@ -238,7 +237,6 @@ class StreamEdgeCaseTests(unittest.TestCase):
         self.assertEqual(result.error, "Empty or invalid response stream.")
         self.assertIsNone(result.first_byte_ms)
         self.assertGreaterEqual(result.total_ms, 0.0)
-        self.assertEqual(result.gaps_ms, [])
         self.assertIsNone(result.gap_p50_ms)
 
     def test_invalid_payloads_only(self) -> None:
@@ -291,7 +289,9 @@ class StreamEdgeCaseTests(unittest.TestCase):
         self.assertEqual(result.tokens, 5)
         self.assertIsNotNone(result.tps)
         self.assertGreater(result.tps, 0.0)
-        self.assertEqual(len(result.gaps_ms), 2)
+        self.assertIsNotNone(result.gap_p50_ms)
+        self.assertLessEqual(result.gap_p50_ms, result.gap_p95_ms)
+        self.assertEqual(result.gap_p95_ms, result.gap_max_ms)
         self.assertEqual(result.http_status, 200)
         self.assertIsNone(result.error)
 
@@ -324,7 +324,9 @@ class ResponsesStreamTests(unittest.TestCase):
         self.assertEqual(result.content, "answer")
         self.assertEqual(result.tokens, 4)
         self.assertEqual(result.finish_reason, "stop")
-        self.assertEqual(len(result.gaps_ms), 1)
+        self.assertIsNotNone(result.gap_p50_ms)
+        self.assertEqual(result.gap_p50_ms, result.gap_p95_ms)
+        self.assertEqual(result.gap_p95_ms, result.gap_max_ms)
         self.assertIsNotNone(result.ttft_ms)
         self.assertEqual(result.http_status, 200)
         self.assertIsNone(result.error)
@@ -588,7 +590,7 @@ class ReasoningStreamEvidenceTests(unittest.TestCase):
             with self.subTest(payload=payload), _mock_client([_event(payload)]) as client:
                 self.assertIs(_measure(client, protocol=protocol).refused, expected)
 
-    def test_completion_markers_and_finish_reasons_are_independent(self) -> None:
+    def test_terminal_markers_preserve_finish_reasons_and_content(self) -> None:
         for finish in ("stop", "length", "content_filter", "refusal"):
             for done in (False, True):
                 with self.subTest(finish=finish, done=done):
@@ -598,17 +600,15 @@ class ReasoningStreamEvidenceTests(unittest.TestCase):
                     with _mock_client(chunks) as client:
                         result = _measure(client)
                     self.assertEqual(result.finish_reason, finish)
-                    self.assertIs(result.stream_complete, done)
                     self.assertEqual(result.status, "ok")
-        for event_type, complete in (("response.completed", True), ("response.incomplete", False), ("response.failed", False)):
+        for event_type, status, finish in (("response.completed", "ok", "stop"), ("response.incomplete", "ok", "incomplete"), ("response.failed", "error", None)):
             with self.subTest(event_type=event_type):
                 chunks = [_event({"type": "response.output_text.delta", "delta": "partial"}), _event({"type": event_type, "response": {}})]
                 with _mock_client(chunks) as client:
                     result = _measure(client, protocol=RESPONSES)
-                self.assertIs(result.stream_complete, complete)
+                self.assertEqual(result.status, status)
+                self.assertEqual(result.finish_reason, finish)
                 self.assertEqual(result.content, "partial")
-        with _mock_client([_event({"type": "response.output_text.delta", "delta": "partial"}), b"data: [DONE]\n\n"]) as client:
-            self.assertFalse(_measure(client, protocol=RESPONSES).stream_complete)
 
     def test_evidence_survives_cancellation_timeout_and_failed_events(self) -> None:
         for protocol in (CHAT_COMPLETIONS, RESPONSES):
@@ -635,7 +635,6 @@ class ReasoningStreamEvidenceTests(unittest.TestCase):
                     self.assertEqual(result.reasoning_tokens, 8)
                     self.assertEqual(result.reasoning, "thought")
                     self.assertTrue(result.reasoning_signals)
-                    self.assertFalse(result.stream_complete)
                     if outcome == "cancelled":
                         self.assertEqual(result.status, "cancelled")
                     elif outcome != "failed" or protocol == RESPONSES:
@@ -660,7 +659,6 @@ class ReasoningStreamEvidenceTests(unittest.TestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.content, "partial")
         self.assertEqual(result.reasoning_signals, ("response.reasoning.encrypted_content",))
-        self.assertFalse(result.stream_complete)
         self.assertIsNone(result.finish_reason)
         self.assertNotIn("do-not-retain", repr(result))
 
@@ -669,7 +667,6 @@ class ReasoningStreamEvidenceTests(unittest.TestCase):
             result = _measure(client)
         self.assertIsNone(result.reasoning_tokens)
         self.assertEqual(result.reasoning_signals, ())
-        self.assertFalse(result.stream_complete)
         self.assertFalse(result.refused)
 
 
@@ -708,8 +705,9 @@ class MockServerApiTests(unittest.TestCase):
         self.assertIsNotNone(result.first_byte_ms)
         self.assertIsNotNone(result.ttft_ms)
         self.assertIsNotNone(result.tps)
-        self.assertIsNotNone(result.gap_p95_ms)
-        self.assertEqual(len(result.gaps_ms), 2)
+        self.assertIsNotNone(result.gap_p50_ms)
+        self.assertLessEqual(result.gap_p50_ms, result.gap_p95_ms)
+        self.assertEqual(result.gap_p95_ms, result.gap_max_ms)
         assert result.first_byte_ms is not None
         assert result.ttft_ms is not None
         self.assertGreaterEqual(result.first_byte_ms, 0.0)

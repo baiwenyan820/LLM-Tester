@@ -21,7 +21,6 @@ def result(status: str = "ok", http_status: int | None = 200) -> StreamResult:
         tokens=3,
         tps=30.0,
         decode_tps=37.5,
-        gaps_ms=[10.0, 20.0],
         gap_p50_ms=10.0,
         gap_p95_ms=20.0,
         gap_max_ms=20.0,
@@ -268,7 +267,6 @@ class RunnerTests(unittest.TestCase):
                 self.assertGreater(measured.total_ms, 0)
                 self.assertIsNotNone(measured.tps)
                 self.assertIsNotNone(measured.gap_p95_ms)
-                self.assertEqual(len(measured.gaps_ms), 2)
                 assert measured.first_byte_ms is not None and measured.ttft_ms is not None
                 assert measured.tps is not None and measured.gap_p95_ms is not None
                 self.assertLessEqual(measured.first_byte_ms, measured.ttft_ms)

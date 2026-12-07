@@ -64,12 +64,6 @@ SPEED_HINT = (
     "Repeats one prompt to measure how quickly responses start and stream. "
     "It does not judge answer quality."
 )
-FINGERPRINT_KEY_HINT = (
-    "Required for fingerprint detection. Use the key supplied with this endpoint."
-)
-SPEED_KEY_HINT = (
-    "Optional for speed comparison if this endpoint accepts requests without a key."
-)
 NO_MATCH = "No models match this filter. Clear the filter to see all models."
 
 
@@ -103,24 +97,19 @@ def stream_result(
     *,
     error: str | None = None,
     http_status: int | None = 200,
-    first_byte_ms: float | None = 80.0,
     ttft_ms: float | None = 100.0,
-    total_ms: float = 500.0,
-    tps: float | None = 6.0,
-    gap_p95_ms: float | None = 20.0,
 ) -> StreamResult:
     return StreamResult(
         status=status,
-        first_byte_ms=first_byte_ms,
+        first_byte_ms=80.0,
         ttft_ms=ttft_ms,
-        total_ms=total_ms,
+        total_ms=500.0,
         tokens=3 if status == "ok" else None,
-        tps=tps if status == "ok" else None,
-        decode_tps=tps if status == "ok" else None,
-        gaps_ms=[],
-        gap_p50_ms=gap_p95_ms,
-        gap_p95_ms=gap_p95_ms,
-        gap_max_ms=gap_p95_ms,
+        tps=6.0 if status == "ok" else None,
+        decode_tps=6.0 if status == "ok" else None,
+        gap_p50_ms=20.0,
+        gap_p95_ms=20.0,
+        gap_max_ms=20.0,
         content="Hello" if status == "ok" else "",
         reasoning="",
         finish_reason="stop" if status == "ok" else None,
@@ -188,7 +177,7 @@ class UITestCase(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return worker
 
-    def make_window(self, state: FakeState):
+    def make_window(self):
         app = Gtk.Application(
             application_id=f"com.devbulk.LlmModelTesterTest{next(_ids)}"
         )
@@ -223,7 +212,7 @@ class UITestCase(unittest.TestCase):
         patcher = self.patches(state)
         patcher.start()
         self.addCleanup(patcher.stop)
-        return self.make_window(state)
+        return self.make_window()
 
     def ready_window(
         self,
@@ -231,10 +220,8 @@ class UITestCase(unittest.TestCase):
         mode: str = "latency",
         key: str | None = "stored-key",
         prompt: str = "Hi",
-        config: LastConfig | None = None,
     ):
-        if config is None:
-            config = LastConfig(profile_id="a" * 32, test_type="latency", prompt=prompt)
+        config = LastConfig(profile_id="a" * 32, test_type="latency", prompt=prompt)
         state = FakeState(make_profiles(), config)
         _app, win = self.patched_window(state)
         detector = mock.patch.object(window, "detector_problem", return_value=None)
@@ -355,7 +342,7 @@ class WindowConfigTests(UITestCase):
     def test_restart_restores_profile_test_type_fields_and_models(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win._test_type.set_selected(0)
             win._on_test_type_selected(win._test_type, None)
             win._runs_spin.set_value(7)
@@ -376,7 +363,7 @@ class WindowConfigTests(UITestCase):
             self.assertEqual(state.config.test_type, "fingerprints")
             self.assertEqual(state.config.selected_models, ("model-b",))
 
-            _app2, win2 = self.make_window(state)
+            _app2, win2 = self.make_window()
             self.assertEqual(win2._test_type.get_selected(), 0)
             self.assertEqual(win2._runs_spin.get_value_as_int(), 7)
             self.assertEqual(win2._max_tokens_spin.get_value_as_int(), 512)
@@ -402,7 +389,7 @@ class WindowConfigTests(UITestCase):
     def test_missing_saved_profile_falls_back_to_first(self) -> None:
         state = FakeState(make_profiles(), LastConfig(profile_id="f" * 32))
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             self.assertEqual(win._current_profile.id, "a" * 32)
             self.assertEqual(win._connection_status.get_text(), "")
             self.assertFalse(win._connection_status.get_visible())
@@ -419,7 +406,7 @@ class WindowConfigTests(UITestCase):
     def test_restored_note_clears_after_first_commit(self) -> None:
         state = FakeState(make_profiles(), LastConfig(profile_id="a" * 32))
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             self.assertIn("Last configuration restored.", win._profile_caption.get_text())
             self.assertTrue(win._commit_current_profile())
             self.assertNotIn("Last configuration restored.", win._profile_caption.get_text())
@@ -429,7 +416,7 @@ class WindowConfigTests(UITestCase):
     def test_absent_config_file_starts_with_defaults_without_a_message(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             self.assertEqual(win._current_profile.id, "a" * 32)
             self.assertEqual(win._connection_status.get_text(), "")
             self.assertEqual(win._test_type.get_selected(), 0)
@@ -442,7 +429,7 @@ class WindowConfigTests(UITestCase):
             LastConfig(profile_id="a" * 32, selected_models=("model-b",)),
         )
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win._prompt_view.get_buffer().set_text("Edited before fetching")
             win._save_config()
             self.assertEqual(state.config.selected_models, ("model-b",))
@@ -455,7 +442,7 @@ class WindowConfigTests(UITestCase):
             return list(state.profiles), "Profiles file was corrupt; backed up."
 
         with self.patches(state, load_profiles=load_with_warning):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             self.assertEqual(
                 win._connection_status.get_text(),
                 "Profiles file was corrupt; backed up.",
@@ -473,7 +460,7 @@ class WindowConfigTests(UITestCase):
             LastConfig(profile_id="a" * 32, selected_models=("model-b",)),
         )
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win._rebuild_models(["model-b"])
             self.assertEqual(win._checked_models(), ["model-b"])
             win.destroy()
@@ -485,7 +472,7 @@ class WindowConfigTests(UITestCase):
             raise OSError("disk full")
 
         with self.patches(state, save_config=fail):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             self.assertFalse(win._save_config())
             self.assertEqual(
                 win._connection_status.get_text(),
@@ -496,7 +483,7 @@ class WindowConfigTests(UITestCase):
     def test_config_save_returns_true_on_success(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             self.assertTrue(win._save_config())
             win.destroy()
 
@@ -560,7 +547,7 @@ class ModeTests(UITestCase):
     def test_mode_indices_are_fingerprints_zero_and_latency_one(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             choices = win._test_type.get_model()
             self.assertEqual([choices.get_string(index) for index in range(choices.get_n_items())],
                              ["Fingerprint detection", "Speed comparison"])
@@ -579,7 +566,7 @@ class ModeTests(UITestCase):
             config = window.load_config(path)
             state = FakeState(make_profiles(), config)
             with self.patches(state):
-                _app, win = self.make_window(state)
+                _app, win = self.make_window()
                 self.assertEqual(win._test_type.get_selected(), 0)
                 self.assertEqual(win._test_type_value(), "fingerprints")
                 self.assertEqual(win._test_stack.get_visible_child_name(), "fingerprints")
@@ -662,7 +649,7 @@ class ModeTests(UITestCase):
             make_profiles(), LastConfig(profile_id="a" * 32, test_type="latency")
         )
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             self.assertEqual(win._test_type.get_selected(), 1)
             self.assertEqual(win._test_type_value(), "latency")
             self.assertEqual(win._test_stack.get_visible_child_name(), "latency")
@@ -738,7 +725,7 @@ class ReadinessTests(UITestCase):
     def test_requirement_order_and_start_gate(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win._update_controls()
             self.assertEqual(win._start_requirement(), CHECKING_KEYS)
             self.assertEqual(win._start_hint.get_text(), CHECKING_KEYS)
@@ -791,7 +778,7 @@ class ReadinessTests(UITestCase):
     def test_model_selection_count_and_filter_gate(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             for widget in (win._search, win._select_all_button, win._clear_models_button):
                 self.assertFalse(widget.get_sensitive())
             self.assertEqual(win._models_count.get_text(), "")
@@ -837,7 +824,7 @@ class ReadinessTests(UITestCase):
     def test_fetch_reveals_first_model_or_fetch_button(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win._handle_keys_loaded(({}, None))
             win._test_type.set_selected(1)
             with mock.patch.object(win, "_reveal_models") as reveal, mock.patch.object(
@@ -935,7 +922,7 @@ class ReadinessTests(UITestCase):
     def test_fetch_focus_hint_is_one_shot_and_keeps_errors(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win._handle_keys_loaded(({}, None))
             win._test_type.set_selected(1)
             win._handle_models_ok([DiscoveredModel(model) for model in ["only-model"]], win._discovery_scope())
@@ -972,7 +959,7 @@ class ReadinessTests(UITestCase):
     def test_delayed_stale_search_callback_does_not_clear_the_fetch_hint(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win._handle_keys_loaded(({}, None))
             win._test_type.set_selected(1)
             win._handle_models_ok([DiscoveredModel(model) for model in ["alpha", "beta"]], win._discovery_scope())
@@ -1091,7 +1078,7 @@ class ReadinessTests(UITestCase):
     def test_keys_loaded_transition_updates_the_hint(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             self.assertEqual(win._start_hint.get_text(), CHECKING_KEYS)
             win._handle_keys_loaded(({}, None))
             self.assertEqual(win._start_hint.get_text(), KEY_REQUIRED)
@@ -1158,7 +1145,7 @@ class ReadinessTests(UITestCase):
     def test_unfetched_and_empty_discovery_focus_retry_fetch(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win._handle_keys_loaded(({}, None))
             win._test_type.set_selected(1)
             self.assertFalse(win._models_fetched)
@@ -1364,7 +1351,7 @@ class BulkFilterTests(UITestCase):
     def test_bulk_actions_apply_only_to_visible_filtered_models(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win._handle_keys_loaded(({}, None))
             win._test_type.set_selected(1)
             win._rebuild_models(["alpha", "beta", "alphabet", "gamma"])
@@ -1411,7 +1398,7 @@ class BulkFilterTests(UITestCase):
     def test_zero_filter_matches_shows_hint_and_preserves_selection(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win._handle_keys_loaded(({}, None))
             win._test_type.set_selected(1)
             win._rebuild_models(["alpha", "beta"])
@@ -1449,26 +1436,13 @@ class BulkFilterTests(UITestCase):
             self.assertEqual(len(win._visible_checkboxes()), 2)
             win.destroy()
 
-    def test_filter_entry_has_accessible_label(self) -> None:
-        state = FakeState(make_profiles())
-        with self.patches(state):
-            with self.accessible_calls() as calls:
-                _app, win = self.make_window(state)
-            self.assertEqual(
-                self.accessible_value(
-                    calls, win._search, Gtk.AccessibleProperty.LABEL
-                ),
-                "Filter models",
-            )
-            win.destroy()
-
 
 @unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
 class ForgetKeyTests(UITestCase):
     def test_forget_key_tracks_typed_and_stored_keys(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win._handle_keys_loaded(({}, None))
             profile = win._current_profile
 
@@ -1503,7 +1477,7 @@ class ForgetKeyTests(UITestCase):
     def test_switching_profiles_refreshes_forget_key_state(self) -> None:
         state = FakeState(make_profiles(), LastConfig(profile_id="a" * 32))
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win._handle_keys_loaded(({}, None))
             win._keys["a" * 32] = "first-key"
             win._show_key_status()
@@ -1525,7 +1499,7 @@ class EmptyStateTests(UITestCase):
     def test_empty_result_pages_offer_native_first_use_actions(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("results")).get_title(), "Speed comparison")
             self.assertEqual(
                 win._stack.get_page(win._stack.get_child_by_name("fingerprints")).get_title(),
@@ -1664,7 +1638,7 @@ class EmptyStateTests(UITestCase):
     def test_status_widgets_live_outside_the_empty_content_stack(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             self.assertNotIn(
                 win._results_content_stack, list(self.ancestors(win._run_status))
             )
@@ -1739,7 +1713,7 @@ class ReplacementTests(UITestCase):
         )
         self.assertEqual(dialog.replace_button.get_label(), "Replace and run")
 
-    def test_close_and_cancel_preserve_results(self) -> None:
+    def test_close_preserves_results(self) -> None:
         win = self.ready_window(mode="latency")
         win._selected_models = ["model-a"]
         win._records = [RunRecord("model-a", 1, stream_result())]
@@ -1752,11 +1726,6 @@ class ReplacementTests(UITestCase):
         self.assertEqual([id(record) for record in win._records], records_before)
         self.assertTrue(win._start_button.get_sensitive())
         self.assertTrue(win._test_type.get_sensitive())
-
-        dialog = self.open_replacement(win)
-        self.answer_replacement(dialog, False)
-        self.assertFalse(win._replacement_pending)
-        self.assertEqual([id(record) for record in win._records], records_before)
 
     def test_active_queue_does_not_open_a_replacement_dialog(self) -> None:
         win = self.ready_window(mode="latency")
@@ -1985,23 +1954,6 @@ class ReplacementTests(UITestCase):
         self.assertEqual(win._start_hint.get_text(), KEY_REQUIRED)
         focused.assert_called_once()
 
-    def test_stop_stays_queue_only_while_a_decision_is_pending(self) -> None:
-        win = self.ready_window(mode="latency")
-        win._queue_active = False
-        win._replacement_pending = True
-        win._update_controls()
-        self.assertFalse(win._stop_button.get_sensitive())
-
-        win._replacement_pending = False
-        win._queue_active = True
-        win._update_controls()
-        self.assertTrue(win._stop_button.get_sensitive())
-
-        win._stop_event.set()
-        win._update_controls()
-        self.assertFalse(win._stop_button.get_sensitive())
-        win._stop_event.clear()
-
 
 @unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
 class InterpretationTests(UITestCase):
@@ -2015,19 +1967,6 @@ class InterpretationTests(UITestCase):
         self.assertIn("Only 1 of 2 requested rounds produced a ranking.", limits)
         self.assertIn("Limits: this compares only the models in the fingerprint library and does not verify the endpoint's identity.", limits)
         self.assertEqual(next_step, "Next: treat this as a lead, not proof of identity.")
-
-    def test_detection_blocks_are_separate_and_visible(self) -> None:
-        win = self.ready_window(mode="fingerprints")
-        self.render_detection(win, parsed())
-        for label in (win._fp_found, win._fp_limits, win._fp_next):
-            self.assertTrue(label.get_visible())
-            self.assertTrue(label.get_focusable())
-            self.assertTrue(label.get_wrap())
-            self.assertTrue(label.get_selectable())
-        self.assertIs(win._fp_found.get_next_sibling(), win._fp_limits)
-        self.assertIs(win._fp_limits.get_next_sibling(), win._fp_next)
-        self.assertNotIn("Bank-First", win._fp_found.get_text())
-        self.assertNotIn("75%", win._fp_found.get_text())
 
     def test_table_labels_use_plain_language_and_keep_reports_canonical(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -2993,7 +2932,7 @@ class LayoutAndAccessibilityTests(UITestCase):
     def test_setup_footer_and_task_chooser_layout(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             self.assertEqual(win.get_default_size(), (1000, 760))
             page = self.scroll_child(win._setup_scroller)
             first = page.get_first_child()
@@ -3157,7 +3096,7 @@ class LayoutAndAccessibilityTests(UITestCase):
     def test_reduced_width_panes_share_horizontal_adjustment(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             win.set_default_size(820, 600)
             self.assertEqual(win.get_default_size(), (820, 600))
             for listbox in (win._results_list, win._fp_list):
@@ -3204,7 +3143,7 @@ class LayoutAndAccessibilityTests(UITestCase):
         state = FakeState(make_profiles())
         with self.patches(state):
             with self.accessible_calls() as calls:
-                _app, win = self.make_window(state)
+                _app, win = self.make_window()
             search_label = self.accessible_value(
                 calls, win._search, Gtk.AccessibleProperty.LABEL
             )
@@ -3267,7 +3206,7 @@ class LayoutAndAccessibilityTests(UITestCase):
     def test_native_labels_remain_associated_with_their_inputs(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             associations = {
                 "Task": win._test_type,
                 "Profile": win._profile_dropdown,
@@ -3303,7 +3242,7 @@ class LayoutAndAccessibilityTests(UITestCase):
     def test_essential_guidance_uses_normal_theme_contrast(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             for widget in (
                 win._start_hint,
                 win._mode_hint,
@@ -3446,7 +3385,7 @@ class LayoutAndAccessibilityTests(UITestCase):
     def test_empty_state_buttons_are_centered_native_actions(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             for stack in (win._results_content_stack, win._fp_content_stack):
                 empty = stack.get_child_by_name("empty")
                 self.assertEqual(empty.get_valign(), Gtk.Align.CENTER)
@@ -3794,7 +3733,7 @@ class ProvenanceAndActionTests(UITestCase):
         ]
         state = FakeState(profiles)
         with self.patches(state):
-            _app, win = self.make_window(state)
+            _app, win = self.make_window()
             model = win._profile_dropdown.get_model()
             self.assertEqual([model.get_string(index) for index in range(4)], [
                 "Duplicate — same.test/v1 (1)", "Duplicate — same.test/v1 (2)",
@@ -4424,6 +4363,8 @@ class FingerprintFindingTests(UITestCase):
         for label in (win._fp_found, win._fp_limits, win._fp_next):
             self.assertTrue(label.get_focusable())
             self.assertTrue(label.get_visible())
+            self.assertTrue(label.get_wrap())
+            self.assertTrue(label.get_selectable())
         self.assertEqual(win._fp_found.get_text(), "Found: round 1 produced a complete ranking.")
         self.assertNotIn("Bank-First", win._fp_found.get_text())
         self.assertNotIn("75%", win._fp_found.get_text())

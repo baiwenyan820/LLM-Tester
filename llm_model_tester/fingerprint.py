@@ -123,7 +123,6 @@ class ModelDetection:
 class DetectionProgress:
     kind: str
     model: str | None = None
-    index: int | None = None
     total: int = 0
     completed: int = 0
     rounds: int = 0
@@ -188,8 +187,8 @@ def _read_report(output_path: Path, stdout: str) -> str:
         return stdout
 
 
-def _text(value: object, default: str = "") -> str:
-    return value if isinstance(value, str) else default
+def _text(value: object) -> str:
+    return value if isinstance(value, str) else ""
 
 
 def _count(value: object, default: int = 0) -> int:
@@ -374,14 +373,14 @@ class FingerprintSession:
         try:
             if not self._api_key:
                 raise ValueError("Fingerprint detection requires an API key. Enter one or use a profile with a stored key.")
-            for index, model in enumerate(self.models, 1):
+            for model in self.models:
                 if self.stopping:
                     reason = "stopped"
                     break
                 self._current_model = model
                 self._emit(DetectionProgress(
                     "model_started", model=model.replace(self._api_key, "[REDACTED]"),
-                    index=index, total=total, completed=completed, rounds=self.config.rounds,
+                    total=total, completed=completed, rounds=self.config.rounds,
                 ))
                 try:
                     result = (
@@ -393,7 +392,7 @@ class FingerprintSession:
                 result = _redact_result(result, self._api_key)
                 completed += 1
                 self._emit(DetectionProgress(
-                    "model_finished", model=result.model, index=index, total=total,
+                    "model_finished", model=result.model, total=total,
                     completed=completed, rounds=self.config.rounds, result=result,
                 ))
                 if self.stopping or result.cancelled:
@@ -434,16 +433,6 @@ class FingerprintSession:
                 rounds=self.config.rounds, message=message,
             ))
         return report
-
-    @staticmethod
-    def _wait_for_exit(
-        process: subprocess.Popen[str],
-    ) -> tuple[str, str] | None:
-        try:
-            process.wait()
-        except AttributeError:
-            return process.communicate()
-        return None
 
     def stop(self) -> None:
         self._stop.set()
@@ -488,16 +477,13 @@ class FingerprintSession:
             reader = threading.Thread(target=read_stderr, daemon=True)
             reader.start()
             try:
-                communicated = self._wait_for_exit(process)
+                process.wait()
                 reader.join(timeout=1)
                 stdout_pipe = getattr(process, "stdout", None)
                 try:
                     stdout = stdout_pipe.read() if hasattr(stdout_pipe, "read") else ""
                 except (OSError, ValueError):
                     stdout = ""
-                if communicated is not None:
-                    stdout = stdout or communicated[0]
-                    stderr_lines = [communicated[1]] if communicated[1] else stderr_lines
                 return parse_report(
                     model, stdout, "".join(stderr_lines), process.returncode,
                     self.config.rounds, report_text=_read_report(report_path, stdout),
