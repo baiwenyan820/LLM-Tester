@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -27,14 +27,6 @@ from llm_model_tester.profiles import (
     save_profiles,
     validate_base_url,
 )
-from llm_model_tester.reasoning import (
-    ReasoningOverride,
-    ReasoningEligibility,
-    endpoint_scope,
-    lookup_reasoning_override,
-    resolve_reasoning_target,
-)
-from llm_model_tester.api import DiscoveredModel
 
 
 class ProfileFileTests(unittest.TestCase):
@@ -354,147 +346,56 @@ class LastConfigTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual([entry.name for entry in path.parent.iterdir()], [path.name])
 
-    def test_reasoning_round_trip_scope_and_permissions(self) -> None:
-        override = ReasoningOverride(
-            "profile-a", endpoint_scope("https://example.test/v1"), CHAT_COMPLETIONS,
-            "model-a", '{"reasoning":{"effort":"none"}}', '{"reasoning":{"effort":"high"}}',
-        )
-        config = LastConfig(
-            test_type="reasoning", reasoning_max_tokens=8192, reasoning_timeout_s=180,
-            reasoning_overrides=(override,),
-        )
-        with tempfile.TemporaryDirectory() as root:
-            path = self._path(root)
-            save_config(config, path)
-            self.assertEqual(load_config(path), config)
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
-            saved = json.loads(path.read_text())
-            self.assertEqual(saved["version"], 2)
-            self.assertEqual(saved["reasoning_overrides"], [asdict(override)])
-            self.assertNotIn("reasoning_declarations", saved)
-            self.assertNotIn("source_note", path.read_text())
-            self.assertNotIn("https://example.test", path.read_text())
-            self.assertNotIn("results", saved)
-            self.assertNotIn("reasoning_variants", saved)
-            self.assertEqual(saved["reasoning_sweep"], True)
-
-    def test_reasoning_sweep_bool_round_trip(self) -> None:
-        for sweep in (True, False):
-            with self.subTest(sweep=sweep), tempfile.TemporaryDirectory() as root:
-                path = self._path(root)
-                config = LastConfig(reasoning_sweep=sweep, prompt="Keep prompt")
-                save_config(config, path)
-                self.assertEqual(load_config(path), config)
-                self.assertIs(json.loads(path.read_text())["reasoning_sweep"], sweep)
-
-    def test_reasoning_sweep_missing_and_malformed_values_restore_true(self) -> None:
-        for setting in ({}, *({"reasoning_sweep": value} for value in (None, 0, 1, 1.5, "false", [], {}))):
-            with self.subTest(setting=setting), tempfile.TemporaryDirectory() as root:
-                path = self._path(root)
-                path.parent.mkdir(parents=True)
-                path.write_text(json.dumps(dict(setting, prompt="Kept", reasoning_timeout_s=600)))
-                loaded = load_config(path)
-                self.assertIs(loaded.reasoning_sweep, True)
-                self.assertEqual(loaded.prompt, "Kept")
-                self.assertEqual(loaded.reasoning_timeout_s, 600)
-
-    def test_reasoning_limits_fall_back_independently(self) -> None:
-        for value in (None, True, "100", 1.5, -1, 0, 32769):
-            with self.subTest(value=value), tempfile.TemporaryDirectory() as root:
-                path = self._path(root)
-                path.parent.mkdir(parents=True)
-                path.write_text(json.dumps({"reasoning_max_tokens": value, "reasoning_timeout_s": 600}))
-                loaded = load_config(path)
-                self.assertEqual(loaded.reasoning_max_tokens, 4096)
-                self.assertEqual(loaded.reasoning_timeout_s, 600)
-        for value in (None, False, "120", 1.5, -1, 4, 601):
-            with self.subTest(timeout=value), tempfile.TemporaryDirectory() as root:
-                path = self._path(root)
-                path.parent.mkdir(parents=True)
-                path.write_text(json.dumps({"reasoning_max_tokens": 1, "reasoning_timeout_s": value}))
-                loaded = load_config(path)
-                self.assertEqual(loaded.reasoning_max_tokens, 1)
-                self.assertEqual(loaded.reasoning_timeout_s, 120)
-
-    def test_invalid_legacy_and_current_controls_remain_visible_and_resettable(self) -> None:
-        override = ReasoningOverride(
-            "profile-a", endpoint_scope("https://example.test/v1"), CHAT_COMPLETIONS,
-            "model-a", '{"reasoning":{"effort":"low"}}', '{"reasoning":{"effort":"high"}}',
+    def test_removed_reasoning_config_preserves_settings_until_normal_save(self) -> None:
+        expected = LastConfig(
+            profile_id="a" * 32,
+            prompt="Kept prompt",
+            runs=3,
+            max_tokens=128,
+            stall_timeout_s=30,
+            max_duration_s=120,
+            request_usage=False,
+            test_type="fingerprints",
+            rounds=4,
+            detection_timeout_s=90,
+            selected_models=("model-b", "model-a"),
         )
         for version, key in ((1, "reasoning_declarations"), (2, "reasoning_overrides")):
-            entry = dict(asdict(override), source_note="Ignored legacy source")
-            bad_types = dict(entry, model="bad-types", off_json=7)
-            malformed_scope = dict(entry, endpoint_scope="not-a-digest")
             with self.subTest(version=version), tempfile.TemporaryDirectory() as root:
                 path = self._path(root)
                 path.parent.mkdir(parents=True)
-                path.write_text(json.dumps({"version": version, key: [entry, bad_types, malformed_scope, None]}))
-                loaded = load_config(path).reasoning_overrides
-                self.assertEqual(len(loaded), 2)
-                self.assertEqual(loaded[0], override)
-                self.assertEqual((loaded[1].off_json, loaded[1].on_json), ("", ""))
-                for item in loaded:
-                    result = resolve_reasoning_target(DiscoveredModel(item.model), item, protocol=CHAT_COMPLETIONS)
-                    self.assertIsNone(result.target)
-                    self.assertEqual(result.status, "invalid")
-                    reset = resolve_reasoning_target(DiscoveredModel(item.model), None, protocol=CHAT_COMPLETIONS)
-                    self.assertIsNotNone(reset.target)
+                payload = {
+                    "version": version,
+                    "test_type": "reasoning",
+                    "profile_id": "a" * 32,
+                    "prompt": "Kept prompt",
+                    "runs": 3,
+                    "max_tokens": 128,
+                    "stall_timeout_s": 30,
+                    "max_duration_s": 120,
+                    "request_usage": False,
+                    "rounds": 4,
+                    "detection_timeout_s": 90,
+                    "selected_models": ["model-b", "model-a"],
+                    "reasoning_max_tokens": 8192,
+                    "reasoning_timeout_s": "bad",
+                    "reasoning_sweep": False,
+                    key: [{"off_json": "{}"}],
+                }
+                original = json.dumps(payload).encode("utf-8")
+                path.write_bytes(original)
 
-    def test_duplicate_overrides_preserve_multiplicity_and_block_only_in_exact_scope(self) -> None:
-        override = ReasoningOverride(
-            "profile-a", endpoint_scope("https://example.test/v1"), CHAT_COMPLETIONS,
-            "model-a", '{"enable_thinking":false}', '{"enable_thinking":true}',
-        )
-        different = replace(override, off_json='{"thinking":{"type":"disabled"}}', on_json='{"thinking":{"type":"enabled"}}')
-        with tempfile.TemporaryDirectory() as root:
-            path = self._path(root)
-            save_config(LastConfig(reasoning_overrides=(override, override, different)), path)
-            loaded = load_config(path).reasoning_overrides
-            self.assertEqual(loaded, (override, override, different))
-            scope = {name: getattr(override, name) for name in ("profile_id", "endpoint_scope", "protocol", "model")}
-            for overrides in (loaded, (override, override)):
-                result = lookup_reasoning_override(overrides, **scope)
-                self.assertIsInstance(result, ReasoningEligibility)
-                self.assertEqual((result.status, result.reason), ("invalid", "Duplicate reasoning overrides"))
-            for field, value in (("profile_id", "profile-b"), ("endpoint_scope", endpoint_scope("https://other.test/v1")), ("protocol", RESPONSES), ("model", "model-b")):
-                with self.subTest(field=field):
-                    self.assertIsNone(lookup_reasoning_override(loaded, **dict(scope, **{field: value})))
-            self.assertEqual(lookup_reasoning_override((override,), **scope), override)
+                loaded = load_config(path)
+                self.assertEqual(loaded, expected)
+                self.assertEqual(path.read_bytes(), original)
 
-    def test_reasoning_save_failure_keeps_prior_bytes_and_other_settings(self) -> None:
-        with tempfile.TemporaryDirectory() as root:
-            path = self._path(root)
-            config = LastConfig(prompt="Keep speed prompt", reasoning_max_tokens=4096)
-            save_config(config, path)
-            before = path.read_bytes()
-            with mock.patch.object(profiles_module.os, "replace", side_effect=OSError("disk unavailable")):
-                with self.assertRaisesRegex(OSError, "disk unavailable"):
-                    save_config(replace(config, reasoning_max_tokens=1), path)
-            self.assertEqual(path.read_bytes(), before)
-            self.assertEqual(load_config(path), config)
-
-    def test_legacy_controls_migrate_canonically_without_source_note(self) -> None:
-        override = ReasoningOverride(
-            "profile-a", endpoint_scope("https://example.test/v1/"), CHAT_COMPLETIONS,
-            "model-a", ' { "enable_thinking" : false } ', ' { "enable_thinking" : true } ',
-        )
-        with tempfile.TemporaryDirectory() as root:
-            path = self._path(root)
-            path.parent.mkdir(parents=True)
-            path.write_text(json.dumps({"version": 1, "prompt": "Keep prompt", "reasoning_declarations": [dict(asdict(override), source_note=7)]}))
-            loaded = load_config(path)
-            self.assertEqual(loaded.prompt, "Keep prompt")
-            self.assertEqual(loaded.reasoning_max_tokens, 4096)
-            self.assertEqual(loaded.reasoning_timeout_s, 120)
-            self.assertEqual(loaded.reasoning_overrides[0].off_json, '{"enable_thinking":false}')
-            self.assertEqual(loaded.reasoning_overrides[0].on_json, '{"enable_thinking":true}')
-            save_config(loaded, path)
-            saved = json.loads(path.read_text())
-            self.assertEqual(saved["version"], 2)
-            self.assertNotIn("reasoning_declarations", saved)
-            self.assertNotIn("source_note", path.read_text())
-            self.assertEqual(load_config(path), loaded)
+                save_config(loaded, path)
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["version"], 2)
+                self.assertEqual(saved["test_type"], "fingerprints")
+                self.assertFalse(any(name.startswith("reasoning_") for name in saved))
+                self.assertEqual(load_config(path), expected)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
     def test_unsupported_config_versions_do_not_restore_settings(self) -> None:
         for version in (0, 3, -1, True, "2", None):

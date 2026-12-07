@@ -8,14 +8,13 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from .api import CHAT_COMPLETIONS, PROTOCOLS
-from .reasoning import ReasoningOverride, validate_reasoning_controls
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "llm-model-tester"
 PROFILES_PATH = CONFIG_DIR / "profiles.json"
@@ -47,10 +46,6 @@ class LastConfig:
     rounds: int = 1
     detection_timeout_s: int = 120
     selected_models: tuple[str, ...] = ()
-    reasoning_max_tokens: int = 4096
-    reasoning_timeout_s: int = 120
-    reasoning_sweep: bool = True
-    reasoning_overrides: tuple[ReasoningOverride, ...] = ()
 
 
 def new_profile(name: str = "New profile", base_url: str = "") -> Profile:
@@ -134,36 +129,7 @@ def save_profiles(profiles: list[Profile], path: Path = PROFILES_PATH) -> None:
         raise
 
 
-_CONFIG_TEST_TYPES = {"latency", "fingerprints", "reasoning"}
-
-
-def _parse_reasoning_overrides(value: object) -> tuple[ReasoningOverride, ...]:
-    if not isinstance(value, list):
-        return ()
-    overrides: list[ReasoningOverride] = []
-    for entry in value:
-        if not isinstance(entry, dict):
-            continue
-        scope = tuple(entry.get(name) for name in ("profile_id", "endpoint_scope", "protocol", "model"))
-        if not all(isinstance(field, str) and field.strip() for field in scope):
-            continue
-        profile_id, endpoint_scope, protocol, model = scope
-        if protocol not in PROTOCOLS or len(endpoint_scope) != 64 or any(
-            char not in "0123456789abcdef" for char in endpoint_scope
-        ):
-            continue
-        off_json, on_json = (entry.get(name) for name in ("off_json", "on_json"))
-        if not all(isinstance(field, str) for field in (off_json, on_json)):
-            off_json = on_json = ""
-        else:
-            try:
-                off_json, on_json = validate_reasoning_controls(off_json, on_json, protocol=protocol)
-            except ValueError:
-                # Keep invalid saved controls visible instead of enabling automatic defaults.
-                pass
-        override = ReasoningOverride(profile_id, endpoint_scope, protocol, model, off_json, on_json)
-        overrides.append(override)
-    return tuple(overrides)
+_CONFIG_TEST_TYPES = {"latency", "fingerprints"}
 
 
 def load_config(path: Path | None = None) -> LastConfig:
@@ -187,13 +153,8 @@ def load_config(path: Path | None = None) -> LastConfig:
         value = data.get(name, getattr(defaults, name))
         return value if type(value) is int else getattr(defaults, name)
 
-    def bounded_integer(name: str, minimum: int, maximum: int) -> int:
-        value = integer(name)
-        return value if minimum <= value <= maximum else getattr(defaults, name)
-
     test_type = text("test_type")
     request_usage = data.get("request_usage", defaults.request_usage)
-    reasoning_sweep = data.get("reasoning_sweep", defaults.reasoning_sweep)
     models = data.get("selected_models", defaults.selected_models)
     return LastConfig(
         profile_id=text("profile_id"),
@@ -206,12 +167,6 @@ def load_config(path: Path | None = None) -> LastConfig:
         test_type=test_type if test_type in _CONFIG_TEST_TYPES else defaults.test_type,
         rounds=integer("rounds"),
         detection_timeout_s=integer("detection_timeout_s"),
-        reasoning_max_tokens=bounded_integer("reasoning_max_tokens", 1, 32768),
-        reasoning_timeout_s=bounded_integer("reasoning_timeout_s", 5, 600),
-        reasoning_sweep=reasoning_sweep if type(reasoning_sweep) is bool else defaults.reasoning_sweep,
-        reasoning_overrides=_parse_reasoning_overrides(data.get(
-            "reasoning_declarations" if version == 1 else "reasoning_overrides"
-        )),
         selected_models=(
             tuple(models)
             if isinstance(models, list) and all(isinstance(item, str) for item in models)
@@ -236,10 +191,6 @@ def save_config(config: LastConfig, path: Path | None = None) -> None:
         "rounds": config.rounds,
         "detection_timeout_s": config.detection_timeout_s,
         "selected_models": list(config.selected_models),
-        "reasoning_max_tokens": config.reasoning_max_tokens,
-        "reasoning_timeout_s": config.reasoning_timeout_s,
-        "reasoning_sweep": config.reasoning_sweep,
-        "reasoning_overrides": [asdict(override) for override in config.reasoning_overrides],
     }
     tmp_name: str | None = None
     try:

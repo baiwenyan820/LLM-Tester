@@ -5,7 +5,7 @@ import socket
 import time
 import unittest
 from unittest.mock import patch
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 
 import httpx
 
@@ -70,7 +70,6 @@ def _measure(
     request_usage: bool = False,
     should_stop: Callable[[], bool] = lambda: False,
     protocol: str = CHAT_COMPLETIONS,
-    reasoning_fields: Mapping[str, object] | None = None,
 ) -> StreamResult:
     return measure_stream(
         client,
@@ -84,7 +83,6 @@ def _measure(
         max_duration_s=max_duration_s,
         should_stop=should_stop,
         protocol=protocol,
-        reasoning_fields=reasoning_fields,
     )
 
 
@@ -158,6 +156,29 @@ class PercentileTests(unittest.TestCase):
 
 
 class StreamEdgeCaseTests(unittest.TestCase):
+    def test_ordinary_chat_request_shape(self) -> None:
+        for request_usage in (False, True):
+            with self.subTest(usage=request_usage):
+                captured: list[httpx.Request] = []
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    captured.append(request)
+                    return httpx.Response(200, stream=_Chunks([]))
+
+                with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+                    _measure(client, request_usage=request_usage)
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0].url.path, "/v1/chat/completions")
+                expected: dict[str, object] = {
+                    "model": "mock-model",
+                    "stream": True,
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": "Say hi."}],
+                }
+                if request_usage:
+                    expected["stream_options"] = {"include_usage": True}
+                self.assertEqual(json.loads(captured[0].content), expected)
+
     def test_cancellation_checked_per_chunk(self) -> None:
         chunks = [
             _event({"choices": [{"delta": {"content": "one"}}]}),
@@ -385,77 +406,52 @@ class ResponsesStreamTests(unittest.TestCase):
         self.assertIn("bad", result.error)
 
     def test_responses_request_shape(self) -> None:
-        captured: list[httpx.Request] = []
+        for request_usage in (False, True):
+            with self.subTest(usage=request_usage):
+                captured: list[httpx.Request] = []
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            captured.append(request)
-            return httpx.Response(
-                200,
-                headers={"content-type": "text/event-stream"},
-                stream=_Chunks([_event({"type": "response.completed", "response": {}})]),
-            )
+                def handler(request: httpx.Request) -> httpx.Response:
+                    captured.append(request)
+                    return httpx.Response(
+                        200,
+                        headers={"content-type": "text/event-stream"},
+                        stream=_Chunks([_event({"type": "response.completed", "response": {}})]),
+                    )
 
-        with httpx.Client(
-            transport=httpx.MockTransport(handler), trust_env=False
-        ) as client:
-            _measure(client, protocol=RESPONSES)
-        self.assertEqual(len(captured), 1)
-        request = captured[0]
-        self.assertEqual(request.url.path, "/v1/responses")
-        body = json.loads(request.content)
-        self.assertEqual(
-            set(body), {"model", "input", "stream", "max_output_tokens"}
-        )
-        self.assertEqual(body["max_output_tokens"], 8)
-        self.assertNotIn("messages", body)
-        self.assertNotIn("max_tokens", body)
-        self.assertNotIn("stream_options", body)
-        self.assertNotIn("reasoning", body)
+                with httpx.Client(
+                    transport=httpx.MockTransport(handler), trust_env=False
+                ) as client:
+                    _measure(client, protocol=RESPONSES, request_usage=request_usage)
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0].url.path, "/v1/responses")
+                self.assertEqual(
+                    json.loads(captured[0].content),
+                    {"model": "mock-model", "input": "Say hi.", "stream": True,
+                     "max_output_tokens": 8},
+                )
 
 
 class DiscoveryEvidenceTests(unittest.TestCase):
-    def test_sorted_ids_and_conservative_normalized_claims(self) -> None:
-        off = {"supported_efforts": ["none", "high"], "default_effort": "high",
-               "default_enabled": True, "mandatory": False, "private": "discard"}
+    def test_sorted_unique_model_ids_ignore_additional_metadata(self) -> None:
         records = [
-            {"id": "off", "reasoning": off}, {"id": "off", "reasoning": off},
-            {"id": "off"}, {"id": "on", "reasoning": {"supported_efforts": ["low", "minimal"]}},
-            {"id": "plain"}, {"id": "boolean", "reasoning": True},
-            {"id": "generic", "supported_parameters": ["reasoning"]},
-            {"id": "optional", "reasoning": {"mandatory": False}},
-            {"id": "required", "reasoning": {"mandatory": True}},
-            {"id": "conflict", "reasoning": {"mandatory": True}},
-            {"id": "conflict", "reasoning": {"mandatory": False}},
-            {"id": "null", "reasoning": {"supported_efforts": None}},
-            {"id": "unknown", "reasoning": {"future": "discard"}}, None, {"id": 42},
+            {"id": "model-c", "reasoning": {"mandatory": True}},
+            {"id": "model-a", "supported_parameters": ["reasoning"]},
+            {"id": "model-c", "reasoning": {"mandatory": False}},
+            {"id": "model-b", "reasoning": {"supported_efforts": ["none", 1]}},
+            {"id": "model-a", "reasoning": True},
+            None,
+            {"id": 42},
         ]
+
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"data": records})
+
         with httpx.Client(transport=httpx.MockTransport(handler)) as client:
             models = fetch_models(client, "http://mock.local/v1", "")
-        self.assertEqual([model.id for model in models], sorted({record["id"] for record in records if isinstance(record, dict) and isinstance(record.get("id"), str)}))
-        by_id = {model.id: model.reasoning_claims for model in models}
-        for model in ("plain", "boolean", "generic", "unknown"):
-            self.assertEqual(by_id[model], ())
-        self.assertEqual(by_id["off"], ('{"default_effort":"high","default_enabled":true,"mandatory":false,"supported_efforts":["none","high"]}',))
-        self.assertEqual(by_id["conflict"], ('{"mandatory":false}', '{"mandatory":true}'))
-        self.assertEqual(by_id["null"], ('{"supported_efforts":null}',))
-        self.assertEqual(by_id["on"], ('{"supported_efforts":["low","minimal"]}',))
-
-    def test_malformed_fields_preserve_invalid_and_literal_mandatory(self) -> None:
-        for key, value in (("supported_efforts", "none"), ("supported_efforts", ["none", 1]),
-                           ("default_effort", None), ("default_enabled", 0), ("mandatory", "false")):
-            with self.subTest(key=key, value=value):
-                metadata = {"mandatory": True, key: value}
-                def handler(request: httpx.Request) -> httpx.Response:
-                    return httpx.Response(200, json={"data": [{"id": "bad", "reasoning": metadata}]})
-                with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-                    model = fetch_models(client, "http://mock.local/v1", "")[0]
-                claim = json.loads(model.reasoning_claims[0])
-                self.assertIs(claim["invalid"], True)
-                if key != "mandatory":
-                    self.assertIs(claim["mandatory"], True)
-                self.assertNotIn(key, claim)
+        self.assertEqual(
+            models,
+            [DiscoveredModel("model-a"), DiscoveredModel("model-b"), DiscoveredModel("model-c")],
+        )
 
     def test_invalid_models_and_http_errors_remain_api_errors(self) -> None:
         for status, body in ((200, b"not-json"), (200, b"[]"), (200, b'{"data":{}}'), (403, b"denied")):
@@ -468,35 +464,6 @@ class DiscoveryEvidenceTests(unittest.TestCase):
 
 
 class ReasoningStreamEvidenceTests(unittest.TestCase):
-    def test_controlled_requests_and_ordinary_chat_shape(self) -> None:
-        for protocol in (CHAT_COMPLETIONS, RESPONSES):
-            for fields in (None, {}, {"reasoning": {"effort": "none"}}, {"reasoning": {"effort": "high"}}):
-                for request_usage in (False, True):
-                    with self.subTest(protocol=protocol, fields=fields, usage=request_usage):
-                        captured: list[dict[str, object]] = []
-                        def handler(request: httpx.Request) -> httpx.Response:
-                            captured.append(json.loads(request.content))
-                            return httpx.Response(200, stream=_Chunks([]))
-                        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-                            _measure(client, protocol=protocol, reasoning_fields=fields, request_usage=request_usage)
-                        expected: dict[str, object] = {"model": "mock-model", "stream": True}
-                        if protocol == RESPONSES:
-                            expected.update(input="Say hi.", max_output_tokens=8)
-                        else:
-                            expected["messages"] = [{"role": "user", "content": "Say hi."}]
-                            expected["max_completion_tokens" if fields else "max_tokens"] = 8
-                            if request_usage:
-                                expected["stream_options"] = {"include_usage": True}
-                        expected.update(fields or {})
-                        self.assertEqual(captured, [expected])
-
-    def test_request_identity_and_limits_cannot_be_overridden(self) -> None:
-        for key in ("model", "messages", "input", "stream", "max_tokens", "max_completion_tokens",
-                    "max_output_tokens", "stream_options", "headers", "api_key"):
-            with self.subTest(key=key), _mock_client([]) as client:
-                with self.assertRaisesRegex(ValueError, "reasoning-related"):
-                    _measure(client, reasoning_fields={key: "override"})
-
     def test_reasoning_counts_never_coerce_unknown_to_zero(self) -> None:
         missing = object()
         for protocol in (CHAT_COMPLETIONS, RESPONSES):
@@ -696,54 +663,6 @@ class ReasoningStreamEvidenceTests(unittest.TestCase):
         self.assertFalse(result.stream_complete)
         self.assertIsNone(result.finish_reason)
         self.assertNotIn("do-not-retain", repr(result))
-
-    def test_reasoning_loopback_behaviors_both_protocols(self) -> None:
-        for behavior, counts in (("honor", (0, 8)), ("ignore-off", (8, 8)),
-                                 ("ignore-on", (0, 0)), ("no-usage", (None, None))):
-            server, base_url = start_server(reasoning_behavior=behavior)
-            try:
-                with httpx.Client(trust_env=False) as client:
-                    models = fetch_models(client, base_url, "test-key")
-                    self.assertEqual(models[0].id, "mock-fast")
-                    self.assertEqual(json.loads(models[0].reasoning_claims[0]), {"supported_efforts": ["none", "high"], "mandatory": False})
-                    self.assertEqual(models[1], DiscoveredModel("mock-slow"))
-                    for protocol in (CHAT_COMPLETIONS, RESPONSES):
-                        for effort, expected in zip(("none", "high"), counts):
-                            with self.subTest(behavior=behavior, protocol=protocol, effort=effort):
-                                fields = {"reasoning": {"effort": effort}}
-                                result = measure_stream(
-                                    client, base_url=base_url, api_key="test-key", model="mock-fast",
-                                    prompt="Compute.", max_tokens=4096, request_usage=True,
-                                    stall_timeout_s=1, max_duration_s=1, protocol=protocol,
-                                    reasoning_fields=fields,
-                                )
-                                self.assertEqual(result.status, "ok")
-                                self.assertEqual(result.reasoning_tokens, expected)
-                                self.assertEqual(bool(result.reasoning_signals), bool(expected))
-                                self.assertEqual(bool(result.reasoning.strip()), bool(expected))
-                                self.assertTrue(result.stream_complete)
-                                self.assertEqual(result.finish_reason, "stop")
-                                self.assertEqual(result.content, "Hello world!")
-                                request = server.request_log[-1]
-                                self.assertEqual(request["reasoning"], fields["reasoning"])
-                                self.assertEqual(request["model"], "mock-fast")
-                                self.assertEqual(request["max_output_tokens" if protocol == RESPONSES else "max_completion_tokens"], 4096)
-                    self.assertEqual(len(server.request_log), 4)
-                    self.assertNotIn("test-key", repr(server.request_log))
-            finally:
-                server.shutdown()
-                server.server_close()
-
-    def test_reasoning_loopback_metadata_can_be_disabled(self) -> None:
-        server, base_url = start_server(reasoning_behavior="honor", reasoning_metadata=False)
-        try:
-            with httpx.Client(trust_env=False) as client:
-                self.assertEqual(fetch_models(client, base_url, "test-key"),
-                                 [DiscoveredModel("mock-fast"), DiscoveredModel("mock-slow")])
-            self.assertEqual(server.request_log, [])
-        finally:
-            server.shutdown()
-            server.server_close()
 
     def test_http_errors_keep_unknown_telemetry_defaults(self) -> None:
         with _mock_client([b"denied"], status=401) as client:

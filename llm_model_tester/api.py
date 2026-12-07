@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import httpx
@@ -23,7 +23,6 @@ class ApiError(Exception):
 @dataclass(frozen=True)
 class DiscoveredModel:
     id: str
-    reasoning_claims: tuple[str, ...] = ()
 
 
 @dataclass
@@ -74,34 +73,12 @@ def fetch_models(
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, list):
         raise ApiError("Invalid models response.")
-    claims: dict[str, set[str]] = {}
-    for item in data:
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
-            continue
-        model_claims = claims.setdefault(item["id"], set())
-        metadata = item.get("reasoning")
-        if not isinstance(metadata, dict):
-            continue
-        claim: dict[str, object] = {}
-        for key in ("supported_efforts", "default_effort", "default_enabled", "mandatory"):
-            if key not in metadata:
-                continue
-            value = metadata[key]
-            if key == "supported_efforts":
-                valid = value is None or (
-                    isinstance(value, list) and all(isinstance(effort, str) for effort in value)
-                )
-            elif key == "default_effort":
-                valid = isinstance(value, str)
-            else:
-                valid = type(value) is bool
-            if valid:
-                claim[key] = value
-            else:
-                claim["invalid"] = True
-        if claim:
-            model_claims.add(json.dumps(claim, sort_keys=True, separators=(",", ":")))
-    return [DiscoveredModel(model, tuple(sorted(claims[model]))) for model in sorted(claims)]
+    model_ids = {
+        item["id"]
+        for item in data
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+    return [DiscoveredModel(model) for model in sorted(model_ids)]
 
 
 class SSEDecoder:
@@ -218,11 +195,7 @@ def measure_stream(
     max_duration_s: float,
     should_stop: Callable[[], bool] = lambda: False,
     protocol: str = CHAT_COMPLETIONS,
-    reasoning_fields: Mapping[str, object] | None = None,
 ) -> StreamResult:
-    allowed = {"reasoning", "reasoning_effort", "thinking", "enable_thinking", "chat_template_kwargs"}
-    if reasoning_fields and not set(reasoning_fields).issubset(allowed):
-        raise ValueError("Only reasoning-related request fields are allowed.")
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
@@ -243,13 +216,11 @@ def measure_stream(
         body = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
-            "max_completion_tokens" if reasoning_fields else "max_tokens": max_tokens,
+            "max_tokens": max_tokens,
             "stream": True,
         }
         if request_usage:
             body["stream_options"] = {"include_usage": True}
-    if reasoning_fields:
-        body.update(reasoning_fields)
 
     t0 = time.monotonic()
     status = "error"

@@ -1,6 +1,6 @@
 # LLM Model Tester
 
-The language of comparing the streaming responsiveness of chat models exposed by OpenAI-compatible endpoints, together with the separate fingerprint detection and reasoning-control check workflows. A comparison measures responsiveness, not answer quality or parallel-load capacity.
+The language of comparing the streaming responsiveness of chat models exposed by OpenAI-compatible endpoints, together with the separate fingerprint detection workflow. A comparison measures responsiveness, not answer quality or parallel-load capacity.
 
 ## Language
 
@@ -41,7 +41,7 @@ The selected endpoint profile and test settings restored when the application re
 _Avoid_: Session, saved results
 
 **Original test settings**:
-The endpoint profile, models, and measurement, detection, or reasoning-control inputs associated with a result set, fixed when that test starts. They are distinct from the editable last configuration, contain no API key, and last only for the current session.
+The endpoint profile, models, and measurement or detection inputs associated with a result set, fixed when that test starts. They are distinct from the editable last configuration, contain no API key, and last only for the current session.
 _Avoid_: Last configuration, saved results
 
 **Result report**:
@@ -68,91 +68,9 @@ _Avoid_: Reasoning, complete response (when referring only to answer text)
 Text explicitly reported by the endpoint as reasoning, separate from answer content. It is observed output, not evidence of access to the model's complete internal thought process.
 _Avoid_: Content, internal thoughts
 
-### Reasoning controls
-
-**Reasoning-control check**:
-A separate workflow checking a selected endpoint model's off/on reasoning controls, optionally through a multi-variant Parameter sweep, not a speed Comparison or Fingerprint detection. Catalog support is advisory; unknown and reasoning-only models remain testable.
-_Avoid_: Reasoning compliance proof, model-quality benchmark
-
-**Control variant**:
-One exact disabling request paired with its matching enabling request. Different payload pairs are different variants; request acceptance and reasoning evidence belong to the variant, not the model name alone.
-_Avoid_: Model capability, interchangeable dialect
-
-**Configured control**:
-The exact off/on control variant selected before a reasoning-control check. It is the primary control for that check, not proof of support.
-_Avoid_: Best variant, verified control
-
-**Exploratory control**:
-An additional control variant tested for a selected model. Its inclusion is not a provider-supported capability claim.
-_Avoid_: Provider-supported control, model-wide verdict
-
-**Parameter sweep**:
-One reasoning-control check trying multiple control variants for the same selected endpoint model and protocol.
-_Avoid_: Effort-magnitude benchmark, arbitrary parameter guessing
-
-**Request acceptance**:
-Whether the endpoint accepted an attempted request, separate from whether its reasoning control was honored. A rejection does not identify which field caused it.
-_Avoid_: Off observed, verified control
-
-**Reasoning off**:
-An explicit request to disable reasoning; low/minimal effort is not off.
-_Avoid_: Low effort, hidden reasoning
-
-**Reasoning effort**:
-A positive requested amount of reasoning; a positive setting does not itself prove reasoning occurred.
-_Avoid_: Observed reasoning, reasoning off
-
-**Advertised capability**:
-An endpoint-metadata claim tied to a particular model and protocol, separate from catalog support and observed behavior. It guides control choices but does not determine whether a model can be tested.
-_Avoid_: Verified capability, model-family inference
-
-**Provider claim**:
-A statement from an endpoint operator about a particular model and protocol's reasoning control. It is not observed test evidence or a prerequisite for testing.
-_Avoid_: Test result, verified support
-
-**Reasoning-control catalog**:
-A reviewed, bundled snapshot of source-backed reasoning-control knowledge for exact model IDs and explicit aliases. It is advisory and separate from endpoint availability and runtime evidence.
-_Avoid_: Live model registry, verified gateway behavior
-
-**Catalog support**:
-The catalog's classification of an exact model as off-capable, reasoning-only, or partial-off, with any documented conditions. It is not a verdict on a gateway's behavior.
-_Avoid_: Test result, request acceptance
-
-**Unknown support**:
-No exact catalog entry matches the selected ID or explicit alias. The model can still receive an exploratory check; unknown does not mean unsupported.
-_Avoid_: Reasoning-only, unavailable
-
-**Model alias**:
-An explicitly recorded alternative identifier for a catalog model. A similar name or unrecorded suffix is not an alias.
-_Avoid_: Family guess, gateway identity proof
-
-**Candidate control**:
-A protocol-valid off/on pair offered for testing without a catalog-documented pair or usable endpoint metadata. Acceptance alone does not establish that it disables reasoning.
-_Avoid_: Documented control, verified control
-
-**Control override**:
-A user's saved off/on pair for one exact profile, endpoint, protocol, and model. It chooses request controls, not support or evidence; resetting returns to automatic choices.
-_Avoid_: Capability declaration, provider claim
-
-**Support disagreement**:
-A difference or ambiguity between endpoint metadata and catalog reasoning support. It is retained as advisory context, not a reason to suppress valid probes.
-_Avoid_: Validation error, failed test
-
-**Request failure**:
-A failed attempted reasoning probe whose response and error remain evidence for that exact slot. Later planned probes still run unless the user stops the check or it is cancelled.
-_Avoid_: Skipped probe, unsupported control
-
-**Observed reasoning**:
-Reasoning-specific response evidence, distinct from answer text and from the request's selected effort.
-_Avoid_: Internal thoughts, requested effort
-
 **Reasoning-token count**:
 The endpoint-reported number of tokens used for reasoning in one response. An omitted count is unavailable, not zero.
 _Avoid_: Completion token count, locally estimated reasoning
-
-**Inconclusive**:
-Insufficient or incomplete evidence, never a synonym for unsupported.
-_Avoid_: Unsupported, off observed
 
 ### Responsiveness measurements
 
@@ -231,5 +149,5 @@ The terminal status of a selected endpoint model's requested work: `Finished`, `
 _Avoid_: Evidence status, confidence, identity result
 
 **Queue history**:
-The per-model record of execution outcomes and completion details retained after a comparison, detection, or reasoning-control queue reaches a terminal state. It remains available for reviewing errors, stops, and unrun models without duplicating the result table's evidence or measurements.
+The per-model record of execution outcomes and completion details retained after a comparison or detection queue reaches a terminal state. It remains available for reviewing errors, stops, and unrun models without duplicating the result table's evidence or measurements.
 _Avoid_: Evidence result, model verification
