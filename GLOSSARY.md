@@ -121,7 +121,7 @@ The number of detection rounds requested for each selected model when the test s
 _Avoid_: Scored rounds, completed rankings
 
 **Scored rounds**:
-The returned detection rounds that produced a candidate ranking, whether complete, partial, or uncalibrated. This count may be lower than requested rounds after unsuccessful work or an interruption.
+The returned detection rounds that produced a candidate ranking, whether complete, partial, or uncalibrated. This count may be lower than requested rounds after unsuccessful work or an interruption. Appears in the interface as `Ranked rounds`; copied reports keep `Rounds scored`.
 _Avoid_: Requested rounds, successful detections
 
 **Detector candidate**:
@@ -141,7 +141,7 @@ The detector's technical synonym for the fingerprint library, not a separate col
 _Avoid_: Fingerprint library (when quoting detector terminology)
 
 **Evidence status**:
-A description of whether a candidate ranking is complete, partial, uncalibrated, unavailable, or unusable. A complete ranking is complete for its scored round, even when fewer than all requested rounds scored. It is distinct from candidate probability and execution outcomes such as Failed or Stopped; retained scored evidence can coexist with a later execution failure.
+A description of whether a candidate ranking is complete, partial, uncalibrated, unavailable, or unusable. A complete ranking is complete for its scored round, even when fewer than all requested rounds scored. It is distinct from candidate probability and execution outcomes such as Failed or Stopped; retained scored evidence can coexist with a later execution failure. Appears in the interface as `Evidence`.
 _Avoid_: Confidence, probability, execution outcome
 
 **Execution outcome**:

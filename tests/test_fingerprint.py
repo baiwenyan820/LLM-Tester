@@ -201,6 +201,24 @@ class ReportTests(unittest.TestCase):
         result = parsed([{"samples": [{"error": "Unexpected HTTP 401"}], "error": "HTTP 403"}])
         self.assertFalse(result.auth_error)
 
+    def test_http_statuses_use_exact_prefixes_and_include_round_errors(self) -> None:
+        result = parsed([
+            {"samples": [{"error": "HTTP 401: denied"}, {"error": "Unexpected HTTP 403"}],
+             "error": "HTTP 500"},
+            {"samples": [], "error": "connection reset"},
+        ])
+        self.assertEqual(result.http_statuses, frozenset({401, 500}))
+        self.assertEqual(result.error_texts,
+                         ("HTTP 500", "HTTP 401: denied", "Unexpected HTTP 403", "connection reset"))
+
+    def test_auth_sample_prefix_accepts_localized_colon_not_longer_status(self) -> None:
+        for error, status in (("HTTP 401：denied", 401), ("HTTP 403：denied", 403),
+                              ("HTTP 4010: denied", None), ("HTTP 403denied", None)):
+            with self.subTest(error=error):
+                result = parsed([{"samples": [{"error": error}]}])
+                self.assertEqual(result.http_statuses, frozenset() if status is None else frozenset({status}))
+                self.assertEqual(result.auth_error, status is not None)
+
     def test_cancelled_json_is_parsed_despite_exit_143(self) -> None:
         result = parse_report("model", report([], cancelled=True), "terminated", 143, 2)
         self.assertIsNone(result.error)

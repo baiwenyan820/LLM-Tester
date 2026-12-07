@@ -620,7 +620,8 @@ class MainWindow(Gtk.ApplicationWindow):
         fingerprints.append(detection_grid)
         fingerprints.append(self._caption(
             "Each round sends three sequential number-generation prompts. "
-            "Timeout applies to each response."
+            "Timeout applies to each response. More rounds add another attempt at usable evidence; "
+            "they do not confirm identity or combine into a stronger result."
         ))
         self._test_stack.add_named(fingerprints, "fingerprints")
         test_section.append(self._test_stack)
@@ -834,18 +835,24 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fp_finding_heading = self._section_label("")
         self._fp_finding_heading.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self._fp_finding_probability = self._caption("")
-        self._fp_interpretation = self._caption("")
-        self._fp_interpretation.set_focusable(True)
-        for widget in (self._fp_finding_heading, self._fp_finding_probability, self._fp_interpretation):
+        self._fp_found = self._caption("")
+        self._fp_limits = self._caption("")
+        self._fp_next = self._caption("")
+        for widget in (self._fp_finding_heading, self._fp_finding_probability,
+                       self._fp_found, self._fp_limits, self._fp_next):
             widget.set_wrap(True)
             widget.set_selectable(True)
             self._fp_finding_box.append(widget)
+        for widget in (self._fp_found, self._fp_limits, self._fp_next):
+            widget.set_focusable(True)
         self._fp_calibration_expander = Gtk.Expander(label="How to interpret fingerprint rankings")
         self._fp_calibration_expander.set_child(self._caption(
             "Rankings compare replies with a fixed fingerprint library of known model fingerprints; "
             "they do not verify the endpoint's identity. A probability needs three valid samples and "
             "a calibrated ranking. Calibration converts a candidate's score into a probability among "
-            "the models in that library, not among all possible models."))
+            "the models in that library, not among all possible models. "
+            "A round is ranked when it produces a candidate list; the table's Ranked rounds count "
+            "those rounds, while requested rounds are how many were asked for."))
         self._fp_finding_box.set_visible(False)
         self._fp_content_stack, self._fp_setup_button, self._fp_waiting = self._result_empty_state(
             page, "fingerprints", "No fingerprint results yet",
@@ -861,14 +868,15 @@ class MainWindow(Gtk.ApplicationWindow):
         header.set_margin_start(6)
         header.set_margin_end(6)
         for column, title in enumerate((
-            "Model", "Rounds scored", "Latest candidate", "Evidence status", "Probability\nwithin library"
+            "Model", "Ranked rounds", "Latest candidate", "Evidence", "Probability\nwithin library"
         )):
             label = Gtk.Label(label=title, xalign=0 if column == 0 else 1)
             label.set_width_chars(FINGERPRINT_COLUMN_WIDTHS[column])
             label.set_hexpand(column == 0)
-            tooltips = ("Endpoint model being tested.", "Rounds producing a ranking / requested rounds.",
-                        "First candidate in the latest scored round.",
-                        "Whether the retained ranking is complete, partial, or unsuitable for a probability.",
+            tooltips = ("Endpoint model being tested.",
+                        "Rounds that produced a ranking / requested rounds. A ranking can be complete, partial, or uncalibrated.",
+                        "First candidate in the latest ranked round. Each round is ranked separately; the table shows the latest round with a ranking, not a combined result.",
+                        "Whether the latest ranked round is complete, partial, uncalibrated, or not usable.",
                         "Probability within the fingerprint library; unavailable without three valid samples and a calibrated ranking. Calibration converts a candidate's score into a probability among the models in that library, not among all possible models.")
             label.set_tooltip_text(tooltips[column])
             if column == 4:
@@ -1579,7 +1587,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 label.set_hexpand(column == 0)
                 grid.attach(label, column, 0, 1, 1)
             row.set_child(grid)
-            row.update_property([Gtk.AccessibleProperty.LABEL], [f"Model: {result.model}; Rounds: {result.scored_rounds} of {result.requested_rounds} produced a ranking; Latest candidate: {values[2]}; Evidence status: {self._evidence_label(result)}; Probability within the fingerprint library: {values[4] if values[4] != DASH else 'unavailable'}"])
+            row.update_property([Gtk.AccessibleProperty.LABEL], [f"Model: {result.model}; Rounds: {result.scored_rounds} of {result.requested_rounds} produced a ranking; Latest candidate: {values[2]}; Evidence: {self._evidence_label(result)}; Probability within the fingerprint library: {values[4] if values[4] != DASH else 'unavailable'}"])
             self._detection_rows[result.model] = row
             self._fp_list.append(row)
         active = self._queue_active and self._test_type_value() == "fingerprints"
@@ -1588,7 +1596,8 @@ class MainWindow(Gtk.ApplicationWindow):
             self._selected_detection_model = None
             self._fp_finding_box.set_visible(False)
             self._fp_detail_buffer.set_text("")
-            self._fp_interpretation.set_text("")
+            for label in (self._fp_found, self._fp_limits, self._fp_next):
+                label.set_text("")
             self._fp_failures.set_text("")
             self._fp_failures.set_visible(False)
             self._fit_result_panes("fingerprints")
@@ -1602,7 +1611,8 @@ class MainWindow(Gtk.ApplicationWindow):
     ) -> None:
         if row is None:
             self._fp_finding_box.set_visible(False)
-            self._fp_interpretation.set_text("")
+            for label in (self._fp_found, self._fp_limits, self._fp_next):
+                label.set_text("")
             self._fp_failures.set_text("")
             self._fp_failures.set_visible(False)
             return
@@ -1613,10 +1623,16 @@ class MainWindow(Gtk.ApplicationWindow):
                    "No candidate ranking" if latest is None else f"Top library candidate: {latest.candidates[0].display_name}")
         self._fp_finding_heading.set_text(f"{result.model} — {finding}")
         probability = result.calibrated_probability
-        self._fp_finding_probability.set_text("Probability within the fingerprint library: " +
-            (f"{probability:.0%}" if probability is not None else "Unavailable"))
+        self._fp_finding_probability.set_text(
+            "Probability within the fingerprint library: " +
+            (f"{probability:.0%}" if probability is not None else
+             "unavailable. It needs three valid samples and a calibrated ranking.")
+        )
         self._fp_finding_box.set_visible(True)
-        self._fp_interpretation.set_text(self._detection_interpretation(result))
+        found, limits, next_step = self._detection_reading(result)
+        self._fp_found.set_text(found)
+        self._fp_limits.set_text(limits)
+        self._fp_next.set_text(next_step)
         lines = [f"Model: {result.model}", f"Fingerprint library: {result.bank_models if result.bank_models is not None else DASH} models."]
         failures = []
         if result.error:
@@ -1647,51 +1663,78 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fp_failures.set_text("\n".join(failures))
         self._fp_failures.set_visible(bool(failures))
 
-    def _detection_interpretation(self, result: ModelDetection) -> str:
+    def _detection_found(self, result: ModelDetection) -> str:
+        latest = result.latest_scored_round
+        if latest is None:
+            return (f"Found: no candidate ranking in {result.scored_rounds} of "
+                    f"{_count_text(result.requested_rounds, 'requested round')}.")
+        label = {
+            "Complete ranking": "a complete ranking",
+            "Partial ranking": "a partial ranking",
+            "No identified reply": "a ranking, but the replies did not look like normal language-model output",
+        }.get(result.evidence_status, "an uncalibrated ranking")
+        return f"Found: round {latest.index} produced {label}."
+
+    def _detection_limits(self, result: ModelDetection) -> str:
+        latest = result.latest_scored_round
+        if latest is None:
+            return "Limits: without a ranked round there is no fingerprint evidence for this model."
+        limits = ("Limits: that ranking is not identity evidence; it compares only the models in the fingerprint library and does not verify the endpoint's identity."
+                  if result.evidence_status == "No identified reply" else
+                  "Limits: this compares only the models in the fingerprint library and does not verify the endpoint's identity.")
+        if result.scored_rounds < result.requested_rounds:
+            limits += (f" Only {result.scored_rounds} of "
+                       f"{_count_text(result.requested_rounds, 'requested round')} produced a ranking.")
+        return limits
+
+    def _detection_recovery(self, statuses: frozenset[int]) -> str:
+        if statuses & {401, 403}:
+            return ("Next: the endpoint rejected the API key or its permissions (401 or 403). "
+                    "Check the key and access in Setup, then run current setup again.")
+        if 429 in statuses:
+            return "Next: the endpoint is rate limiting (429). Wait, then run current setup again."
+        if any(status >= 500 for status in statuses):
+            return ("Next: the endpoint reported a server error. Retry later; if it keeps failing, "
+                    "check the endpoint.")
+        if 404 in statuses:
+            return ("Next: the endpoint did not find the request path (404). Check the Base URL and "
+                    "Protocol in Setup, then run current setup again.")
+        if 400 in statuses:
+            return ("Next: the endpoint rejected the request (400). Review Protocol and the round "
+                    "settings, then try again.")
+        return ("Next: the endpoint returned an HTTP error. Review the errors below, then check the "
+                "endpoint and Protocol in Setup.")
+
+    def _detection_next(self, result: ModelDetection) -> str:
         latest = result.latest_scored_round
         status = result.evidence_status
-        if latest is None:
-            found = f"Found: no candidate ranking in {result.scored_rounds} of {_count_text(result.requested_rounds, 'requested round')}."
-            limits = "Limits: without a ranked round there is no fingerprint evidence for this model."
-        else:
-            found = f"Found: round {latest.index} ranked {latest.candidates[0].display_name} first"
-            probability = result.calibrated_probability
-            if probability is not None:
-                found += f" at {probability:.0%} within the fingerprint library."
-            elif status == "Partial ranking":
-                found += "; the ranking is partial, so no probability is available."
-            elif status == "Uncalibrated ranking":
-                found += "; the ranking is uncalibrated, so no probability is available."
-            elif status == "No identified reply":
-                found += "; the replies did not look like normal language-model output."
-            else:
-                found += "."
-            limits = ("Limits: that ranking is not identity evidence; it compares only the models in the fingerprint library and does not verify the endpoint's identity."
-                      if status == "No identified reply" else
-                      "Limits: this compares only the models in the fingerprint library and does not verify the endpoint's identity.")
-        if result.scored_rounds < result.requested_rounds:
-            limits += f" Only {result.scored_rounds} of {_count_text(result.requested_rounds, 'requested round')} produced a ranking."
-        errors = [error for error in (result.error,) if error]
-        for round_ in result.rounds:
-            if round_.error:
-                errors.append(round_.error)
-            errors.extend(error for _, error in round_.sample_errors)
         if result.cancelled:
-            next_step = "Next: detection was stopped and completed rounds are kept; run current setup again to finish the remaining rounds."
-        elif errors:
-            next_step = "Next: some detection work failed; review the errors below, then run current setup again."
-            next_step += self._responses_retry_hint("fingerprints", errors=errors)
-        elif status == "Partial ranking":
-            next_step = f"Next: only {latest.used_outputs} of {latest.sample_count} samples in that round were valid; review the sample errors, then run current setup again."
-        elif status == "No identified reply":
-            next_step = "Next: check the endpoint and Protocol in Setup, then run current setup again."
-        elif status == "Uncalibrated ranking":
-            next_step = "Next: treat this as a lead only, not a probability."
-        elif latest is None:
-            next_step = "Next: run current setup again with more rounds."
-        else:
-            next_step = "Next: treat this as a lead, not proof of identity."
-        return " ".join((found, limits, next_step))
+            return ("Next: detection was stopped and completed rounds are kept; run current setup "
+                    "again to finish the remaining rounds.")
+        statuses = result.http_statuses
+        if statuses:
+            return self._detection_recovery(statuses) + self._responses_retry_hint(
+                "fingerprints", statuses=set(statuses)
+            )
+        if result.error_texts:
+            return ("Next: some detection work failed and the cause was not reported. Review the "
+                    "errors below; if they name a cause, fix it before running current setup again.")
+        if status == "Partial ranking" and latest is not None:
+            return (f"Next: only {latest.used_outputs} of {latest.sample_count} samples in that round "
+                    "were valid; review the sample errors, then run current setup again.")
+        if status == "No identified reply":
+            return "Next: check the endpoint and Protocol in Setup, then run current setup again."
+        if status == "Uncalibrated ranking":
+            return "Next: treat this as a lead only, not a probability."
+        if latest is None:
+            return ("Next: check the endpoint and Protocol, confirm the model returns usable replies, "
+                    "then run current setup again. More rounds add another attempt at usable evidence; "
+                    "they do not confirm identity or combine into a stronger result.")
+        return "Next: treat this as a lead, not proof of identity."
+
+    def _detection_reading(self, result: ModelDetection) -> tuple[str, str, str]:
+        return (self._detection_found(result), self._detection_limits(result),
+                self._detection_next(result))
 
     def _set_detection_status(self) -> None:
         if self._detection_started is None:

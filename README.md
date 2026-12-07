@@ -139,8 +139,8 @@ model's terminal detail, including models not run after an interruption.
 Completed results and evidence remain available. These are execution outcomes,
 independent of evidence status and probability.
 
-The model row shows the latest scored round's top candidate, an Evidence status,
-and separate `Rounds scored` and `Probability within library` columns. A complete
+The model row shows the latest scored round's top candidate, an `Evidence` column,
+and separate `Ranked rounds` and `Probability within library` columns. A complete
 ranking is labelled `Round 1 complete`, even when fewer requested rounds scored.
 Complete describes that scored round, not completion of every requested round.
 Other evidence statuses are Partial ranking, Uncalibrated ranking,
@@ -153,8 +153,12 @@ that there is no usable identity evidence or candidate ranking. `Probability wit
 the fingerprint library` is available only for calibrated complete rankings.
 The reading separates `Found:` (the latest ranked round and its evidence status),
 `Limits:` (library-relative evidence, not verified endpoint identity), and `Next:`
-(one next action). Fewer scored rounds than requested remain explicit. Stopped or
-failed work keeps completed evidence and gives retry guidance; partial rankings
+(one next action) in three separate visible blocks. Fewer scored rounds than
+requested remain explicit. Stopped or failed work keeps completed evidence;
+reported HTTP errors give status-specific recovery, while unknown causes point
+to the errors for diagnosis. With no ranking, check the endpoint, Protocol, and
+usable replies before retrying. More rounds offer another attempt at usable
+evidence, not identity confirmation or a combined, stronger result. Partial rankings
 point to sample errors, uncalibrated rankings remain leads without probability,
 and replies unlike normal model output point back to the endpoint and Protocol.
 `How to interpret fingerprint rankings` keeps the calibration explanation available.

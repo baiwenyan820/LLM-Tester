@@ -2008,12 +2008,40 @@ class InterpretationTests(UITestCase):
     def test_calibrated_detection_interpretation(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed()
-        text = win._detection_interpretation(result)
-        self.assertTrue(text.startswith("Found: round 1 ranked Bank-First first"))
-        self.assertIn("at 75% within the fingerprint library.", text)
-        self.assertIn("Only 1 of 2 requested rounds produced a ranking.", text)
-        self.assertIn("Limits: this compares only the models in the fingerprint library and does not verify the endpoint's identity.", text)
-        self.assertIn("Next: treat this as a lead, not proof of identity.", text)
+        found, limits, next_step = win._detection_reading(result)
+        self.assertEqual(found, "Found: round 1 produced a complete ranking.")
+        self.assertNotIn("Bank-First", found)
+        self.assertNotIn("75%", found)
+        self.assertIn("Only 1 of 2 requested rounds produced a ranking.", limits)
+        self.assertIn("Limits: this compares only the models in the fingerprint library and does not verify the endpoint's identity.", limits)
+        self.assertEqual(next_step, "Next: treat this as a lead, not proof of identity.")
+
+    def test_detection_blocks_are_separate_and_visible(self) -> None:
+        win = self.ready_window(mode="fingerprints")
+        self.render_detection(win, parsed())
+        for label in (win._fp_found, win._fp_limits, win._fp_next):
+            self.assertTrue(label.get_visible())
+            self.assertTrue(label.get_focusable())
+            self.assertTrue(label.get_wrap())
+            self.assertTrue(label.get_selectable())
+        self.assertIs(win._fp_found.get_next_sibling(), win._fp_limits)
+        self.assertIs(win._fp_limits.get_next_sibling(), win._fp_next)
+        self.assertNotIn("Bank-First", win._fp_found.get_text())
+        self.assertNotIn("75%", win._fp_found.get_text())
+
+    def test_table_labels_use_plain_language_and_keep_reports_canonical(self) -> None:
+        win = self.ready_window(mode="fingerprints")
+        content = win._fp_content_stack.get_child_by_name("content")
+        self.assertIsNotNone(self.find_label(content, "Ranked rounds"))
+        self.assertIsNotNone(self.find_label(content, "Evidence"))
+        self.assertIsNone(self.find_label(content, "Rounds scored"))
+        self.assertIsNone(self.find_label(content, "Evidence status"))
+        win._capture_snapshot("fingerprints", "https://first.test/v1", ["selected-model"],
+                              (("Rounds requested", 2),))
+        win._detection_results = [parsed()]
+        report = win._result_report("fingerprints")
+        self.assertIn("Rounds scored: 1/2", report)
+        self.assertIn("Evidence: Complete ranking", report)
 
     def test_round_scope_is_visible_in_row_and_status(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -2025,33 +2053,95 @@ class InterpretationTests(UITestCase):
         self.assertTrue(grid.get_child_at(3, 0).get_wrap())
         self.assertEqual(grid.get_child_at(3, 0).get_ellipsize(), Pango.EllipsizeMode.NONE)
         header = win._fp_content_stack.get_child_by_name("content")
-        self.assertIsNotNone(self.find_label(header, "Rounds scored"))
+        self.assertIsNotNone(self.find_label(header, "Ranked rounds"))
 
     def test_single_requested_round_omits_the_scored_fraction(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed(requested_rounds=1)
         self.assertEqual(result.evidence_status, "Complete ranking")
         self.assertEqual(win._evidence_label(result), "Round 1 complete")
-        interpretation = win._detection_interpretation(result)
-        self.assertIn("Found: round 1 ranked Bank-First first at 75% within the fingerprint library.", interpretation)
-        self.assertIn("Next: treat this as a lead, not proof of identity.", interpretation)
-        self.assertNotIn("1 of 1 requested rounds", interpretation)
+        found, limits, next_step = win._detection_reading(result)
+        self.assertEqual(found, "Found: round 1 produced a complete ranking.")
+        self.assertEqual(next_step, "Next: treat this as a lead, not proof of identity.")
+        self.assertNotIn("1 of 1 requested rounds", limits)
 
     def test_responses_detection_failure_offers_protocol_switch(self) -> None:
         win = self.ready_window(mode="fingerprints")
-        round_ = scored_round()
-        round_["samples"][0]["error"] = "HTTP 404"
-        result = parsed([round_])
         hint = ("If this endpoint does not support Responses, change Protocol to "
                 "Chat Completions in Setup, then run current setup.")
+        for status, recovery in (
+            (400, "Next: the endpoint rejected the request (400). Review Protocol and the round "
+                  "settings, then try again."),
+            (404, "Next: the endpoint did not find the request path (404). Check the Base URL and "
+                  "Protocol in Setup, then run current setup again."),
+        ):
+            round_ = scored_round()
+            round_["samples"][0]["error"] = f"HTTP {status}"
+            result = parsed([round_])
+            for protocol in ("Responses", "Chat Completions"):
+                with self.subTest(status=status, protocol=protocol):
+                    win._capture_snapshot(
+                        "fingerprints", "https://first.test/v1", ["model-a"], (("Protocol", protocol),)
+                    )
+                    found, limits, next_step = win._detection_reading(result)
+                    self.assertEqual(next_step, recovery + (" " + hint if protocol == "Responses" else ""))
+
+    def test_detection_recovery_uses_exact_http_statuses_and_precedence(self) -> None:
+        win = self.ready_window(mode="fingerprints")
+        authentication = (
+            "Next: the endpoint rejected the API key or its permissions (401 or 403). "
+            "Check the key and access in Setup, then run current setup again."
+        )
+        server_error = (
+            "Next: the endpoint reported a server error. Retry later; if it keeps failing, "
+            "check the endpoint."
+        )
+        expected_by_status = {
+            401: authentication,
+            403: authentication,
+            429: "Next: the endpoint is rate limiting (429). Wait, then run current setup again.",
+            500: server_error,
+            503: server_error,
+            404: ("Next: the endpoint did not find the request path (404). Check the Base URL and "
+                  "Protocol in Setup, then run current setup again."),
+            400: ("Next: the endpoint rejected the request (400). Review Protocol and the round "
+                  "settings, then try again."),
+            418: ("Next: the endpoint returned an HTTP error. Review the errors below, then check the "
+                  "endpoint and Protocol in Setup."),
+        }
+        for status, expected in expected_by_status.items():
+            with self.subTest(status=status):
+                result = parsed([no_score_round(1, f"HTTP {status}: provider failure")])
+                self.assertEqual(win._detection_reading(result)[2], expected)
+        for statuses, selected in (((429, 500, 401), 401),
+                                   ((500, 429), 429),
+                                   ((404, 500), 500),
+                                   ((400, 404), 404),
+                                   ((418, 400), 400),
+                                   ((429, 403), 403)):
+            with self.subTest(statuses=statuses):
+                round_ = no_score_round(1, "connection reset")
+                round_["samples"] = [{"error": f"HTTP {status}: denied"} for status in statuses]
+                self.assertEqual(win._detection_reading(parsed([round_]))[2], expected_by_status[selected])
+
+    def test_detection_recovery_ignores_arbitrary_http_prose(self) -> None:
+        win = self.ready_window(mode="fingerprints")
         win._capture_snapshot(
             "fingerprints", "https://first.test/v1", ["model-a"], (("Protocol", "Responses"),)
         )
-        self.assertIn(hint, win._detection_interpretation(result))
-        win._capture_snapshot(
-            "fingerprints", "https://first.test/v1", ["model-a"], (("Protocol", "Chat Completions"),)
-        )
-        self.assertNotIn(hint, win._detection_interpretation(result))
+        for error in ("Unexpected HTTP 401", "Unexpected HTTP 403", "Unexpected HTTP 429",
+                      "Unexpected HTTP 500", "Unexpected HTTP 404 error", "Unexpected HTTP 400 error",
+                      "HTTP 4040: not a three-digit status", "connection timed out"):
+            with self.subTest(error=error):
+                round_ = scored_round(label="Partial sample ranking")
+                round_["analysis"]["used_outputs"] = 1
+                round_["samples"][0]["error"] = error
+                found, limits, next_step = win._detection_reading(parsed([round_]))
+                self.assertEqual(
+                    next_step,
+                    "Next: some detection work failed and the cause was not reported. Review the "
+                    "errors below; if they name a cause, fix it before running current setup again.",
+                )
 
     def test_partial_detection_interpretation(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -2059,68 +2149,91 @@ class InterpretationTests(UITestCase):
         round_["analysis"]["used_outputs"] = 1
         result = parsed([round_])
         self.assertEqual(result.evidence_status, "Partial ranking")
-        text = win._detection_interpretation(result)
-        self.assertIn("Found: round 1 ranked Bank-First first; the ranking is partial, so no probability is available.", text)
-        self.assertIn("Limits: this compares only the models", text)
-        self.assertIn("Next: only 1 of 3 samples in that round were valid; review the sample errors, then run current setup again.", text)
-        self.assertIn("Only 1 of 2 requested rounds produced a ranking.", text)
+        found, limits, next_step = win._detection_reading(result)
+        self.assertEqual(found, "Found: round 1 produced a partial ranking.")
+        self.assertIn("Limits: this compares only the models", limits)
+        self.assertEqual(next_step, "Next: only 1 of 3 samples in that round were valid; review the sample errors, then run current setup again.")
+        self.assertIn("Only 1 of 2 requested rounds produced a ranking.", limits)
         round_["analysis"]["used_outputs"] = 2
-        self.assertIn("Next: only 2 of 3 samples in that round were valid", win._detection_interpretation(parsed([round_])))
+        found, limits, next_step = win._detection_reading(parsed([round_]))
+        self.assertEqual(next_step, "Next: only 2 of 3 samples in that round were valid; review the sample errors, then run current setup again.")
 
     def test_not_a_model_reply_interpretation(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed([scored_round(label="Not like a language model reply")])
-        text = win._detection_interpretation(result)
-        self.assertIn("Found: round 1 ranked Bank-First first; the replies did not look like normal language-model output.", text)
-        self.assertIn("Limits: that ranking is not identity evidence;", text)
-        self.assertIn("Only 1 of 2 requested rounds produced a ranking.", text)
-        self.assertIn("Next: check the endpoint and Protocol in Setup, then run current setup again.", text)
+        found, limits, next_step = win._detection_reading(result)
+        self.assertEqual(found, "Found: round 1 produced a ranking, but the replies did not look like normal language-model output.")
+        self.assertTrue(limits.startswith("Limits: that ranking is not identity evidence;"))
+        self.assertIn("Only 1 of 2 requested rounds produced a ranking.", limits)
+        self.assertEqual(next_step, "Next: check the endpoint and Protocol in Setup, then run current setup again.")
 
     def test_uncalibrated_interpretation_never_claims_confidence(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed([scored_round(label="Uncalibrated ranking")])
-        text = win._detection_interpretation(result)
-        self.assertIn("Found: round 1 ranked Bank-First first; the ranking is uncalibrated, so no probability is available.", text)
-        self.assertIn("Limits: this compares only the models", text)
-        self.assertIn("Only 1 of 2 requested rounds produced a ranking.", text)
-        self.assertIn("Next: treat this as a lead only, not a probability.", text)
-        self.assertNotIn("75%", text)
+        found, limits, next_step = win._detection_reading(result)
+        self.assertEqual(found, "Found: round 1 produced an uncalibrated ranking.")
+        self.assertIn("Limits: this compares only the models", limits)
+        self.assertIn("Only 1 of 2 requested rounds produced a ranking.", limits)
+        self.assertEqual(next_step, "Next: treat this as a lead only, not a probability.")
+        self.assertNotIn("%", " ".join((found, limits, next_step)))
 
     def test_not_scored_interpretation(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed([])
         self.assertEqual(result.evidence_status, "No ranking")
-        text = win._detection_interpretation(result)
-        self.assertTrue(text.startswith("Found: no candidate ranking in 0 of 2 requested rounds."))
-        self.assertIn("Limits: without a ranked round there is no fingerprint evidence for this model.", text)
-        self.assertIn("Next: run current setup again with more rounds.", text)
+        found, limits, next_step = win._detection_reading(result)
+        self.assertEqual(found, "Found: no candidate ranking in 0 of 2 requested rounds.")
+        self.assertEqual(limits, "Limits: without a ranked round there is no fingerprint evidence for this model.")
+        self.assertEqual(
+            next_step,
+            "Next: check the endpoint and Protocol, confirm the model returns usable replies, "
+            "then run current setup again. More rounds add another attempt at usable evidence; "
+            "they do not confirm identity or combine into a stronger result.",
+        )
+        self.assertNotIn("with more rounds", next_step)
 
     def test_later_unscored_round_is_reported_without_losing_retained_evidence(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed([scored_round(1), no_score_round(2)])
         self.assertEqual(result.evidence_status, "Complete ranking")
         self.assertEqual(result.calibrated_probability, 0.75)
-        text = win._detection_interpretation(result)
-        self.assertIn("Found: round 1 ranked Bank-First first at 75% within the fingerprint library.", text)
-        self.assertIn("Limits: this compares only the models", text)
-        self.assertIn("Only 1 of 2 requested rounds produced a ranking.", text)
-        self.assertIn("Next: treat this as a lead, not proof of identity.", text)
+        found, limits, next_step = win._detection_reading(result)
+        self.assertEqual(found, "Found: round 1 produced a complete ranking.")
+        self.assertIn("Limits: this compares only the models", limits)
+        self.assertIn("Only 1 of 2 requested rounds produced a ranking.", limits)
+        self.assertEqual(next_step, "Next: treat this as a lead, not proof of identity.")
 
     def test_cancelled_and_failed_evidence_is_appended(self) -> None:
         win = self.ready_window(mode="fingerprints")
         cancelled = parsed(cancelled=True)
-        text = win._detection_interpretation(cancelled)
-        self.assertIn("Found: round 1 ranked", text)
-        self.assertIn("Limits:", text)
-        self.assertIn("Next: detection was stopped and completed rounds are kept; run current setup again to finish the remaining rounds.", text)
-        self.assertNotIn("75%", win._detection_interpretation(parsed([], cancelled=True)))
+        found, limits, next_step = win._detection_reading(cancelled)
+        self.assertEqual(found, "Found: round 1 produced a complete ranking.")
+        self.assertTrue(limits.startswith("Limits:"))
+        cancelled_next = ("Next: detection was stopped and completed rounds are kept; run current setup "
+                          "again to finish the remaining rounds.")
+        self.assertEqual(next_step, cancelled_next)
+        win._capture_snapshot(
+            "fingerprints", "https://first.test/v1", ["model-a"], (("Protocol", "Responses"),)
+        )
+        for rounds in ([], [scored_round(), no_score_round(2, "HTTP 401: denied")],
+                       [no_score_round(1, "HTTP 404: missing path")],
+                       [no_score_round(1, "connection reset")]):
+            with self.subTest(rounds=rounds):
+                found, limits, next_step = win._detection_reading(parsed(rounds, cancelled=True))
+                self.assertEqual(next_step, cancelled_next)
+                self.assertNotIn("%", " ".join((found, limits, next_step)))
 
         failed = parsed([no_score_round(1, "connection reset")])
-        failed_text = win._detection_interpretation(failed)
+        found, limits, next_step = win._detection_reading(failed)
+        failed_text = " ".join((found, limits, next_step))
         self.assertEqual(failed.evidence_status, "No ranking")
-        self.assertIn("Found: no candidate ranking in 0 of 2 requested rounds.", failed_text)
-        self.assertIn("Limits: without a ranked round", failed_text)
-        self.assertIn("Next: some detection work failed; review the errors below, then run current setup again.", failed_text)
+        self.assertEqual(found, "Found: no candidate ranking in 0 of 2 requested rounds.")
+        self.assertEqual(limits, "Limits: without a ranked round there is no fingerprint evidence for this model.")
+        self.assertEqual(
+            next_step,
+            "Next: some detection work failed and the cause was not reported. Review the "
+            "errors below; if they name a cause, fix it before running current setup again.",
+        )
         self.assertEqual(failed_text.lower().count("review the errors below"), 1)
         self.assertNotIn("calibrated probability", failed_text)
 
@@ -2150,30 +2263,33 @@ class InterpretationTests(UITestCase):
         self.assertIn("raw probability 75.0%", calibrated)
         self.assertIn("raw probability 25.0%", calibrated)
         self.assertIn("75%", win._fp_finding_probability.get_text())
-        self.assertNotIn("score 0.100", win._fp_interpretation.get_text())
+        self.assertNotIn("score 0.100", " ".join((win._fp_found.get_text(), win._fp_limits.get_text(), win._fp_next.get_text())))
 
         uncalibrated = self.render_detection(
             win, parsed([scored_round(label="Uncalibrated ranking")])
         )
         self.assertIn("score 0.100", uncalibrated)
         self.assertIn("raw probability 75.0%", uncalibrated)
-        self.assertNotIn("%", win._fp_interpretation.get_text())
+        self.assertNotIn("%", " ".join((win._fp_found.get_text(), win._fp_limits.get_text(), win._fp_next.get_text())))
 
         round_ = scored_round(label="Partial sample ranking")
         round_["analysis"]["used_outputs"] = 1
         partial = self.render_detection(win, parsed([round_]))
         self.assertIn("score 0.100", partial)
         self.assertIn("raw probability 75.0%", partial)
-        self.assertNotIn("%", win._fp_interpretation.get_text())
+        self.assertNotIn("%", " ".join((win._fp_found.get_text(), win._fp_limits.get_text(), win._fp_next.get_text())))
 
     def test_detection_interpretation_is_shown_once_above_raw_detail(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed()
         detail = self.render_detection(win, result)
-        interpretation = win._detection_interpretation(result)
-        self.assertEqual(win._fp_interpretation.get_text(), interpretation)
+        found, limits, next_step = win._detection_reading(result)
+        self.assertEqual(win._fp_found.get_text(), found)
+        self.assertEqual(win._fp_limits.get_text(), limits)
+        self.assertEqual(win._fp_next.get_text(), next_step)
         self.assertIn("Bank-First", detail)
-        self.assertNotIn(interpretation, detail)
+        for text in (found, limits, next_step):
+            self.assertNotIn(text, detail)
 
     def test_failures_remain_visible_outside_collapsed_technical_details(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -2189,7 +2305,8 @@ class InterpretationTests(UITestCase):
         self.assertIn("stopped", win._fp_failures.get_text())
         self.assertTrue(win._fp_failures.get_visible())
         self.assertNotIn(win._fp_technical, self.ancestors(win._fp_failures))
-        self.assertNotIn(win._fp_technical, self.ancestors(win._fp_interpretation))
+        for label in (win._fp_found, win._fp_limits, win._fp_next):
+            self.assertNotIn(win._fp_technical, self.ancestors(label))
 
     def test_empty_failure_area_is_hidden(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -2293,9 +2410,17 @@ class InterpretationTests(UITestCase):
         win._detection_results = [parsed()]
         win._rebuild_fingerprints()
         win._on_detection_selected(win._fp_list, win._fp_list.get_row_at_index(0))
-        self.assertTrue(win._fp_interpretation.get_text())
+        labels = (win._fp_found, win._fp_limits, win._fp_next)
+        for label in labels:
+            self.assertTrue(label.get_text())
         win._on_detection_selected(win._fp_list, None)
-        self.assertEqual(win._fp_interpretation.get_text(), "")
+        for label in labels:
+            self.assertEqual(label.get_text(), "")
+        self.render_detection(win, parsed())
+        win._detection_results = []
+        win._rebuild_fingerprints()
+        for label in labels:
+            self.assertEqual(label.get_text(), "")
 
 
 @unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
@@ -3025,7 +3150,8 @@ class LayoutAndAccessibilityTests(UITestCase):
         content = win._fp_content_stack.get_child_by_name("content")
         self.assertIs(content.get_first_child(), win._fp_finding_box)
         self.assertIs(win._fp_finding_box.get_next_sibling(), pane)
-        self.assertNotIn(pane, self.ancestors(win._fp_interpretation))
+        for label in (win._fp_found, win._fp_limits, win._fp_next):
+            self.assertNotIn(pane, self.ancestors(label))
 
 
     def test_reduced_width_panes_share_horizontal_adjustment(self) -> None:
@@ -3129,7 +3255,9 @@ class LayoutAndAccessibilityTests(UITestCase):
                 win._results_setup_button,
                 win._fp_setup_button,
                 win._speed_interpretation,
-                win._fp_interpretation,
+                win._fp_found,
+                win._fp_limits,
+                win._fp_next,
                 win._run_status,
                 win._fp_status,
             ):
@@ -3188,7 +3316,9 @@ class LayoutAndAccessibilityTests(UITestCase):
                 win._run_status,
                 win._fp_status,
                 win._speed_interpretation,
-                win._fp_interpretation,
+                win._fp_found,
+                win._fp_limits,
+                win._fp_next,
                 win._models_placeholder.get_child(),
             ):
                 self.assertFalse(widget.has_css_class("dim-label"))
@@ -3199,12 +3329,16 @@ class LayoutAndAccessibilityTests(UITestCase):
             win = self.ready_window(mode="fingerprints")
         content = win._fp_content_stack.get_child_by_name("content")
         self.assertEqual(
-            self.find_label(content, "Rounds scored").get_tooltip_text(),
-            "Rounds producing a ranking / requested rounds.",
+            self.find_label(content, "Ranked rounds").get_tooltip_text(),
+            "Rounds that produced a ranking / requested rounds. A ranking can be complete, partial, or uncalibrated.",
         )
         self.assertEqual(
             self.find_label(content, "Latest candidate").get_tooltip_text(),
-            "First candidate in the latest scored round.",
+            "First candidate in the latest ranked round. Each round is ranked separately; the table shows the latest round with a ranking, not a combined result.",
+        )
+        self.assertEqual(
+            self.find_label(content, "Evidence").get_tooltip_text(),
+            "Whether the latest ranked round is complete, partial, uncalibrated, or not usable.",
         )
         probability_header = self.find_label(content, "Probability\nwithin library")
         self.assertIsNotNone(probability_header)
@@ -3306,7 +3440,7 @@ class LayoutAndAccessibilityTests(UITestCase):
             self.assertIn(text, speed)
         fingerprint = self.accessible_value(calls, win._fp_list.get_row_at_index(0), Gtk.AccessibleProperty.LABEL)
         for text in ("selected-model", candidate, "Rounds: 1 of 2 produced a ranking",
-                     "Evidence status: Round 1 complete", "Probability within the fingerprint library: 75%"):
+                     "Evidence: Round 1 complete", "Probability within the fingerprint library: 75%"):
             self.assertIn(text, fingerprint)
 
     def test_empty_state_buttons_are_centered_native_actions(self) -> None:
@@ -4287,16 +4421,22 @@ class FingerprintFindingTests(UITestCase):
         self.assertEqual(win._fp_finding_probability.get_text(), "Probability within the fingerprint library: 75%")
         self.assertFalse(win._fp_calibration_expander.get_expanded())
         self.assertTrue(win._fp_finding_box.get_visible())
-        self.assertTrue(win._fp_interpretation.get_focusable())
-        self.assertIn("Found: round 1 ranked Bank-First first", win._fp_interpretation.get_text())
-        self.assertIn("75% within the fingerprint library", win._fp_interpretation.get_text())
+        for label in (win._fp_found, win._fp_limits, win._fp_next):
+            self.assertTrue(label.get_focusable())
+            self.assertTrue(label.get_visible())
+        self.assertEqual(win._fp_found.get_text(), "Found: round 1 produced a complete ranking.")
+        self.assertNotIn("Bank-First", win._fp_found.get_text())
+        self.assertNotIn("75%", win._fp_found.get_text())
         self.assertEqual(win._evidence_label(parsed()), "Round 1 complete")
         complete = parsed([scored_round(1), scored_round(2)])
-        self.assertNotIn("requested rounds produced", win._detection_interpretation(complete))
-        self.assertIs(win._fp_interpretation.get_next_sibling(), win._fp_failures)
+        found, limits, next_step = win._detection_reading(complete)
+        self.assertNotIn("requested rounds produced", limits)
+        self.assertIs(win._fp_found.get_next_sibling(), win._fp_limits)
+        self.assertIs(win._fp_limits.get_next_sibling(), win._fp_next)
+        self.assertIs(win._fp_next.get_next_sibling(), win._fp_failures)
         self.assertIs(win._fp_failures.get_next_sibling(), win._fp_calibration_expander)
         self.assertIs(win._fp_failures.get_parent(), win._fp_finding_box)
-        self.assertNotIn(win._result_panes_by_mode["fingerprints"], self.ancestors(win._fp_interpretation))
+        self.assertNotIn(win._result_panes_by_mode["fingerprints"], self.ancestors(win._fp_next))
         win._on_detection_selected(win._fp_list, None)
         self.assertFalse(win._fp_finding_box.get_visible())
 
@@ -4313,8 +4453,11 @@ class FingerprintFindingTests(UITestCase):
             with self.subTest(status=result.evidence_status):
                 self.render_detection(win, result)
                 self.assertEqual(win._fp_finding_heading.get_text(), "selected-model — " + heading)
-                self.assertEqual(win._fp_finding_probability.get_text(), "Probability within the fingerprint library: Unavailable")
-                self.assertNotIn("%", win._fp_interpretation.get_text())
+                self.assertEqual(
+                    win._fp_finding_probability.get_text(),
+                    "Probability within the fingerprint library: unavailable. It needs three valid samples and a calibrated ranking.",
+                )
+                self.assertNotIn("%", " ".join((win._fp_found.get_text(), win._fp_limits.get_text(), win._fp_next.get_text())))
                 if result.evidence_status == "No identified reply":
                     self.assertNotIn("Bank-First", win._fp_finding_heading.get_text())
 

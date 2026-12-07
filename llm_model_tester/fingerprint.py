@@ -47,6 +47,11 @@ class DetectionRound:
     sample_errors: tuple[tuple[int, str], ...] = ()
 
 
+def _status_prefix(text: str) -> int | None:
+    match = re.match(r"HTTP (\d{3})\b", text)
+    return int(match.group(1)) if match else None
+
+
 @dataclass(frozen=True)
 class ModelDetection:
     model: str
@@ -67,9 +72,27 @@ class ModelDetection:
     @property
     def auth_error(self) -> bool:
         return any(
-            error.startswith(("HTTP 401", "HTTP 403"))
+            _status_prefix(error) in (401, 403)
             for round_ in self.rounds
             for _, error in round_.sample_errors
+        )
+
+    @property
+    def error_texts(self) -> tuple[str, ...]:
+        texts: list[str] = []
+        if self.error:
+            texts.append(self.error)
+        for round_ in self.rounds:
+            if round_.error:
+                texts.append(round_.error)
+            texts.extend(error for _, error in round_.sample_errors)
+        return tuple(texts)
+
+    @property
+    def http_statuses(self) -> frozenset[int]:
+        return frozenset(
+            status for text in self.error_texts
+            if (status := _status_prefix(text)) is not None
         )
 
     @property
