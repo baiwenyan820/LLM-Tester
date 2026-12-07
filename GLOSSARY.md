@@ -23,7 +23,7 @@ A chat model identified by the model ID advertised by the selected endpoint. The
 _Avoid_: Endpoint, profile
 
 **Selected models**:
-The endpoint models checked for the next test, including checked models hidden by the current filter. Start's footer summarizes this scope; its tooltip and accessible description give the full names.
+The endpoint models checked for the next test, including checked models hidden by the current filter.
 _Avoid_: Shown models, fetched models
 
 **Shown models**:

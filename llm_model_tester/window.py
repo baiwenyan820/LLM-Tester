@@ -102,6 +102,11 @@ def _selected_scope_text(models: list[str]) -> str:
     return "Selected: " + ", ".join(models[:2]) + suffix
 
 
+def _scope_count_text(shown: int, selected: int, hidden: int) -> str:
+    text = f"{shown} shown · {selected} selected"
+    return text + (f" · {hidden} hidden by filter" if hidden else "")
+
+
 def _full_scope_text(models: list[str]) -> str:
     return "Selected: " + ", ".join(models) if models else "No models selected."
 
@@ -155,6 +160,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self._queue_generation = 0
         self._replacement_pending = False
         self._replacement_dialog: Gtk.Window | None = None
+        self._close_review_dialog: Gtk.Window | None = None
+        self._close_accepted = False
         self._updating_profiles = False
         self._loading_profile_fields = False
         self._current_profile_index = -1
@@ -208,9 +215,14 @@ class MainWindow(Gtk.ApplicationWindow):
         self._result_contents: dict[str, Gtk.Box] = {}
         self._speed_runs = 0
         self._copy_feedback: dict[str, Gtk.Label] = {}
+        self._session_notes: dict[str, Gtk.Label] = {}
         self._copy_feedback_sources: dict[str, int] = {}
         self._install_result_actions()
         self._build_ui()
+        # Tab can probe the collapsed Advanced grid's unrooted spin buttons.
+        self._advanced_visibility_binding = self._advanced.bind_property(
+            "expanded", self._advanced.get_child(), "visible", GObject.BindingFlags.SYNC_CREATE
+        )
 
         self._install_focus_commits()
         self._install_selection_contrast()
@@ -342,13 +354,11 @@ class MainWindow(Gtk.ApplicationWindow):
         self._new_button.connect("clicked", self._on_new)
         self._delete_button = Gtk.Button(label="Delete")
         self._delete_button.connect("clicked", self._on_delete)
-        type_row.append(profile_label)
-        type_row.append(self._profile_dropdown)
-        type_row.append(self._new_button)
-        type_row.append(self._delete_button)
         page.append(type_row)
         self._mode_hint = self._caption("")
         page.append(self._mode_hint)
+        self._next_step = self._caption("")
+        page.append(self._next_step)
         self._profile_caption = self._caption("")
         self._refresh_profile_caption()
 
@@ -362,14 +372,21 @@ class MainWindow(Gtk.ApplicationWindow):
         connection_header.append(self._connection_summary)
         connection_grid = Gtk.Grid(column_spacing=12, row_spacing=6)
         connection_grid.set_hexpand(True)
+        advanced_grid = Gtk.Grid(column_spacing=12, row_spacing=6)
+        advanced_grid.attach(profile_label, 0, 0, 1, 1)
+        advanced_grid.attach(self._profile_dropdown, 1, 0, 1, 1)
+        profile_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        profile_actions.append(self._new_button)
+        profile_actions.append(self._delete_button)
+        advanced_grid.attach(profile_actions, 1, 1, 1, 1)
 
         name_label = Gtk.Label(label="Name", xalign=0)
         self._name_entry = Gtk.Entry()
         self._name_entry.set_hexpand(True)
         name_label.set_mnemonic_widget(self._name_entry)
         name_label.set_text_with_mnemonic("_Name")
-        connection_grid.attach(name_label, 0, 0, 1, 1)
-        connection_grid.attach(self._name_entry, 1, 0, 1, 1)
+        advanced_grid.attach(name_label, 0, 2, 1, 1)
+        advanced_grid.attach(self._name_entry, 1, 2, 1, 1)
 
         base_label = Gtk.Label(label="Base URL", xalign=0)
         self._base_entry = Gtk.Entry()
@@ -377,11 +394,11 @@ class MainWindow(Gtk.ApplicationWindow):
         self._base_entry.set_placeholder_text("https://api.example.com/v1")
         base_label.set_mnemonic_widget(self._base_entry)
         base_label.set_text_with_mnemonic("_Base URL")
-        connection_grid.attach(base_label, 0, 1, 1, 1)
-        connection_grid.attach(self._base_entry, 1, 1, 1, 1)
+        connection_grid.attach(base_label, 0, 0, 1, 1)
+        connection_grid.attach(self._base_entry, 1, 0, 1, 1)
 
         self._base_url_hint = self._caption("Enter the API root, usually ending in /v1.")
-        connection_grid.attach(self._base_url_hint, 1, 2, 1, 1)
+        connection_grid.attach(self._base_url_hint, 1, 1, 1, 1)
 
         protocol_label = Gtk.Label(label="Protocol", xalign=0)
         self._protocol_dropdown = Gtk.DropDown(
@@ -391,13 +408,13 @@ class MainWindow(Gtk.ApplicationWindow):
         self._protocol_dropdown.set_hexpand(True)
         protocol_label.set_mnemonic_widget(self._protocol_dropdown)
         protocol_label.set_text_with_mnemonic("Proto_col")
-        connection_grid.attach(protocol_label, 0, 3, 1, 1)
-        connection_grid.attach(self._protocol_dropdown, 1, 3, 1, 1)
+        advanced_grid.attach(protocol_label, 0, 3, 1, 1)
+        advanced_grid.attach(self._protocol_dropdown, 1, 3, 1, 1)
 
         self._protocol_help = self._caption(
             "Most endpoints use Chat Completions; choose Responses only when the endpoint requires it."
         )
-        connection_grid.attach(self._protocol_help, 1, 4, 1, 1)
+        advanced_grid.attach(self._protocol_help, 1, 4, 1, 1)
 
         key_label = Gtk.Label(label="API key", xalign=0)
         self._key_entry = Gtk.PasswordEntry()
@@ -407,8 +424,8 @@ class MainWindow(Gtk.ApplicationWindow):
         )
         key_label.set_mnemonic_widget(self._key_entry)
         key_label.set_text_with_mnemonic("API _key")
-        connection_grid.attach(key_label, 0, 5, 1, 1)
-        connection_grid.attach(self._key_entry, 1, 5, 1, 1)
+        connection_grid.attach(key_label, 0, 2, 1, 1)
+        connection_grid.attach(self._key_entry, 1, 2, 1, 1)
 
         key_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._key_status = Gtk.Label(xalign=0)
@@ -418,7 +435,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._forget_button.connect("clicked", self._on_forget_key)
         key_row.append(self._key_status)
         key_row.append(self._forget_button)
-        connection_grid.attach(key_row, 1, 6, 1, 1)
+        connection_grid.attach(key_row, 1, 3, 1, 1)
 
         self._connection_status = Gtk.Label(xalign=0)
         self._connection_status.set_wrap(True)
@@ -428,6 +445,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self._connection_expander.update_property([Gtk.AccessibleProperty.LABEL], ["Connection"])
         connection_form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         connection_form.append(connection_grid)
+        self._advanced_connection = Gtk.Expander(label="Advanced connection settings")
+        self._advanced_connection.set_expanded(False)
+        self._advanced_connection.set_child(advanced_grid)
+        connection_form.append(self._advanced_connection)
         connection_form.append(self._profile_caption)
         self._connection_expander.set_child(connection_form)
         self._connection_expander.connect("notify::expanded", self._on_connection_expanded)
@@ -490,11 +511,24 @@ class MainWindow(Gtk.ApplicationWindow):
             button.set_tooltip_text("Applies only to models matching the current filter.")
         self._models_count = Gtk.Label(xalign=1)
         self._models_count.set_hexpand(True)
-        self._models_count.add_css_class("dim-label")
         models_actions.append(self._select_all_button)
         models_actions.append(self._clear_models_button)
         models_actions.append(self._models_count)
         models_section.append(models_actions)
+        self._selected_expander = Gtk.Expander(label="Review selected models")
+        self._selected_expander.set_expanded(False)
+        self._selected_expander.set_visible(False)
+        self._selected_expander.update_property([Gtk.AccessibleProperty.LABEL], ["Review selected models"])
+        self._selected_list = Gtk.Label(xalign=0, selectable=True)
+        self._selected_list.set_wrap(True)
+        self._selected_list.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        for side, margin in (("top", 8), ("bottom", 8), ("start", 12), ("end", 12)):
+            getattr(self._selected_list, f"set_margin_{side}")(margin)
+        self._selected_list.set_visible(False)
+        self._selected_expander.connect("notify::expanded", lambda expander, *_:
+            self._selected_list.set_visible(expander.get_expanded()))
+        self._selected_expander.set_child(self._selected_list)
+        models_section.append(self._selected_expander)
         self._models_section = models_section
 
         test_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -608,7 +642,19 @@ class MainWindow(Gtk.ApplicationWindow):
         for side in ("top", "bottom", "start", "end"):
             getattr(action_section, f"set_margin_{side}")(10)
         outer.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-        outer.append(action_section)
+        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self._setup_more_hint = self._caption("More settings below; scroll to see them.")
+        self._setup_more_hint.set_visible(False)
+        self._setup_more_hint.set_margin_start(10)
+        self._setup_more_hint.set_margin_end(10)
+        self._setup_more_hint.set_margin_top(6)
+        footer.append(self._setup_more_hint)
+        footer.append(action_section)
+        outer.append(footer)
+        adjustment = scroller.get_vadjustment()
+        # Visibility changes during allocation can leave the fixed footer clipped.
+        adjustment.connect("changed", lambda *_: GLib.idle_add(self._sync_setup_overflow))
+        adjustment.connect("value-changed", lambda *_: GLib.idle_add(self._sync_setup_overflow))
         self._test_type.connect("notify::selected", self._on_test_type_selected)
         self._test_type.connect("notify::selected", lambda *_: self._schedule_config_save())
         self._usage_check.connect("toggled", lambda *_: self._schedule_config_save())
@@ -627,6 +673,13 @@ class MainWindow(Gtk.ApplicationWindow):
         )
 
         self._stack.add_titled(outer, "setup", "Setup")
+
+    def _sync_setup_overflow(self, *_args: Any) -> None:
+        adjustment = self._setup_scroller.get_vadjustment()
+        upper, page = adjustment.get_upper(), adjustment.get_page_size()
+        self._setup_more_hint.set_visible(
+            upper > page + 1 and adjustment.get_value() + page < upper - 1
+        )
 
     def _discovery_scope(self) -> tuple[str, str, str]:
         profile = self._current_profile
@@ -664,14 +717,12 @@ class MainWindow(Gtk.ApplicationWindow):
         page.append(self._progress_count)
         page.append(self._progress)
         page.append(self._run_status)
-        self._result_context(page, "latency")
         self._results_content_stack, self._results_setup_button, self._results_waiting = self._result_empty_state(
             page, "latency", "No speed results yet",
             "Repeat one prompt to compare how quickly models start and finish responding. "
             "This measures responsiveness, not answer quality.", "Set up speed comparison"
         )
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        content.append(self._caption("Client-observed values; — means unavailable. Network and proxy buffering included."))
         self._result_contents["latency"] = content
         self._results_content_stack.add_named(content, "content")
         timings = Gtk.Expander(label="What the timings mean")
@@ -683,7 +734,6 @@ class MainWindow(Gtk.ApplicationWindow):
             "the delay below which 95% of gaps between text events fall, not individual token "
             "timing. Model summaries use the median of successful runs' measurements."
         ))
-        content.append(timings)
 
         header_grid = Gtk.Grid(column_spacing=8)
         header_grid.set_margin_start(6)
@@ -719,8 +769,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self._speed_finding_heading.set_wrap(True)
         self._speed_finding_heading.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self._speed_finding_heading.set_selectable(True)
-        reading.append(self._speed_finding_heading)
-        reading.append(self._speed_interpretation)
+        content.prepend(self._speed_interpretation)
+        content.prepend(self._speed_finding_heading)
+        content.append(self._caption("Client-observed values; — means unavailable. Network and proxy buffering included."))
+        content.append(timings)
         reading.append(self._detail_label)
         self._speed_technical = Gtk.Expander(label="Technical details")
         self._speed_technical.set_child(self._speed_technical_label)
@@ -732,9 +784,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self._speed_reading_scroll.set_has_frame(False)
         self._speed_reading_scroll.set_child(reading)
 
-        self._result_panes("latency", content, header_grid, results_scroll, self._speed_reading_scroll, None)
+        self._result_panes("latency", content, header_grid, results_scroll, self._speed_reading_scroll)
+        self._result_context(page, "latency")
         self._results_content_stack.set_visible_child_name("empty")
-        self._stack.add_titled(page, "results", "Speed")
+        self._stack.add_titled(page, "results", "Speed comparison")
 
     def _on_test_type_selected(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
         mode = self._test_type_value()
@@ -793,9 +846,7 @@ class MainWindow(Gtk.ApplicationWindow):
             "they do not verify the endpoint's identity. A probability needs three valid samples and "
             "a calibrated ranking. Calibration converts a candidate's score into a probability among "
             "the models in that library, not among all possible models."))
-        self._fp_finding_box.append(self._fp_calibration_expander)
         self._fp_finding_box.set_visible(False)
-        self._result_context(page, "fingerprints")
         self._fp_content_stack, self._fp_setup_button, self._fp_waiting = self._result_empty_state(
             page, "fingerprints", "No fingerprint results yet",
             "Compare number sequences with a fixed fingerprint library to investigate which model "
@@ -803,6 +854,7 @@ class MainWindow(Gtk.ApplicationWindow):
             "Set up fingerprint detection"
         )
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        content.append(self._fp_finding_box)
         self._result_contents["fingerprints"] = content
         self._fp_content_stack.add_named(content, "content")
         header = Gtk.Grid(column_spacing=8)
@@ -845,20 +897,19 @@ class MainWindow(Gtk.ApplicationWindow):
         detail_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         detail_scroll.set_min_content_height(64)
         detail_scroll.set_has_frame(False)
-        evidence = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        evidence.append(self._fp_finding_box)
         self._fp_failures = self._caption("")
         self._fp_failures.set_focusable(True)
         self._fp_failures.set_visible(False)
-        evidence.append(self._fp_failures)
+        self._fp_finding_box.append(self._fp_failures)
+        self._fp_finding_box.append(self._fp_calibration_expander)
         self._fp_technical = Gtk.Expander(label="Technical details")
         self._fp_technical.set_child(detail)
         self._fp_technical.connect("notify::expanded", lambda *_: self._fit_result_panes("fingerprints"))
-        evidence.append(self._fp_technical)
-        detail_scroll.set_child(evidence)
-        self._result_panes("fingerprints", content, header, results_scroll, detail_scroll, None)
+        detail_scroll.set_child(self._fp_technical)
+        self._result_panes("fingerprints", content, header, results_scroll, detail_scroll)
+        self._result_context(page, "fingerprints")
         self._fp_content_stack.set_visible_child_name("empty")
-        self._stack.add_titled(page, "fingerprints", "Fingerprint")
+        self._stack.add_titled(page, "fingerprints", "Fingerprint detection")
 
     def _result_empty_state(
         self, page: Gtk.Box, mode: str, title: str, body: str, action: str
@@ -1032,10 +1083,7 @@ class MainWindow(Gtk.ApplicationWindow):
         target = self._result_contents[mode] if has_results else self._waiting_boxes[mode]
         if disclosure.get_parent() is not target:
             disclosure.get_parent().remove(disclosure)
-            if has_results:
-                target.prepend(disclosure)
-            else:
-                target.append(disclosure)
+            target.append(disclosure)
         has_queue = bool(self._waiting_rows[mode])
         disclosure.set_visible(has_queue)
         heading, explanation = self._waiting_copy[mode]
@@ -1049,7 +1097,8 @@ class MainWindow(Gtk.ApplicationWindow):
         else:
             explanation.set_text("Open Queue history to review each model, or return to Setup to try again.")
         stack.set_visible_child_name("content" if has_results else "waiting" if active or has_queue else "empty")
-        title = {"latency": "Speed", "fingerprints": "Fingerprint"}[mode]
+        self._session_notes[mode].set_visible(has_results)
+        title = dict(TEST_OPTIONS)[mode]
         self._stack.get_page(stack.get_parent()).set_title(title)
 
     def _result_context(self, page: Gtk.Box, mode: str) -> None:
@@ -1069,6 +1118,10 @@ class MainWindow(Gtk.ApplicationWindow):
         page.append(summary)
         page.append(disclosure)
         self._provenance[mode] = (summary, disclosure, settings)
+        note = self._caption("Results last only in this window. Copy the report before closing; it leaves out prompts, generated text, metadata, and keys.")
+        note.set_visible(False)
+        self._session_notes[mode] = note
+        page.append(note)
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         buttons = []
         tooltips = {
@@ -1080,26 +1133,21 @@ class MainWindow(Gtk.ApplicationWindow):
             button = Gtk.Button(label=label)
             button.connect("clicked", lambda _, action=action: self._result_action(mode, action))
             button.set_tooltip_text(tooltips[action])
-            if action == "run":
-                button.add_css_class("destructive-action")
-            elif action == "setup":
-                button.add_css_class("suggested-action")
-            actions.append(button)
             buttons.append(button)
-        page.append(actions)
-        secondary = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         copy = Gtk.Button(label="Copy results")
         copy.set_tooltip_text("Copy original settings and evidence; excludes prompts, generated text, metadata, and credentials."
                               f" ({self._shortcut_label('copy-results', 'Ctrl+Shift+C')})")
         copy.connect("clicked", lambda *_: self._copy_result_report(mode))
-        secondary.append(copy)
-        buttons.append(copy)
+        actions.append(copy)
         feedback = self._caption("")
         feedback.set_visible(False)
-        secondary.append(feedback)
-        page.append(secondary)
+        feedback.set_hexpand(True)
+        actions.append(feedback)
+        for button in (buttons[1], buttons[2], buttons[0]):
+            actions.append(button)
+        page.append(actions)
         self._copy_feedback[mode] = feedback
-        self._result_actions[mode] = tuple(buttons)
+        self._result_actions[mode] = (*buttons, copy)
 
     def _capture_snapshot(self, mode: str, endpoint: str, models: list[str], settings: tuple[tuple[str, str | int | float | bool], ...]) -> None:
         profile = self._current_profile
@@ -1276,7 +1324,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._result_action(mode, action)
 
     def _result_action(self, mode: str, action: str) -> None:
-        if self._queue_active or self._replacement_pending:
+        if self._queue_active or self._replacement_pending or self._close_review_dialog is not None:
             return
         self._setup_workflow(mode)
         if action == "run":
@@ -1419,7 +1467,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _result_panes(
         self, mode: str, content: Gtk.Box, header: Gtk.Grid, results_scroll: Gtk.ScrolledWindow,
-        detail: Gtk.Widget, interpretation: Gtk.Widget | None
+        detail: Gtk.Widget
     ) -> None:
         adjustment = Gtk.Adjustment()
         header_scroll = Gtk.ScrolledWindow(hadjustment=adjustment)
@@ -1431,9 +1479,6 @@ class MainWindow(Gtk.ApplicationWindow):
         upper.append(header_scroll)
         upper.append(results_scroll)
         lower = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        if interpretation is not None:
-            interpretation.set_focusable(True)
-            lower.append(interpretation)
         lower.append(detail)
         paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
         paned.header_widget = header
@@ -1604,49 +1649,49 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _detection_interpretation(self, result: ModelDetection) -> str:
         latest = result.latest_scored_round
-        status = self._evidence_label(result)
+        status = result.evidence_status
         if latest is None:
-            message = f"Evidence status: {status}. No round produced a candidate ranking."
+            found = f"Found: no candidate ranking in {result.scored_rounds} of {_count_text(result.requested_rounds, 'requested round')}."
+            limits = "Limits: without a ranked round there is no fingerprint evidence for this model."
         else:
-            if result.calibrated_probability is not None:
-                message = f"Evidence status: {status}. This compares only models represented in that library, not all possible models."
+            found = f"Found: round {latest.index} ranked {latest.candidates[0].display_name} first"
+            probability = result.calibrated_probability
+            if probability is not None:
+                found += f" at {probability:.0%} within the fingerprint library."
             elif status == "Partial ranking":
-                message = (
-                    f"Only {latest.used_outputs} of {latest.sample_count} "
-                    f"samples {'was' if latest.used_outputs == 1 else 'were'} valid in that round. Evidence status: {status}. "
-                    "A probability is unavailable because the evidence is incomplete. "
-                    "Review sample errors before deciding whether to run current setup."
-                )
+                found += "; the ranking is partial, so no probability is available."
+            elif status == "Uncalibrated ranking":
+                found += "; the ranking is uncalibrated, so no probability is available."
             elif status == "No identified reply":
-                message = (
-                    f"Evidence status: {status}. The detector flagged the latest scored replies as not looking like normal "
-                    "language-model replies. Do not treat its candidate ranking as identity evidence."
-                )
+                found += "; the replies did not look like normal language-model output."
             else:
-                message = (
-                    f"Evidence status: {status}. A probability is unavailable. "
-                    "Treat this as a lead relative to the fingerprint library; it is not a complete probability ranking."
-                )
-            if result.scored_rounds < result.requested_rounds:
-                message += (f" {result.scored_rounds} of {_count_text(result.requested_rounds, 'requested round')} "
-                            f"produced a ranking; this evidence comes from round {latest.index}.")
-        message += " Candidate within the fingerprint library, not a verified model identity."
-        if result.cancelled:
-            message += " Detection was stopped; completed evidence is retained."
+                found += "."
+            limits = ("Limits: that ranking is not identity evidence; it compares only the models in the fingerprint library and does not verify the endpoint's identity."
+                      if status == "No identified reply" else
+                      "Limits: this compares only the models in the fingerprint library and does not verify the endpoint's identity.")
+        if result.scored_rounds < result.requested_rounds:
+            limits += f" Only {result.scored_rounds} of {_count_text(result.requested_rounds, 'requested round')} produced a ranking."
         errors = [error for error in (result.error,) if error]
         for round_ in result.rounds:
             if round_.error:
                 errors.append(round_.error)
             errors.extend(error for _, error in round_.sample_errors)
-        if errors:
-            message += (
-                " Some detection work failed. Check the connection, key and timeout, then review "
-                "the errors below before retrying."
-            )
-        hint = self._responses_retry_hint("fingerprints", errors=errors)
-        if hint:
-            message += hint
-        return message
+        if result.cancelled:
+            next_step = "Next: detection was stopped and completed rounds are kept; run current setup again to finish the remaining rounds."
+        elif errors:
+            next_step = "Next: some detection work failed; review the errors below, then run current setup again."
+            next_step += self._responses_retry_hint("fingerprints", errors=errors)
+        elif status == "Partial ranking":
+            next_step = f"Next: only {latest.used_outputs} of {latest.sample_count} samples in that round were valid; review the sample errors, then run current setup again."
+        elif status == "No identified reply":
+            next_step = "Next: check the endpoint and Protocol in Setup, then run current setup again."
+        elif status == "Uncalibrated ranking":
+            next_step = "Next: treat this as a lead only, not a probability."
+        elif latest is None:
+            next_step = "Next: run current setup again with more rounds."
+        else:
+            next_step = "Next: treat this as a lead, not proof of identity."
+        return " ".join((found, limits, next_step))
 
     def _set_detection_status(self) -> None:
         if self._detection_started is None:
@@ -1702,7 +1747,7 @@ class MainWindow(Gtk.ApplicationWindow):
             elif progress.reason == "stopped":
                 message = "Stopped. Completed evidence is retained below."
             elif progress.reason == "error":
-                message = f"Detection failed: {progress.message}. Check the connection, key and timeout; completed evidence is retained below."
+                message = f"Detection failed: {progress.message}. Completed evidence is kept below. Review the selected model's errors, then run current setup again."
             else:
                 message = f"Finished: {_count_text(progress.completed, 'model')}."
             self._fp_status.set_text(message)
@@ -1939,6 +1984,9 @@ class MainWindow(Gtk.ApplicationWindow):
     def _refresh_connection_summary(self) -> None:
         key = self._effective_key()
         parts = [_safe_endpoint(self._base_entry.get_text()), self._protocol_label()]
+        profile = self._current_profile
+        if profile is not None and len(self._profiles) > 1:
+            parts.insert(0, profile.name)
         if not self._connection_expander.get_expanded():
             parts.append(self._key_status.get_text())
         text = " · ".join(parts)
@@ -2275,9 +2323,19 @@ class MainWindow(Gtk.ApplicationWindow):
     def _update_model_count(self) -> None:
         if not self._models_fetched:
             self._models_count.set_text("")
+            self._selected_expander.set_expanded(False)
+            self._selected_expander.set_visible(False)
+            self._selected_list.set_text("")
             return
-        shown = sum(row.get_visible() for row in self._model_rows)
-        self._models_count.set_text(f"{shown} shown")
+        visible = {row.model_name for row in self._model_rows if row.get_visible()}
+        checked = self._checked_models()
+        hidden = sum(1 for model in checked if model not in visible)
+        self._models_count.set_text(_scope_count_text(len(visible), len(checked), hidden))
+        if not checked:
+            self._selected_expander.set_expanded(False)
+        self._selected_expander.set_visible(bool(checked))
+        self._selected_expander.set_label(f"Review selected models ({len(checked)})")
+        self._selected_list.set_text("\n".join(checked))
 
     def _visible_checkboxes(self) -> list[Gtk.CheckButton]:
         return [
@@ -2313,11 +2371,11 @@ class MainWindow(Gtk.ApplicationWindow):
         error = validate_base_url(self._base_entry.get_text())
         if error:
             return error
+        if self._test_type_value() == "fingerprints" and not self._effective_key():
+            return "Enter an API key for fingerprint detection."
         if not self._checked_models():
             return "Select at least one model in Models." if self._model_rows else "Fetch models, then select at least one."
         if self._test_type_value() == "fingerprints":
-            if not self._effective_key():
-                return "Enter an API key for fingerprint detection."
             return detector_problem()
         buffer = self._prompt_view.get_buffer()
         if not buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True).strip():
@@ -2329,7 +2387,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if validate_base_url(self._base_entry.get_text()):
             target = self._base_entry
             self._set_connection_status(requirement or "")
-        elif self._test_type_value() == "fingerprints" and not self._effective_key() and self._checked_models():
+        elif self._test_type_value() == "fingerprints" and not self._effective_key():
             target = self._key_entry
         elif not self._checked_models():
             self._models_status.set_text(requirement or "")
@@ -2342,6 +2400,19 @@ class MainWindow(Gtk.ApplicationWindow):
         if target in (self._base_entry, self._key_entry):
             self._expand_connection()
         target.grab_focus()
+
+    def _next_step_text(self) -> str:
+        if not self._keys_loaded or self._queue_active or self._fetching:
+            return ""
+        if validate_base_url(self._base_entry.get_text().strip()):
+            return "1 of 4 · Enter the endpoint address and API key you were given."
+        if self._test_type_value() == "fingerprints" and not self._effective_key():
+            return "1 of 4 · Enter the API key you were given for fingerprint detection."
+        if not self._models_fetched:
+            return "2 of 4 · Choose Fetch models to load this endpoint's models."
+        if not self._checked_models():
+            return "3 of 4 · Select at least one model."
+        return f"4 of 4 · Check the test settings, then choose {self._start_button.get_label()}."
 
     def _current_test_settings(self, mode: str) -> tuple[tuple[str, str | int | float | bool], ...]:
         protocol = self._protocol_value()
@@ -2708,6 +2779,20 @@ class MainWindow(Gtk.ApplicationWindow):
         self._selected_model = row.model_name
         self._render_detail(row.model_name)
 
+    def _speed_recovery(self, records: list[RunRecord]) -> str:
+        statuses = {record.result.http_status for record in records if record.result.http_status is not None}
+        if statuses & {401, 403}:
+            return "Next: the endpoint rejected the API key or its permissions (401 or 403). Check the key and access in Setup, then run current setup again."
+        if 429 in statuses:
+            return "Next: the endpoint is rate limiting (429). Wait, then run current setup again."
+        if any(status >= 500 for status in statuses):
+            return "Next: the endpoint reported a server error. Retry later; if it keeps failing, check the endpoint."
+        if 404 in statuses:
+            return "Next: the endpoint did not find the request path (404). Check the Base URL and Protocol in Setup."
+        if 400 in statuses:
+            return "Next: the endpoint rejected the request (400). Review Protocol and the test settings, then try again."
+        return "Next: the request failed before a response arrived. Check the endpoint address and connection; review the errors below, then try again."
+
     def _render_detail(self, model: str) -> None:
         row = self._result_rows.get(model)
         summary = row.summary if row is not None else None
@@ -2721,7 +2806,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 interpretation = f"No runs have finished yet. {planned} planned runs remain."
             elif not summary.ok:
                 interpretation = (f"None of {_count_text(summary.attempted, 'attempted run')} succeeded out of {planned} planned runs. "
-                                  "Review the errors below before comparing timings.")
+                                  + self._speed_recovery(records))
             else:
                 interpretation = (
                     f"{summary.ok} successful of {summary.attempted} attempted and {planned} planned runs. "
@@ -2898,8 +2983,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._queue_active = False
         self._finish_waiting_queue("latency", "error")
         self._update_controls()
-        message = (f"Speed comparison failed: {message}. Check the connection and try again; "
-                   "any completed results are kept below.")
+        message = f"Speed comparison failed: {message}. Completed results are kept below; try again when the connection is stable."
         self._run_status.set_text(message)
         self._progress.set_visible(False)
         self._rebuild_results()
@@ -2940,11 +3024,28 @@ class MainWindow(Gtk.ApplicationWindow):
         return GLib.SOURCE_CONTINUE
 
     def _on_close_request(self, _window: Gtk.Window) -> bool:
+        if self._close_accepted:
+            blocked = self._finish_close()
+            if blocked:
+                self._close_accepted = False
+            return blocked
+        if self._close_review_dialog is not None:
+            self._close_review_dialog.present()
+            return True
+        self._cancel_replacement_for_close()
+        if self._queue_active or any(self._has_results(mode) for mode, _ in TEST_OPTIONS):
+            self._open_close_review()
+            return True
+        return self._finish_close()
+
+    def _cancel_replacement_for_close(self) -> None:
         self._replacement_pending = False
         if self._replacement_dialog is not None:
             dialog = self._replacement_dialog
             self._replacement_dialog = None
             dialog.destroy()
+
+    def _finish_close(self) -> bool:
         if not self._commit_current_profile():
             self._update_controls()
             return True
@@ -2960,8 +3061,79 @@ class MainWindow(Gtk.ApplicationWindow):
             self._fingerprint_session.stop()
         return False
 
+    def _open_close_review(self) -> None:
+        modes = [mode for mode, _ in TEST_OPTIONS if self._has_results(mode)]
+        active = self._queue_active
+        dialog = Gtk.Window(title="Close LLM Model Tester?")
+        dialog.add_css_class(self._window_css_class)
+        dialog.set_transient_for(self)
+        dialog.set_modal(True)
+        dialog.set_destroy_with_parent(True)
+        dialog.set_default_size(520, 320)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(outer, f"set_margin_{side}")(12)
+        heading = ("Stop the running test and discard these results?" if modes and active else
+                   "Stop the running test and close?" if active else "Close and discard these results?")
+        dialog.heading = self._section_label(heading)
+        dialog.heading.set_wrap(True)
+        outer.append(dialog.heading)
+        paragraphs = ["Your profiles and settings are saved."]
+        if modes:
+            paragraphs.append("Results last only in this window and cannot be recovered after closing.")
+        if active:
+            paragraphs.extend(("A test is still running; closing stops it.",
+                               "Copying is unavailable while a test runs. Choose Keep open, stop the test, then copy the report."))
+        elif modes:
+            paragraphs.append("Copy a report first if you need to keep the evidence; it leaves out prompts, generated text, metadata, and keys.")
+        dialog.warning = self._caption(" ".join(paragraphs))
+        outer.append(dialog.warning)
+        dialog.feedback = self._caption("")
+        dialog.copy_buttons = {}
+        def copy_report(_button: Gtk.Button, mode: str) -> None:
+            self._copy_result_report(mode)
+            dialog.feedback.set_text(self._copy_feedback[mode].get_text())
+        for mode in modes:
+            button = Gtk.Button(label="Copy fingerprint report" if mode == "fingerprints" else "Copy speed report")
+            button.set_sensitive(not active)
+            button.connect("clicked", copy_report, mode)
+            dialog.copy_buttons[mode] = button
+            outer.append(button)
+        outer.append(dialog.feedback)
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        dialog.keep_button = Gtk.Button(label="Keep open")
+        dialog.discard_button = Gtk.Button(label="Close and discard")
+        dialog.discard_button.add_css_class("destructive-action")
+        footer.append(dialog.keep_button)
+        footer.append(dialog.discard_button)
+        outer.append(footer)
+        dialog.set_child(outer)
+        dialog.set_default_widget(dialog.keep_button)
+        dialog.keep_button.connect("clicked", lambda *_: self._finish_close_review(dialog, False))
+        dialog.discard_button.connect("clicked", lambda *_: self._finish_close_review(dialog, True))
+        dialog.connect("close-request", lambda *_: (self._finish_close_review(dialog, False), True)[1])
+        escape = Gtk.ShortcutController()
+        escape.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
+            Gtk.CallbackAction.new(lambda *_: (self._finish_close_review(dialog, False), True)[1])))
+        dialog.add_controller(escape)
+        self._close_review_dialog = dialog
+        self._update_controls()
+        dialog.present()
+        dialog.keep_button.grab_focus()
+
+    def _finish_close_review(self, dialog: Gtk.Window, accepted: bool) -> None:
+        if dialog is not self._close_review_dialog:
+            return
+        self._close_review_dialog = None
+        dialog.destroy()
+        if accepted:
+            self._close_accepted = True
+            self.close()
+            self._close_accepted = False
+        self._update_controls()
+
     def _update_controls(self) -> None:
-        busy = self._queue_active or self._replacement_pending
+        busy = self._queue_active or self._replacement_pending or self._close_review_dialog is not None
         for widget in (
             self._profile_dropdown,
             self._new_button,
@@ -2999,10 +3171,13 @@ class MainWindow(Gtk.ApplicationWindow):
         hint = requirement or _selected_scope_text(checked)
         full_scope = _full_scope_text(checked)
         description = f"{full_scope} {requirement}" if requirement else full_scope
-        self._start_button.set_sensitive(requirement is None and not self._replacement_pending)
+        self._start_button.set_sensitive(requirement is None and not busy)
         self._start_hint.set_text(hint)
         self._start_hint.set_tooltip_text(requirement or full_scope)
         self._start_button.update_property([Gtk.AccessibleProperty.DESCRIPTION], [description])
+        next_step = self._next_step_text()
+        self._next_step.set_text(next_step)
+        self._next_step.set_visible(bool(next_step))
         self._show_key_status()
         self._forget_button.set_sensitive(not busy and bool(self._effective_key()))
         self._results_setup_button.set_sensitive(not busy)
@@ -3011,8 +3186,8 @@ class MainWindow(Gtk.ApplicationWindow):
             for button in buttons:
                 button.set_sensitive(not busy)
             buttons[-1].set_sensitive(not busy and self._snapshots[mode] is not None and self._has_results(mode))
-            buttons[0].get_parent().set_visible(self._snapshots[mode] is not None or self._has_results(mode))
-            buttons[-1].get_parent().set_visible(self._snapshots[mode] is not None or self._has_results(mode))
+            row = buttons[0].get_parent()
+            row.set_visible(self._snapshots[mode] is not None or self._has_results(mode))
         stopping = (self._fingerprint_session.stopping if self._fingerprint_session
                     else self._stop_event.is_set())
         self._stop_button.set_visible(self._queue_active)

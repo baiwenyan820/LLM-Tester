@@ -94,28 +94,42 @@ probe, and no update check.
 Start stays in a compact persistent footer beside a wrapping requirement or scope
 hint so it remains available while Setup scrolls. When ready, the hint shows the
 selected scope (`Selected: model-a, model-b +3`); its tooltip and Start's accessible
-description include every selected name. The Models actions row reports how many
-models are shown by the filter, not how many are selected. Filtering does not clear hidden selections;
+description include every selected name. The Models actions row shows the shown,
+selected, and filter-hidden selected counts, for example
+`1 shown · 6 selected · 5 hidden by filter`. `Review selected models` opens the
+full selected-model list. Filtering does not clear hidden selections;
 `Select all shown` and `Clear shown` affect only the visible models. Empty and
 no-match guidance appears inside the model list. After a successful fetch,
 focus moves to the first model and a one-time hint explains Space to toggle it.
+
+Setup gives one next step: enter the supplied endpoint address and key, choose
+`Fetch models`, select at least one model, then check test settings and start.
+The requirement hint checks the address first, then fingerprint detection's
+required key, then model selection, the local detector, and any required prompt.
+Profile selection, New/Delete, Name, and Protocol remain available inside the
+collapsed `Advanced connection settings` disclosure; the supplied Base URL and
+API key fields remain directly available when Connection is open.
 Ready restored connections start collapsed; new or invalid addresses and connection
 errors open the fields. Fingerprint's missing-key recovery opens after saved keys
-have been checked; Speed keeps optional-key behavior. The expandable
-`Connection` summary shows the safe endpoint, protocol, and key readiness while
-collapsed; opening it leaves detailed key status beside the key field. Endpoint
-user information, query, and fragment are omitted. `Models` appears before
-`Test settings`; its non-expanding list grows from 96 to 200 px and scrolls when
-needed, keeping Setup usable at 820×600. `Cancel fetch` stops waiting and discards
-late discovery events without changing existing models or selections.
-An already-sent request may still finish in its worker or reach the existing timeout;
-this does not cancel a remote request. Test `Stop` remains separate: it appears
-only while the test queue is active, and stays visible but disabled while stopping.
+have been checked; Speed keeps optional-key behavior. This does not automatically
+open advanced settings. The expandable `Connection` summary shows the safe endpoint,
+protocol, and key readiness while collapsed, adding the profile name only when
+there is more than one profile; opening it leaves detailed key status beside the
+key field. Endpoint user information, query, and fragment are omitted.
+`Models` appears before `Test settings`; its non-expanding list grows from 96 to
+200 px and scrolls when needed, keeping Setup usable at 820×600. A
+`More settings below; scroll to see them.` hint appears above Start while more
+Setup content remains below the viewport and disappears at the bottom.
+`Cancel fetch` stops waiting and discards late discovery events without changing
+existing models or selections. An already-sent request may still finish in its
+worker or reach the existing timeout; this does not cancel a remote request.
+Test `Stop` remains separate: it appears only while the test queue is active,
+and stays visible but disabled while stopping.
 All workflows require a valid base URL and at least one selected model.
-Fingerprint detection also
-requires a nonempty API key and the installed local detector. `Speed comparison`
-requires a prompt and keeps its optional-key behavior for endpoints that accept
-requests without a key. The app never installs or updates the detector.
+Fingerprint detection also requires a nonempty API key and the installed local
+detector. `Speed comparison` requires a prompt and keeps its optional-key behavior
+for endpoints that accept requests without a key. The app never installs or
+updates the detector.
 
 While either test runs, a per-model queue shows waiting and running states
 alongside textual progress (`2 of 5 models` or `3 of 10 runs`). When the queue
@@ -137,12 +151,17 @@ scored evidence can remain available after a later failure or stop.
 The selected finding leads with the model and top library candidate, or explains
 that there is no usable identity evidence or candidate ranking. `Probability within
 the fingerprint library` is available only for calibrated complete rankings.
+The reading separates `Found:` (the latest ranked round and its evidence status),
+`Limits:` (library-relative evidence, not verified endpoint identity), and `Next:`
+(one next action). Fewer scored rounds than requested remain explicit. Stopped or
+failed work keeps completed evidence and gives retry guidance; partial rankings
+point to sample errors, uncalibrated rankings remain leads without probability,
+and replies unlike normal model output point back to the endpoint and Protocol.
 `How to interpret fingerprint rankings` keeps the calibration explanation available.
-Sample and round failures, incomplete-evidence warnings, and recovery remain visible.
-The collapsed `Technical details` disclosure contains raw detector terminology,
-scores, and every round's returned candidate ranking. Ordinary failures are
-recorded and the next model continues. An HTTP 401 or 403 stops the run after
-the current model's process exits.
+Sample and round failures remain visible. The collapsed `Technical details`
+disclosure contains raw detector terminology, scores, and every round's returned
+candidate ranking. Ordinary failures are recorded and the next model continues.
+An HTTP 401 or 403 stops the run after the current model's process exits.
 
 A ranking is relative to the fingerprint library and is not proof of the
 upstream model's identity. Confidence is the calibrated closed-set probability
@@ -152,11 +171,11 @@ produced a calibrated ranking; it is not general accuracy or identity certainty.
 ## Results and next actions
 
 Each workflow keeps its own results and immutable original test settings for
-the current session. Its result page leads with an `Original test:` summary of
-the originating profile and safe endpoint, plus a collapsed `Original test
-settings` disclosure with the original selected models and measurement or detection
-settings, including the full speed prompt. Later Setup or
-profile edits do not relabel old results.
+the current session. Its result page leads with the selected finding and evidence,
+then gives an `Original test:` summary of the originating profile and safe endpoint,
+plus a collapsed `Original test settings` disclosure with the original selected
+models and measurement or detection settings, including the full speed prompt.
+Later Setup or profile edits do not relabel old results.
 These settings contain no API key; endpoint user information, query, and
 fragment are omitted. Results and their original settings disappear when the
 app closes and are not restored. Profiles and the editable last configuration
@@ -172,32 +191,49 @@ warns that replaced results cannot be recovered. Cancel, Escape, or closing the
 review keeps results and original settings; acceptance clears only that workflow
 after the new test passes validation. Other workflows remain intact.
 
-Completed result pages offer `Replace results and run`, `Change models`, and
-`Back to Setup`. `Back to Setup` (Alt+Left) is the safe primary navigation and
-returns without starting a test. The destructive `Replace results and run`
-(Ctrl+R) uses current Setup, not the recorded original settings, through the same
-validation and replacement review. `Change models` (Ctrl+M) is secondary and
-returns to that workflow's model picker, fetching models if none are available.
-Repeat actions and Setup edits are unavailable while a test or replacement
-decision is active.
+Completed result pages group `Copy results`, its inline feedback, `Change models`,
+`Back to Setup`, and `Replace results and run` in one action row below the evidence
+and original-test context. Back to Setup and replacement have no special primary
+or destructive styling in this row; replacement still requires its review.
+`Back to Setup` (Alt+Left) returns without starting a test.
+`Replace results and run` (Ctrl+R) uses current Setup, not the recorded original
+settings, through the same validation and replacement review.
+`Change models` (Ctrl+M) returns to that workflow's model picker, fetching models
+if none are available. Repeat actions and Setup edits are unavailable while a test,
+replacement decision, or close review is active.
 
-All result pages keep context and navigation above the model table, with selected
-findings and expandable evidence in one lower reading scroller. The normal
-two-pane layout preserves the table's measured header and first two rows (or
-the available rows when fewer exist). Disclosures stay open when explicitly expanded. Speed's
-selected-model detail leads with the model name and shows each run's first-text
-latency, total duration, and tokens/s without opening technical details; its
-measurement caveat appears only with results. Tabs always keep the bare names
-`Setup`, `Fingerprint`, and `Speed`; progress and queue history show
-execution state instead of changing tab names.
+Both result pages put the selected finding before the model table, with further
+detail and expandable technical evidence in the lower reading scroller. Provenance,
+the session-only notice, and actions follow the result panes. The two-pane layout
+preserves the table's measured header and first two rows (or the available rows
+when fewer exist), and the panes share horizontal scrolling. Disclosures stay open
+when explicitly expanded. Speed's selected-model detail leads with the model name
+and shows each run's first-text latency, total duration, and tokens/s without
+opening technical details; its measurement caveat appears only with results.
+When no run succeeds, Speed uses reported HTTP status to give one recovery action:
+check key/access for 401 or 403, wait for rate limiting (429), retry later for a
+server error, check Base URL and Protocol for 404, or review Protocol and test
+settings for 400. Without a recognized status, it points to the address,
+connection, and errors; applicable Responses protocol-switch guidance remains.
+Tabs keep the names `Setup`, `Fingerprint detection`, and `Speed comparison`;
+progress and queue history show execution state instead of changing tab names.
 
-`Copy results` and its inline feedback occupy a separate secondary row so copying
-does not crowd navigation. `Copy results` (Ctrl+Shift+C) copies a workflow's frozen
-session report to the clipboard once its evidence is no longer running. Reports
-cover the original model scope and
-non-sensitive settings, available measurements or fingerprint evidence, and their
-limitations. Full prompts, generated answers/reasoning, raw endpoint metadata,
-and API keys are excluded.
+`Copy results` (Ctrl+Shift+C) copies a workflow's frozen session report to the
+clipboard once its evidence is no longer running. Reports cover the original
+model scope and non-sensitive settings, available measurements or fingerprint
+evidence, and their limitations. Full prompts, generated answers/reasoning, raw
+endpoint metadata, and API keys are excluded.
 Setup edits do not change a report's original settings. Copying shows a brief inline
 confirmation or failure message. Clipboard failure leaves the results intact;
 copying never writes a file or restores results on restart.
+
+Result actions remind you that results last only in this window and to copy a report
+before closing. Closing with results or a running test opens a review, rather than
+immediately discarding evidence. `Keep open` is the default; Escape or closing the
+review also keeps the app open. `Close and discard` accepts the loss and stops any
+running test. When idle, the review offers `Copy fingerprint report` and/or
+`Copy speed report` for workflows with results, using the same privacy exclusions
+and showing copy feedback. Copying is unavailable while a test runs: keep the
+window open, stop the test, then copy. With neither results nor active work, closing
+needs no review. If saving profiles or settings fails, the window stays open and
+the evidence remains available.
