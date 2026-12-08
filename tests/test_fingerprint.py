@@ -193,13 +193,9 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(result.rounds[0].sample_errors, ((2, f"HTTP {status}: denied"),))
                 self.assertEqual(result.rounds[0].label, "Not scored")
                 self.assertEqual(result.rounds[0].reason, "No valid samples.")
-                self.assertTrue(result.auth_error)
+                self.assertEqual(result.http_statuses, frozenset({status}))
                 self.assertEqual(result.evidence_status, "No ranking")
                 self.assertIsNone(result.calibrated_probability)
-
-    def test_auth_detection_only_uses_sample_error_prefixes(self) -> None:
-        result = parsed([{"samples": [{"error": "Unexpected HTTP 401"}], "error": "HTTP 403"}])
-        self.assertFalse(result.auth_error)
 
     def test_http_statuses_use_exact_prefixes_and_include_round_errors(self) -> None:
         result = parsed([
@@ -217,7 +213,6 @@ class ReportTests(unittest.TestCase):
             with self.subTest(error=error):
                 result = parsed([{"samples": [{"error": error}]}])
                 self.assertEqual(result.http_statuses, frozenset() if status is None else frozenset({status}))
-                self.assertEqual(result.auth_error, status is not None)
 
     def test_cancelled_json_is_parsed_despite_exit_143(self) -> None:
         result = parse_report("model", report([], cancelled=True), "terminated", 143, 2)
@@ -546,17 +541,46 @@ class SessionTests(unittest.TestCase):
         ])
         self.assert_done("completed", 2)
 
-    def test_auth_stops_before_next_model(self) -> None:
+    def test_auth_errors_continue_to_next_model(self) -> None:
         for status in (401, 403):
-            with self.subTest(status=status):
-                self.events.clear()
-                self.calls.clear()
-                def run_model(model):
-                    self.calls.append(model)
-                    return replace(parsed([{"samples": [{"error": f"HTTP {status}: denied"}]}]), model=model)
-                self.session(run_model).run()
-                self.assertEqual(self.calls, ["m1"])
-                self.assert_done("auth", 1)
+            for all_denied, earlier_evidence in ((False, False), (True, False), (False, True)):
+                with self.subTest(status=status, all_denied=all_denied, earlier_evidence=earlier_evidence):
+                    self.events.clear()
+                    self.calls.clear()
+                    error = f"HTTP {status}: denied"
+                    rounds = [scored_round(1)] if earlier_evidence else []
+                    rounds.append({"index": 2 if earlier_evidence else 1, "samples": [{"error": error}]})
+                    denied = parsed(rounds)
+
+                    def run_model(model):
+                        self.calls.append(model)
+                        return replace(denied if model == "m1" or all_denied else parsed(), model=model)
+
+                    self.session(run_model).run()
+                    self.assertEqual(self.calls, ["m1", "m2"])
+                    self.assertEqual([(event.kind, event.model, event.completed) for event in self.events[:-1]], [
+                        ("model_started", "m1", 0), ("model_finished", "m1", 1),
+                        ("model_started", "m2", 1), ("model_finished", "m2", 2),
+                    ])
+                    first, second = [event.result for event in self.events if event.kind == "model_finished"]
+                    self.assertEqual(first, replace(denied, model="m1"))
+                    self.assertEqual(first.error_texts, (error,))
+                    self.assertEqual(first.http_statuses, frozenset({status}))
+                    self.assertEqual(first.rounds[-1].sample_errors, ((1, error),))
+                    self.assertEqual(first.scored_rounds, int(earlier_evidence))
+                    if earlier_evidence:
+                        self.assertEqual(first.latest_scored_round, parsed([scored_round(1)]).latest_scored_round)
+                        self.assertEqual(first.evidence_status, "Complete ranking")
+                        self.assertEqual(first.calibrated_probability, 0.75)
+                    if all_denied:
+                        self.assertEqual(second, replace(denied, model="m2"))
+                        self.assertEqual(second.error_texts, (error,))
+                        self.assertEqual(second.http_statuses, frozenset({status}))
+                    else:
+                        self.assertEqual(second, replace(parsed(), model="m2"))
+                        self.assertEqual(second.error_texts, ())
+                        self.assertEqual(second.scored_rounds, 1)
+                    self.assert_done("completed", 2, 2)
 
     def test_ordinary_failure_and_invalid_report_continue(self) -> None:
         for failure in (ModelDetection("m1", 2, error="network failed"),
@@ -679,13 +703,21 @@ class SessionTests(unittest.TestCase):
         self.session(lambda model: ModelDetection(model, 2, cancelled=True)).run()
         self.assert_done("stopped", 1)
 
-    def test_stop_takes_precedence_over_auth(self) -> None:
-        def run_model(model):
-            session.stop()
-            return parsed([{"samples": [{"error": "HTTP 401: denied"}]}])
-        session = self.session(run_model)
-        session.run()
-        self.assert_done("stopped", 1)
+    def test_stop_with_auth_error_stops_queue(self) -> None:
+        for status in (401, 403):
+            with self.subTest(status=status):
+                self.events.clear()
+                self.calls.clear()
+
+                def run_model(model):
+                    self.calls.append(model)
+                    session.stop()
+                    return replace(parsed([{"samples": [{"error": f"HTTP {status}: denied"}]}]), model=model)
+
+                session = self.session(run_model)
+                session.run()
+                self.assertEqual(self.calls, ["m1"])
+                self.assert_done("stopped", 1, 2)
 
     def test_stop_after_completion_does_not_touch_cleared_process(self) -> None:
         processes: list[CompletedProcess] = []
@@ -894,8 +926,8 @@ class SessionTests(unittest.TestCase):
         self.session(lambda model: result, models=("secret-key selected",)).run()
         self.assertNotIn("secret-key", repr(self.events))
         self.assertIn("[REDACTED]", repr(self.events))
-        self.assertTrue(self.events[1].result.auth_error)
-        self.assert_done("auth", 1, 1)
+        self.assertEqual(self.events[1].result.http_statuses, frozenset({401}))
+        self.assert_done("completed", 1, 1)
 
     def test_missing_key_fails_preflight_without_starting_model(self) -> None:
         self.session(key="").run()

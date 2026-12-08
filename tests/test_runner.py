@@ -114,12 +114,27 @@ class RunnerTests(unittest.TestCase):
             if event.kind == "run_finished":
                 self.stop.set()
 
-        self.queue(["m1", "m2"], emit)
-        self.assertEqual(self.calls, ["m1"])
-        self.assertEqual([event.kind for event in self.events], ["run_started", "run_finished", "queue_done"])
-        self.assertEqual(self.events[-1].reason, "stopped")
-        self.assertEqual(self.events[-1].completed, 1)
-        self.assertEqual(self.events[-1].total, 4)
+        for status in (200, 401, 403):
+            with self.subTest(status=status):
+                self.stop.clear()
+                self.calls.clear()
+                self.events.clear()
+                self.protocols.clear()
+                first_result = (
+                    result() if status == 200
+                    else replace(result("error", status), error=f"HTTP {status}: denied")
+                )
+                self.response = lambda model: first_result
+                self.queue(["m1", "m2"], emit)
+                self.assertEqual(self.calls, ["m1"])
+                self.assertEqual(
+                    [event.kind for event in self.events],
+                    ["run_started", "run_finished", "queue_done"],
+                )
+                self.assertEqual(self.events[1].record, RunRecord("m1", 1, first_result))
+                self.assertEqual(self.events[-1].reason, "stopped")
+                self.assertEqual(self.events[-1].completed, 1)
+                self.assertEqual(self.events[-1].total, 4)
 
     def test_pre_stopped_queue_makes_no_request(self) -> None:
         self.stop.set()
@@ -127,21 +142,57 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.events, [Progress("queue_done", completed=0, total=4, reason="stopped")])
 
-    def test_auth_errors_abort_remaining_requests(self) -> None:
+    def test_auth_errors_continue_remaining_requests(self) -> None:
         for status in (401, 403):
-            with self.subTest(status=status):
-                self.calls.clear()
-                self.events.clear()
-                self.response = lambda model: result("error", status) if model == "m2" else result()
-                self.queue(["m1", "m2", "m3"])
-                self.assertEqual(self.calls, ["m1", "m2"])
-                self.assertEqual(self.events[-1].reason, "auth")
-                self.assertEqual(self.events[-1].completed, 2)
-                self.assertEqual(self.events[-1].total, 6)
-                record = self.events[-2].record
-                self.assertIsNotNone(record)
-                assert record is not None
-                self.assertEqual(record.result.http_status, status)
+            for runs in (1, 2):
+                for all_denied in (False, True):
+                    with self.subTest(status=status, runs=runs, all_denied=all_denied):
+                        self.calls.clear()
+                        self.events.clear()
+                        self.protocols.clear()
+                        self.config = replace(self.config, runs=runs)
+                        denied = replace(result("error", status), error=f"HTTP {status}: denied")
+                        healthy = result()
+                        self.response = lambda model: denied if model == "m1" or all_denied else healthy
+                        self.queue(["m1", "m2"])
+                        total = 2 * runs
+                        self.assertEqual(self.calls, ["m1", "m2"] * runs)
+                        self.assertEqual(
+                            [event.kind for event in self.events],
+                            ["run_started", "run_finished"] * total + ["queue_done"],
+                        )
+                        started = [event for event in self.events if event.kind == "run_started"]
+                        finished = [event for event in self.events if event.kind == "run_finished"]
+                        records = [event.record for event in finished if event.record is not None]
+                        expected_order = [
+                            (model, run_index)
+                            for run_index in range(1, runs + 1)
+                            for model in ("m1", "m2")
+                        ]
+                        self.assertEqual(
+                            [(record.model, record.run_index) for record in records], expected_order,
+                        )
+                        self.assertEqual(
+                            [(event.model, event.run_index) for event in started], expected_order,
+                        )
+                        self.assertEqual([event.completed for event in started], list(range(total)))
+                        self.assertEqual([event.completed for event in finished], list(range(1, total + 1)))
+                        self.assertTrue(all(event.total == total for event in self.events))
+                        for record in records:
+                            if record.model == "m1" or all_denied:
+                                self.assertEqual(record.result.status, "error")
+                                self.assertEqual(record.result.http_status, status)
+                                self.assertEqual(record.result.error, f"HTTP {status}: denied")
+                                self.assertEqual(record.result, denied)
+                            else:
+                                self.assertEqual(record.result.status, "ok")
+                                self.assertEqual(record.result, healthy)
+                        terminal = [event for event in self.events if event.kind == "queue_done"]
+                        self.assertEqual(len(terminal), 1)
+                        self.assertEqual(
+                            (terminal[0].reason, terminal[0].completed, terminal[0].total),
+                            ("completed", total, total),
+                        )
 
     def test_final_emit_stop_is_not_completed(self) -> None:
         self.config = replace(self.config, runs=1)

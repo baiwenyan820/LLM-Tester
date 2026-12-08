@@ -106,9 +106,6 @@ def run_queue(
             record = RunRecord(model, run_index, result)
             completed += 1
             emit(Progress("run_finished", model, run_index, completed, total, record))
-            if result.http_status in (401, 403):
-                emit(Progress("queue_done", completed=completed, total=total, reason="auth"))
-                return
             if stop.is_set() or result.status == "cancelled":
                 emit(Progress("queue_done", completed=completed, total=total, reason="stopped"))
                 return

@@ -3,6 +3,9 @@
 Rotated history from `activeContext.md`. NOT read at session start — open only when
 investigating a specific past decision.
 
+## 2026-12-07
+- Added shown/selected/filter-hidden counts and native review of all selected model names without changing filter-scoped bulk actions; clearing selection or unloading models collapses and hides the review, with regression coverage for keyboard access after reselecting or reloading.
+
 ## 2026-12-05
 - Implemented the Impeccable critique plan with GTK UI regressions and native snapshot smoke verification.
 - Added OpenAI Responses protocol support end to end and updated README/GLOSSARY terminology.

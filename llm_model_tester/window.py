@@ -43,10 +43,6 @@ from .runner import ModelSummary, Progress, RunConfig, RunRecord, run_queue, sum
 TEST_OPTIONS = (("fingerprints", "Fingerprint detection"), ("latency", "Speed comparison"))
 DASH = "—"
 COMPACT_TABS_CSS = ".compact-tabs button { padding-left: 4px; padding-right: 4px; }"
-AUTH_MESSAGE = (
-    "Stopped: the endpoint rejected the API key or its permissions (401 or 403). "
-    "Check the key and access for this endpoint in Setup, then try again."
-)
 
 COLUMNS: tuple[tuple[str, int, str], ...] = (
     ("Model", 0, ""),
@@ -1040,7 +1036,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 result = detections.get(model)
                 if result is None:
                     state = ("Finished with errors · No result returned; see status above."
-                             if started and reason in ("error", "auth") else
+                             if started and reason == "error" else
                              "Stopped · No result returned; see status above." if started else "Not run")
                 else:
                     state, errored = self._fingerprint_outcome(result)
@@ -1048,7 +1044,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 latest = latest_runs.get(model)
                 if latest is None:
                     state = ("Finished with errors · No result returned; see status above."
-                             if started and reason in ("error", "auth") else
+                             if started and reason == "error" else
                              "Stopped · No result returned; see status above." if started else "Not run")
                 else:
                     failed = sum(record.result.status not in ("ok", "cancelled")
@@ -1058,7 +1054,7 @@ class MainWindow(Gtk.ApplicationWindow):
                     if latest.run_index == self._speed_runs and latest.result.status != "cancelled":
                         state = (f"Finished · {run_text}" if not failed else
                                  f"Finished with errors · {run_text} {_count_text(failed, 'run')} failed.")
-                    elif reason in ("error", "auth") and failed:
+                    elif reason == "error" and failed:
                         state = f"Finished with errors · {run_text} {_count_text(failed, 'run')} failed."
                     else:
                         state = f"Stopped · {run_text}"
@@ -1781,10 +1777,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._fingerprint_session = None
             self._finish_waiting_queue("fingerprints", progress.reason)
             self._update_controls()
-            if progress.reason == "auth":
-                self._expand_connection()
-                message = AUTH_MESSAGE
-            elif progress.reason == "stopped":
+            if progress.reason == "stopped":
                 message = "Stopped. Completed evidence is retained below."
             elif progress.reason == "error":
                 message = f"Detection failed: {progress.message}. Completed evidence is kept below. Review the selected model's errors, then run current setup again."
@@ -3003,10 +2996,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._queue_active = False
             self._finish_waiting_queue("latency", progress.reason)
             self._update_controls()
-            if progress.reason == "auth":
-                self._expand_connection()
-                message = AUTH_MESSAGE
-            elif progress.reason == "stopped":
+            if progress.reason == "stopped":
                 message = "Stopped. Completed runs and partial responses are kept below."
             else:
                 ok_count = sum(record.result.status == "ok" for record in self._records)

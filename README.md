@@ -164,8 +164,11 @@ and replies unlike normal model output point back to the endpoint and Protocol.
 `How to interpret fingerprint rankings` keeps the calibration explanation available.
 Sample and round failures remain visible. The collapsed `Technical details`
 disclosure contains raw detector terminology, scores, and every round's returned
-candidate ranking. Ordinary failures are recorded and the next model continues.
-An HTTP 401 or 403 stops the run after the current model's process exits.
+candidate ranking. Failures, including HTTP 401 and 403, are recorded for the
+current model and the next selected model continues. Speed comparison also keeps
+every scheduled repetition after a failed request. A finished queue means all
+attempts finished, not that all succeeded. If a key is invalid for every model,
+each scheduled request will fail; use Stop to end the queue early.
 
 A ranking is relative to the fingerprint library and is not proof of the
 upstream model's identity. Confidence is the calibrated closed-set probability

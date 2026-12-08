@@ -44,10 +44,6 @@ else:
 
 _ids = itertools.count()
 
-AUTH_TEXT = (
-    "Stopped: the endpoint rejected the API key or its permissions (401 or 403). "
-    "Check the key and access for this endpoint in Setup, then try again."
-)
 URL_ERROR = "Base URL must start with http:// or https:// and include a host."
 KEY_REQUIRED = "Enter an API key for fingerprint detection."
 NO_MODELS = "Select at least one model in Models."
@@ -2364,6 +2360,95 @@ class InterpretationTests(UITestCase):
 
 @unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
 class ProgressAndStatusTests(UITestCase):
+    def test_speed_auth_failure_keeps_next_model_running(self) -> None:
+        for status in (401, 403):
+            with self.subTest(status=status):
+                win = self.ready_window(mode="latency")
+                win._runs_spin.set_value(1)
+                calls: list[str] = []
+
+                def measure(client: window.httpx.Client, *, model: str, **_kwargs: object) -> StreamResult:
+                    calls.append(model)
+                    return (stream_result("error", error=f"HTTP {status}: denied", http_status=status)
+                            if model == "model-a" else stream_result())
+
+                with mock.patch.object(window, "measure_stream", measure):
+                    win._start_button.emit("clicked")
+                    self.pump_until(lambda: not win._queue_active, "speed queue completion")
+
+                self.assertEqual(calls, ["model-a", "model-b"])
+                self.assertEqual([record.model for record in win._records], calls)
+                self.assertEqual([record.result.status for record in win._records], ["error", "ok"])
+                self.assertFalse(win._queue_active)
+                self.assertFalse(win._progress.get_visible())
+                self.assertEqual(win._progress.get_fraction(), 1.0)
+                self.assertEqual(
+                    win._run_status.get_text(),
+                    "Finished: 1 of 2 runs succeeded. Select a model to review its results.",
+                )
+                self.assertEqual(
+                    win._queue_disclosures["latency"].get_label_widget().get_text(),
+                    "Queue history — Finished: 1 · Finished with errors: 1",
+                )
+                for index, model in enumerate(calls):
+                    row = win._results_list.get_row_at_index(index)
+                    self.assertEqual(row.model_name, model)
+                    win._results_list.select_row(row)
+                    win._on_result_selected(win._results_list, row)
+                    self.assertIn(model, win._detail_label.get_text())
+                    if index == 0:
+                        self.assertIn(f"HTTP {status}: denied", win._detail_label.get_text())
+                        self.assertIn("Check the key and access", win._speed_interpretation.get_text())
+                    else:
+                        self.assertIn("1 successful of 1 attempted", win._speed_interpretation.get_text())
+                        self.assertIn("Median time to first text: 100", win._speed_interpretation.get_text())
+                        self.assertIn("response: Hello", win._detail_label.get_text())
+
+    def test_detection_auth_failure_keeps_next_model_running(self) -> None:
+        for status in (401, 403):
+            with self.subTest(status=status):
+                win = self.ready_window(mode="fingerprints")
+                win._rounds_spin.set_value(2)
+                calls: list[str] = []
+
+                def detect(session: window.FingerprintSession, model: str) -> ModelDetection:
+                    calls.append(model)
+                    report = (parsed([{"index": 1, "samples": [{"error": f"HTTP {status}: denied"}]}])
+                              if model == "model-a" else parsed())
+                    return replace(report, model=model)
+
+                with mock.patch.object(window.FingerprintSession, "_run_detector", detect):
+                    win._start_button.emit("clicked")
+                    self.pump_until(lambda: not win._queue_active, "detection queue completion")
+
+                self.assertEqual(calls, ["model-a", "model-b"])
+                self.assertEqual([result.model for result in win._detection_results], calls)
+                self.assertEqual(win._detection_results[0].http_statuses, frozenset({status}))
+                self.assertEqual(win._detection_results[1].scored_rounds, 1)
+                self.assertFalse(win._queue_active)
+                self.assertFalse(win._fp_progress.get_visible())
+                self.assertEqual(win._fp_progress.get_fraction(), 1.0)
+                self.assertEqual(win._fp_status.get_text(), "Finished: 2 models.")
+                self.assertEqual(
+                    win._queue_disclosures["fingerprints"].get_label_widget().get_text(),
+                    "Queue history — Finished: 1 · Finished with errors: 1",
+                )
+                for index, model in enumerate(calls):
+                    row = win._fp_list.get_row_at_index(index)
+                    self.assertEqual(row.model_name, model)
+                    win._fp_list.select_row(row)
+                    win._on_detection_selected(win._fp_list, row)
+                    self.assertIn(model, win._fp_finding_heading.get_text())
+                    if index == 0:
+                        self.assertIn(f"HTTP {status}: denied", win._fp_failures.get_text())
+                        self.assertTrue(win._fp_failures.get_visible())
+                        self.assertIn("Check the key and access", win._fp_next.get_text())
+                    else:
+                        self.assertIn("Top library candidate:", win._fp_finding_heading.get_text())
+                        self.assertIn("round 1 produced a complete ranking", win._fp_found.get_text())
+                        self.assertIn("score", self.buffer_text(win._fp_detail_buffer))
+                        self.assertFalse(win._fp_failures.get_visible())
+
     def test_speed_progress_advances_only_on_completed_runs(self) -> None:
         win = self.ready_window(mode="latency")
         win._queue_active = True
@@ -2422,13 +2507,6 @@ class ProgressAndStatusTests(UITestCase):
         self.assertEqual(len(win._records), 1)
 
         win._queue_active = True
-        win._connection_expander.set_expanded(False)
-        win._handle_progress(Progress("queue_done", completed=1, total=2, reason="auth"))
-        self.assertEqual(win._run_status.get_text(), AUTH_TEXT)
-        self.assertEqual(len(win._records), 1)
-        self.assertTrue(win._connection_expander.get_expanded())
-
-        win._queue_active = True
         win._handle_queue_error("boom")
         self.assertEqual(
             win._run_status.get_text(),
@@ -2451,14 +2529,6 @@ class ProgressAndStatusTests(UITestCase):
         )
         self.assertEqual(win._detection_results, [result])
         self.assertFalse(win._fp_progress.get_visible())
-
-        win._queue_active = True
-        win._connection_expander.set_expanded(False)
-        win._handle_detection_progress(
-            DetectionProgress("queue_done", reason="auth", completed=0, total=1)
-        )
-        self.assertEqual(win._fp_status.get_text(), AUTH_TEXT)
-        self.assertTrue(win._connection_expander.get_expanded())
 
         win._queue_active = True
         win._handle_detection_progress(
@@ -2736,13 +2806,16 @@ class ProgressAndStatusTests(UITestCase):
             )
         )
         win._handle_detection_progress(
-            DetectionProgress("queue_done", reason="auth", completed=0, total=1)
+            DetectionProgress("queue_done", reason="error", message="boom", completed=0, total=1)
         )
         self.assertEqual(
             win._waiting_states["fingerprints"]["model-c"],
             "Finished with errors · No result returned; see status above.",
         )
-        self.assertEqual(win._fp_status.get_text(), AUTH_TEXT)
+        self.assertEqual(
+            win._fp_status.get_text(),
+            "Detection failed: boom. Completed evidence is kept below. Review the selected model's errors, then run current setup again.",
+        )
 
     def test_speed_queue_tracks_runs_and_retains_the_completed_final_detail(self) -> None:
         win = self.ready_window(mode="latency", prompt="Ready")
@@ -3877,19 +3950,28 @@ class LoopbackUiTests(UITestCase):
             self.assertIn(row.model_name, win._detail_label.get_text())
         self.assertIn("Speed does not measure answer quality", win._speed_interpretation.get_text())
 
-    def test_speed_loopback_auth_failure_keeps_completed_records(self) -> None:
+    def test_speed_loopback_auth_errors_complete_queue(self) -> None:
         win = self.start_loopback_window("wrong-key")
         win._start_button.emit("clicked")
         self.pump_until(
-            lambda: not win._queue_active and win._run_status.get_text().startswith("Stopped:"),
+            lambda: not win._queue_active and win._run_status.get_text().startswith("Finished:"),
             f"auth completion ({win._run_status.get_text()})",
         )
-        self.assertEqual(win._run_status.get_text(), AUTH_TEXT)
+        self.assertEqual(
+            win._run_status.get_text(),
+            "Finished: 0 of 2 runs succeeded. Select a model to review its results.",
+        )
         self.assertTrue(win._run_status.get_visible())
-        self.assertEqual(len(win._records), 1)
+        self.assertEqual([record.model for record in win._records], ["mock-fast", "mock-slow"])
+        self.assertEqual([record.result.status for record in win._records], ["error", "error"])
         self.assertEqual(win._results_list.get_row_at_index(0).model_name, "mock-fast")
         self.assertEqual(win._results_list.get_row_at_index(1).model_name, "mock-slow")
         self.assertFalse(win._progress.get_visible())
+        self.assertEqual(win._progress.get_fraction(), 1.0)
+        self.assertEqual(
+            win._queue_disclosures["latency"].get_label_widget().get_text(),
+            "Queue history — Finished with errors: 2",
+        )
 
         first_row = win._results_list.get_row_at_index(0)
         win._results_list.select_row(first_row)
@@ -3898,7 +3980,8 @@ class LoopbackUiTests(UITestCase):
         second_row = win._results_list.get_row_at_index(1)
         win._results_list.select_row(second_row)
         win._on_result_selected(win._results_list, second_row)
-        self.assertIn("No runs have finished yet.", win._speed_interpretation.get_text())
+        self.assertIn("HTTP 401", win._detail_label.get_text())
+        self.assertNotIn("No runs have finished yet.", win._speed_interpretation.get_text())
 
 
 

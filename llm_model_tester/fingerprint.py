@@ -70,14 +70,6 @@ class ModelDetection:
         return next((round_ for round_ in reversed(self.rounds) if round_.candidates), None)
 
     @property
-    def auth_error(self) -> bool:
-        return any(
-            _status_prefix(error) in (401, 403)
-            for round_ in self.rounds
-            for _, error in round_.sample_errors
-        )
-
-    @property
     def error_texts(self) -> tuple[str, ...]:
         texts: list[str] = []
         if self.error:
@@ -397,9 +389,6 @@ class FingerprintSession:
                 ))
                 if self.stopping or result.cancelled:
                     reason = "stopped"
-                    break
-                if result.auth_error:
-                    reason = "auth"
                     break
             if self.stopping:
                 reason = "stopped"
