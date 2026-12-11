@@ -8,6 +8,18 @@ fixed fingerprint library. Profiles (name, base URL, and protocol) are saved to
 desktop Secret Service. Test results, including detection reports, exist only
 for the current session.
 
+## Upstream attribution
+
+Fingerprint detection is powered by `lmfpd`, the CLI version of
+[Dubias by Ikaleio](https://lm.ikale.io/). Credit for the fingerprint detector
+and its reference library belongs to the upstream
+[Ikaleio/dubias project](https://github.com/Ikaleio/dubias).
+
+LLM Model Tester provides the GTK desktop interface, endpoint profiles, test
+queue, and result presentation around that CLI. Its separate speed-comparison
+workflow measures streaming responsiveness; it is not part of the upstream
+fingerprint detector.
+
 ## Requirements
 
 - Python 3.10+ with PyGObject and GTK 4
