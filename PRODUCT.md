@@ -30,9 +30,10 @@ Fingerprint detection and speed comparison are separate workflows. Existing work
 
 - Keep fingerprint detection and speed comparison; prioritize fingerprint detection in future beginner-facing UX decisions.
 - Preserve credential handling and session-only results. Restoring the last configuration must not be presented as restoring previous results.
-- A fingerprint ranking is evidence relative to a fixed reference bank, not proof of the upstream model's identity. Confidence must not be described as certainty or general accuracy.
+- A fingerprint ranking is evidence relative to the library used for that test, not proof of the upstream model's identity. Confidence must not be described as certainty or general accuracy.
 - Response-speed measurements are not answer-quality scores. Missing measurements are unavailable, not zero.
 - Preserve the native desktop workflow; initialization does not authorize replacing the stack, changing detector behavior, or removing existing functionality.
+- Offer an explicit update of an already-installed fingerprint library, with installed version, build date, model count, progress, and recovery guidance. Background availability checks do not authorize installation; updates must not overlap tests or discard session results.
 
 ## Product Principles
 

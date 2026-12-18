@@ -11,3 +11,4 @@ Model users need to compare perceived streaming responsiveness across models exp
 5. Select `Fingerprint detection`, choose rounds and a per-response timeout, and start the detector with the selected profile and models. A nonempty API key is required.
 6. Watch per-model detection progress, inspect the latest candidate and confidence, and open each round's full ranking, evidence, and errors. Stop to keep completed models.
 7. Reopen saved profiles and test settings in a later session; previous results are not retained.
+8. Review installed fingerprint-library details in Setup; explicitly update when a newer release is available, then follow the package-manager reconciliation instruction. Updates cannot overlap tests or discard existing results; closing waits for safe update completion.

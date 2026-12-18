@@ -1,21 +1,21 @@
 # Active Context — LLM Model Tester
 
-Last updated: 2026-12-08
+Last updated: 2026-12-18
 
 ## Current state
-- Queue error isolation is implemented in both workflows. The focused queue, fingerprint report, UI, loopback, and recovery selection passed: 88 tests with no failures or skips. The original diagnostic passed all four workflow/status cases.
-- Isolated native X11 fixture windows were presented at 1000×760 and visually inspected with a first-model HTTP 403: failed details/recovery and healthy measurements/ranking remain visible; expanded Queue history shows one Finished and one Finished with errors in each workflow. Only fixture windows were captured; no saved configuration or external endpoint was used.
-- Earlier fingerprint critique and cleanup work remains complete; its previous broader verification passed 331 tests with no failures or skips.
+- Fingerprint-library updater and GTK integration are implemented. Joined updater, detector, UI, and persistence checks passed: 321 tests, no failures or skips; Python compilation and pinned-baseline Floor Guard passed.
+- Disposable real update passed: 81 to 83 models, new package/workspace pins, one detector entry, no staging leftovers, unchanged lockfile, and successful help invocation through the new top-level link. Baseline sensitivity failed at the expected missing updater import.
+- Visual proof remains unavailable: isolated Broadway application exited with signal 11 and browser navigation was cancelled. Package-manager reconciliation was not run because available pnpm differs from the required machine version; no package manager was installed.
 
 ## Recent changes
-- Kept 401/403 failures local to each model/run, removed the queue-wide authentication-stop state, and added mixed-result real-worker UI regressions while preserving Stop/cancellation and all speed repetitions.
-- Removed duplicate accessibility, stop-state, and detection-block tests (merging the unique wrapping/selectability assertions), dropped unused test hint constants and helper options, and deleted write-only `_last_config` and `_result_action_actions` state.
-- Shared the temporary-file/fsync/atomic-replace implementation between `save_profiles` and `save_config`; both caller-level failure tests remain.
-- Pruned `StreamResult.gaps_ms`/`stream_complete` and `DetectionProgress.index` along with their assertions, and removed the detector subprocess `communicate()` fallback by giving the fake process a real `wait()`.
-- Completed the fingerprint critique fixes and native Wayland verification using manually approved screenshot capture, retaining canonical reports and library-relative evidence limits.
+- Added background release checks, installed-library details, verified explicit package updates with rollback, busy guards, accepted-close waiting, and focused updater/UI regressions. Preserved credentials, profiles, session-only results, and detector settings.
+- Kept 401/403 failures local to each model/run while preserving Stop/cancellation and all speed repetitions.
+- Removed duplicate accessibility, stop-state, and detection-block tests, retaining unique wrapping/selectability assertions.
+- Shared temporary-file/fsync/atomic-replace persistence between profiles and configuration.
+- Retained canonical fingerprint reports and library-relative evidence limits.
 
 ## Next steps
-1. Check a live endpoint only when explicitly requested, after confirming the current local profile and configuration; evidence remains advisory.
+1. Obtain visual verification on a working isolated GTK display and reconcile the disposable update with the required package-manager version when available; do not treat these as verified.
 
 ## Open questions / blockers
 - The original pre-smoke config has no known backup or recoverable source; the current NBGATE config was left untouched.

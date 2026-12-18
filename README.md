@@ -3,7 +3,7 @@
 A small GTK4 desktop tool for comparing the streaming latencies of models
 exposed by OpenAI-compatible Chat Completions or Responses endpoints, with a
 separate fingerprint detection workflow that ranks model outputs against a
-fixed fingerprint library. Profiles (name, base URL, and protocol) are saved to
+fingerprint library. Profiles (name, base URL, and protocol) are saved to
 `$XDG_CONFIG_HOME/llm-model-tester/profiles.json`; API keys are stored in the
 desktop Secret Service. Test results, including detection reports, exist only
 for the current session.
@@ -36,9 +36,42 @@ From this directory, install the pinned detector dependency:
 pnpm install
 ```
 
-The detector is `lmfpd` 0.0.1796327400986, installed under `node_modules/` and
-not committed. The app uses this local executable at runtime; it never installs
-or updates the detector.
+The initial detector is `lmfpd` 0.0.1796327400986, installed under `node_modules/`
+and not committed. The app uses this local executable and can update an existing
+installation; initial installation still requires the command above.
+
+### Update the fingerprint library
+
+Fingerprint setup shows the installed version, library build date, and model count.
+The app checks for a newer release in the background; successful checks are cached
+for six hours. A failed check does not mean the library is current. Choose the
+update button to download and install the complete detector package, not just its
+reference data. Progress reports downloading, verification, and installation.
+
+Updates wait until tests and replacement/close reviews are inactive. While an
+update runs, Start, Fetch, replacement, and report actions are unavailable. Closing
+after acceptance waits for cancellation or transaction completion rather than
+interrupting a package swap. Profiles, credentials, and existing session results
+are preserved; old results remain evidence relative to the library used originally.
+
+After a successful update, run plain `pnpm install` in this directory to reconcile
+the lockfile and package store. The app never runs a package manager itself. Close
+other app instances and do not run a package manager during an update. Restart other
+instances after reconciliation before using the new library.
+
+Downloads are restricted to the registry over HTTPS and checked against every
+supplied checksum before extraction. This trusts the registry and publisher; checksums
+do not protect against a compromised publisher. Archive paths, types, and resource
+usage are bounded. A command-line startup check does not prove detection accuracy,
+binary compatibility, or compatibility with every endpoint.
+
+The old package is removed only after the new link and pins have been verified.
+Ordinary commit failures attempt rollback, but the link and two pin files are not
+one crash-atomic transaction. Do not interrupt power during installation. If cleanup
+or rollback fails, follow the reported paths and recovery message; do not assume the
+old version is still active. Existing stale package/staging paths are refused rather
+than deleted automatically. Changed dependency graphs require the reported
+`pnpm add --save-exact lmfpd@<new-version>` command instead of in-app installation.
 
 ## Run
 
@@ -55,7 +88,7 @@ python3 -m unittest discover -s tests -v
 Fingerprint detection tests alone:
 
 ```bash
-python3 -m unittest tests.test_fingerprint -v
+python3 -m unittest tests.test_fingerprint tests.test_fingerprint_update -v
 ```
 
 Focused networking, queue, and saved-settings checks (run these from this directory;
@@ -140,8 +173,8 @@ and stays visible but disabled while stopping.
 All workflows require a valid base URL and at least one selected model.
 Fingerprint detection also requires a nonempty API key and the installed local
 detector. `Speed comparison` requires a prompt and keeps its optional-key behavior
-for endpoints that accept requests without a key. The app never installs or
-updates the detector.
+for endpoints that accept requests without a key. Initial detector installation
+remains manual; library updates are explicit and separate from detection.
 
 While either test runs, a per-model queue shows waiting and running states
 alongside textual progress (`2 of 5 models` or `3 of 10 runs`). When the queue

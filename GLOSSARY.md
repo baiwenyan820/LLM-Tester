@@ -109,7 +109,7 @@ _Avoid_: Token timing statistics, pooled gap p95 (for the model summary)
 ### Fingerprint detection
 
 **Fingerprint detection**:
-A separate workflow that asks the selected endpoint to generate number sequences and ranks the observed outputs against a fixed fingerprint library. Fingerprint detection is not a Comparison and does not measure streaming responsiveness.
+A separate workflow that asks the selected endpoint to generate number sequences and ranks the observed outputs against the installed fingerprint library. Fingerprint detection is not a Comparison and does not measure streaming responsiveness.
 _Avoid_: Comparison, model verification, identity proof
 
 **Detection round**:
@@ -133,7 +133,7 @@ The calibrated closed-set probability of the top detector candidate within the f
 _Avoid_: Accuracy, identity proof, evidence status
 
 **Fingerprint library**:
-The detector's fixed set of known model fingerprints used to rank observed outputs. A candidate's rank or probability is relative to the models represented in this library; a missing family or low score is not proof that the endpoint is not that family, and a ranking does not verify its identity.
+The detector's installed set of known model fingerprints used to rank observed outputs; it can change when the library is updated between tests. A candidate's rank or probability is relative to that test's library, not proof of the endpoint's identity or absence of an unrepresented family.
 _Avoid_: Ground truth, model registry
 
 **Reference bank**:

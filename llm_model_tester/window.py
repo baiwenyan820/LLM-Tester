@@ -7,6 +7,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import islice
 from typing import Any
 
@@ -22,8 +23,12 @@ from .fingerprint import (
     DetectionConfig,
     DetectionProgress,
     FingerprintSession,
+    FingerprintBankUpdateSession,
+    InstalledBank,
     ModelDetection,
+    UpdateProgress,
     detector_problem,
+    update_available,
 )
 from .profiles import (
     LastConfig,
@@ -162,6 +167,17 @@ class MainWindow(Gtk.ApplicationWindow):
         self._loading_profile_fields = False
         self._current_profile_index = -1
         self._models_fetched = False
+        self._bank_update_session: FingerprintBankUpdateSession | None = None
+        self._bank_update_generation = 0
+        self._bank_update_active = False
+        self._bank_check_active = False
+        self._bank_update_pending: str = ""
+        self._bank_installed: InstalledBank | None = None
+        self._bank_check_source = 0
+        self._bank_close_pending = False
+        self._bank_disposed = False
+        self._bank_status_message = ""
+        self._close_committed = False
         self._models_fetched_count = 0
         self._fetch_focus_hint = False
         self._model_filter_term = ""
@@ -223,6 +239,9 @@ class MainWindow(Gtk.ApplicationWindow):
         self._load_initial_state()
         self._update_controls()
         self.connect("close-request", self._on_close_request)
+        self._bank_check_source = GLib.timeout_add(1500, self._bank_startup_check)
+        self.connect("destroy", self._dispose_bank_update)
+        self._bank_window_removed_handler = application.connect("window-removed", self._on_bank_window_removed)
         GLib.timeout_add(100, self._drain_events)
         GLib.timeout_add(1000, self._detection_tick)
 
@@ -617,6 +636,24 @@ class MainWindow(Gtk.ApplicationWindow):
             "Timeout applies to each response. More rounds add another attempt at usable evidence; "
             "they do not confirm identity or combine into a stronger result."
         ))
+        bank_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._bank_status_label = Gtk.Label(label="Fingerprint library: loading…", xalign=0)
+        self._bank_status_label.set_wrap(True)
+        self._bank_status_label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self._bank_status_label.set_selectable(True)
+        self._bank_status_label.set_hexpand(True)
+        self._bank_update_button = Gtk.Button(label="Update fingerprint library")
+        self._bank_update_button.set_sensitive(False)
+        self._bank_update_button.set_valign(Gtk.Align.START)
+        self._bank_update_button.connect("clicked", self._on_bank_update)
+        bank_header.append(self._bank_status_label)
+        bank_header.append(self._bank_update_button)
+        fingerprints.append(bank_header)
+        self._bank_progress = Gtk.ProgressBar()
+        self._bank_progress.set_show_text(True)
+        self._bank_progress.set_visible(False)
+        self._bank_progress.update_property([Gtk.AccessibleProperty.LABEL], ["Fingerprint library update progress"])
+        fingerprints.append(self._bank_progress)
         self._test_stack.add_named(fingerprints, "fingerprints")
         test_section.append(self._test_stack)
         page.append(models_section)
@@ -794,7 +831,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._start_button.set_label({"fingerprints": "Start fingerprint detection",
                                      "latency": "Start speed comparison"}[mode])
         self._mode_hint.set_text({
-            "fingerprints": "Compares number sequences from each selected model with a fixed fingerprint library. "
+            "fingerprints": "Compares number sequences from each selected model with the installed fingerprint library. "
                             "It suggests candidates, not a verified identity.",
             "latency": "Repeats one prompt to measure how quickly responses start and stream. "
                        "It does not judge answer quality.",
@@ -841,7 +878,7 @@ class MainWindow(Gtk.ApplicationWindow):
             widget.set_focusable(True)
         self._fp_calibration_expander = Gtk.Expander(label="How to interpret fingerprint rankings")
         self._fp_calibration_expander.set_child(self._caption(
-            "Rankings compare replies with a fixed fingerprint library of known model fingerprints; "
+            "Rankings compare replies with the installed fingerprint library of known model fingerprints; "
             "they do not verify the endpoint's identity. A probability needs three valid samples and "
             "a calibrated ranking. Calibration converts a candidate's score into a probability among "
             "the models in that library, not among all possible models. "
@@ -850,7 +887,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fp_finding_box.set_visible(False)
         self._fp_content_stack, self._fp_setup_button, self._fp_waiting = self._result_empty_state(
             page, "fingerprints", "No fingerprint results yet",
-            "Compare number sequences with a fixed fingerprint library to investigate which model "
+            "Compare number sequences with the installed fingerprint library to investigate which model "
             "an endpoint might serve.",
             "Set up fingerprint detection"
         )
@@ -1223,7 +1260,7 @@ class MainWindow(Gtk.ApplicationWindow):
                     for round_ in result.rounds:
                         lines.append(f"Round {round_.index}: {round_.label} · Samples used: {round_.used_outputs}/{round_.sample_count} · Errors: {len(round_.sample_errors) + bool(round_.error)}")
                 lines.append("Outcome: " + outcomes.get(model, "No terminal outcome recorded").split(" · ")[0])
-            caveat = "Rankings and calibrated probabilities are relative to the fixed fingerprint library, not verified upstream identity or general accuracy. Probability requires three valid samples and a calibrated ranking. — means unavailable."
+            caveat = "Rankings and calibrated probabilities are relative to the installed fingerprint library, not verified upstream identity or general accuracy. Probability requires three valid samples and a calibrated ranking. — means unavailable."
         lines.extend(("", "Evidence limitations", caveat,
                       "Session-only evidence. Full prompts, generated text, raw endpoint metadata, and credentials are excluded."))
         report = "\n".join(lines)
@@ -1233,7 +1270,7 @@ class MainWindow(Gtk.ApplicationWindow):
         return report
 
     def _copy_result_report(self, mode: str) -> None:
-        if self._queue_active or self._replacement_pending or not self._has_results(mode):
+        if self._bank_update_active or self._bank_close_pending or self._queue_active or self._replacement_pending or not self._has_results(mode):
             return
         report = self._result_report(mode)
         if not report:
@@ -1309,7 +1346,8 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _activate_result_shortcut(self, action: str) -> None:
         page = self._stack.get_visible_child_name()
-        if page not in ("results", "fingerprints") or self._queue_active or self._replacement_pending:
+        if (page not in ("results", "fingerprints") or self._bank_update_active or self._bank_close_pending
+                or self._queue_active or self._replacement_pending or self._close_review_dialog is not None):
             return
         mode = {"results": "latency", "fingerprints": "fingerprints"}[page]
         buttons = self._result_actions.get(mode)
@@ -1325,7 +1363,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._result_action(mode, action)
 
     def _result_action(self, mode: str, action: str) -> None:
-        if self._queue_active or self._replacement_pending or self._close_review_dialog is not None:
+        if self._bank_update_active or self._bank_close_pending or self._queue_active or self._replacement_pending or self._close_review_dialog is not None:
             return
         self._setup_workflow(mode)
         if action == "run":
@@ -1518,7 +1556,7 @@ class MainWindow(Gtk.ApplicationWindow):
             paned.set_position(position)
 
     def _setup_workflow(self, mode: str) -> None:
-        if self._queue_active or self._replacement_pending:
+        if self._bank_update_active or self._bank_close_pending or self._queue_active or self._replacement_pending:
             return
         self._test_type.set_selected(next(i for i, (value, _) in enumerate(TEST_OPTIONS) if value == mode))
         self._stack.set_visible_child_name("setup")
@@ -1739,6 +1777,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fp_status.set_text(" · ".join(part for part in parts if part))
 
     def _detection_tick(self) -> bool:
+        if self._bank_disposed:
+            return GLib.SOURCE_REMOVE
         if self._fingerprint_session is not None:
             self._set_detection_status()
         return GLib.SOURCE_CONTINUE
@@ -2221,7 +2261,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self._update_controls()
 
     def _on_fetch(self, _button: Gtk.Button) -> None:
-        if self._queue_active or self._replacement_pending or self._fetching:
+        if (self._bank_update_active or self._bank_close_pending or self._queue_active
+                or self._replacement_pending or self._fetching or self._close_review_dialog is not None):
             return
         if not self._commit_current_profile():
             return
@@ -2393,6 +2434,10 @@ class MainWindow(Gtk.ApplicationWindow):
         ]
 
     def _start_requirement(self) -> str | None:
+        if self._bank_update_active:
+            return "Updating the fingerprint library. Wait for it to finish, then start detection."
+        if self._bank_close_pending:
+            return "Waiting for fingerprint library work to stop before closing…"
         if not self._keys_loaded:
             return "Checking saved API keys…"
         if self._fetching:
@@ -2433,7 +2478,7 @@ class MainWindow(Gtk.ApplicationWindow):
         target.grab_focus()
 
     def _next_step_text(self) -> str:
-        if not self._keys_loaded or self._queue_active or self._fetching:
+        if self._bank_update_active or self._bank_close_pending or not self._keys_loaded or self._queue_active or self._fetching:
             return ""
         if validate_base_url(self._base_entry.get_text().strip()):
             return "1 of 4 · Enter the endpoint address and API key you were given."
@@ -2457,7 +2502,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 ("Samples per round", 3), ("Parallel responses", 1), ("Update check", False))
 
     def _on_start(self, _button: Gtk.Button) -> None:
-        if self._queue_active or self._replacement_pending:
+        if (self._bank_update_active or self._bank_close_pending or self._queue_active
+                or self._replacement_pending or self._close_review_dialog is not None):
             return
         if not self._commit_current_profile():
             return
@@ -2474,6 +2520,8 @@ class MainWindow(Gtk.ApplicationWindow):
             self._begin_selected_test()
 
     def _open_replacement(self, mode: str, trigger: Gtk.Widget) -> None:
+        if self._bank_update_active or self._bank_close_pending or self._close_review_dialog is not None:
+            return
         workflow = {"fingerprints": "fingerprint", "latency": "speed"}[mode]
         task = {"fingerprints": "fingerprint detection", "latency": "speed comparison"}[mode]
         keys = tuple(value for value in (self._effective_key(), self._report_keys.get(mode, "")) if value)
@@ -2599,7 +2647,9 @@ class MainWindow(Gtk.ApplicationWindow):
             dialog.trigger.grab_focus()
 
     def _begin_selected_test(self) -> None:
-        if self._queue_active or self._replacement_pending or not self._commit_current_profile():
+        if (self._bank_update_active or self._bank_close_pending or self._queue_active
+                or self._replacement_pending or self._close_review_dialog is not None
+                or not self._commit_current_profile()):
             return
         if self._start_requirement():
             self._update_controls()
@@ -3017,7 +3067,140 @@ class MainWindow(Gtk.ApplicationWindow):
         self._rebuild_results()
         self._announce_status(message)
 
+    def _cancel_bank_timer(self) -> None:
+        if self._bank_check_source:
+            GLib.source_remove(self._bank_check_source)
+            self._bank_check_source = 0
+
+    def _on_bank_window_removed(self, application: Gtk.Application, window: Gtk.Window) -> None:
+        if window is self:
+            # Gtk.Window.destroy removes the window before retained references are disposed.
+            application.disconnect(self._bank_window_removed_handler)
+            self._dispose_bank_update()
+
+    def _dispose_bank_update(self, *_: Any) -> None:
+        if self._bank_disposed:
+            return
+        self._bank_disposed = True
+        self._cancel_bank_timer()
+        self._bank_update_generation += 1
+        if self._bank_update_session is not None:
+            self._bank_update_session.stop()
+
+    def _bank_startup_check(self) -> bool:
+        self._bank_check_source = 0
+        if self._bank_disposed or self._bank_close_pending or self._bank_update_active or self._bank_check_active:
+            return GLib.SOURCE_REMOVE
+        self._bank_update_generation += 1
+        generation = self._bank_update_generation
+        self._bank_check_active = True
+        self._bank_update_session = FingerprintBankUpdateSession(
+            lambda progress: self._events.put(("bank_progress", (generation, progress))))
+        self._bank_update_session.check_only(skip_reason=detector_problem())
+        self._update_controls()
+        return GLib.SOURCE_REMOVE
+
+    def _on_bank_update(self, _button: Gtk.Button) -> None:
+        if (self._bank_disposed or self._bank_update_active or self._bank_check_active
+                or self._bank_close_pending or self._queue_active or self._fetching
+                or self._replacement_pending or self._close_review_dialog is not None
+                or not self._bank_update_pending):
+            return
+        self._cancel_bank_timer()
+        self._bank_update_generation += 1
+        generation = self._bank_update_generation
+        self._bank_update_active = True
+        self._bank_status_message = "Checking the latest fingerprint library…"
+        self._bank_progress.set_visible(True)
+        self._bank_progress.set_fraction(0)
+        self._bank_progress.set_text(self._bank_status_message)
+        self._refresh_bank_status()
+        self._update_controls()
+        self._bank_update_session = FingerprintBankUpdateSession(
+            lambda progress: self._events.put(("bank_progress", (generation, progress))))
+        self._bank_update_session.update_now()
+
+    def _refresh_bank_status(self) -> None:
+        bank = self._bank_installed
+        summary = "Fingerprint library: loading…"
+        if bank is not None:
+            try:
+                date = datetime.fromisoformat(bank.built_at.removesuffix("Z") +
+                    ("+00:00" if bank.built_at.endswith("Z") else "")).date().isoformat()
+            except ValueError:
+                date = "unknown"
+            summary = f"Installed fingerprint library: {bank.version or 'unknown'} · Built: {date} · {_count_text(bank.models, 'model')}"
+        self._bank_status_label.set_text(summary + ("\n" + self._bank_status_message if self._bank_status_message else ""))
+
+    def _handle_bank_progress(self, generation: int, progress: UpdateProgress) -> None:
+        if self._bank_disposed or generation != self._bank_update_generation:
+            return
+        if not (self._bank_update_active or self._bank_check_active):
+            return
+        if progress.installed_version or progress.built_at or progress.models or self._bank_installed is None:
+            self._bank_installed = InstalledBank(progress.installed_version, progress.built_at, progress.models)
+        terminal = progress.kind in ("available", "current", "done", "failed", "cleanup_failed")
+        phases = {"checking": "Checking for fingerprint library updates…",
+                  "downloading": "Downloading fingerprint library…",
+                  "verifying": "Verifying fingerprint library…",
+                  "installing": "Installing fingerprint library…"}
+        if progress.kind == "available":
+            self._bank_update_pending = progress.latest_version
+            self._bank_status_message = f"Fingerprint library {progress.latest_version} is available. Close other app instances and package managers before updating."
+        elif progress.kind == "current":
+            self._bank_update_pending = ""
+            self._bank_status_message = "The installed fingerprint library is current."
+        elif progress.kind == "done":
+            self._bank_update_pending = ""
+            self._bank_status_message = progress.message or (
+                f"Updated the fingerprint library to {progress.installed_version}. "
+                "Run pnpm install in llm-model-tester/ once to refresh the lockfile; "
+                "until then the app uses the updated library directly.")
+        elif progress.kind in ("failed", "cleanup_failed"):
+            if progress.kind == "cleanup_failed":
+                self._bank_update_pending = ""
+            self._bank_status_message = progress.message or "Fingerprint library update unavailable."
+        else:
+            self._bank_status_message = progress.message or phases.get(progress.kind, "")
+        if self._bank_update_active and not terminal:
+            self._bank_progress.set_text(self._bank_status_message +
+                (f" {progress.percent}%" if progress.percent >= 0 else ""))
+            if progress.percent >= 0:
+                self._bank_progress.set_fraction(min(100, progress.percent) / 100)
+            else:
+                self._bank_progress.pulse()
+        if terminal:
+            self._bank_update_active = False
+            self._bank_check_active = False
+            self._bank_update_session = None
+            self._bank_progress.set_visible(False)
+            if self._bank_installed and not update_available(self._bank_installed.version, self._bank_update_pending):
+                self._bank_update_pending = ""
+            self._announce_status(self._bank_status_message)
+        self._refresh_bank_status()
+        self._update_controls()
+        if terminal and self._bank_close_pending:
+            self._bank_close_pending = False
+            if not self._finish_close():
+                self._close_accepted = True
+                self.close()
+                self._close_accepted = False
+
+    def _begin_bank_close_pending(self) -> bool:
+        self._cancel_bank_timer()
+        if not (self._bank_update_active or self._bank_check_active):
+            return False
+        self._bank_close_pending = True
+        if self._bank_update_session is not None:
+            self._bank_update_session.stop()
+        self._bank_status_message = "Waiting for fingerprint library work to stop before closing…"
+        self._refresh_bank_status()
+        self._update_controls()
+        return True
+
     def _drain_events(self) -> bool:
+        if self._bank_disposed:
+            return GLib.SOURCE_REMOVE
         while True:
             try:
                 kind, payload = self._events.get_nowait()
@@ -3045,6 +3228,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 self._handle_detection_progress(payload)
             elif kind == "queue_error":
                 self._handle_queue_error(payload)
+            elif kind == "bank_progress":
+                self._handle_bank_progress(*payload)
             elif kind == "queue_exit":
                 if payload == self._queue_generation:
                     self._queue_active = False
@@ -3052,7 +3237,11 @@ class MainWindow(Gtk.ApplicationWindow):
         return GLib.SOURCE_CONTINUE
 
     def _on_close_request(self, _window: Gtk.Window) -> bool:
+        if self._bank_close_pending:
+            return True
         if self._close_accepted:
+            if self._begin_bank_close_pending():
+                return True
             blocked = self._finish_close()
             if blocked:
                 self._close_accepted = False
@@ -3064,6 +3253,8 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._queue_active or any(self._has_results(mode) for mode, _ in TEST_OPTIONS):
             self._open_close_review()
             return True
+        if self._begin_bank_close_pending():
+            return True
         return self._finish_close()
 
     def _cancel_replacement_for_close(self) -> None:
@@ -3074,6 +3265,12 @@ class MainWindow(Gtk.ApplicationWindow):
             dialog.destroy()
 
     def _finish_close(self) -> bool:
+        self._cancel_bank_timer()
+        self._bank_close_pending = False
+        if self._close_committed:
+            return False
+        if self._bank_update_session is not None:
+            self._bank_update_session.stop()
         if not self._commit_current_profile():
             self._update_controls()
             return True
@@ -3087,11 +3284,38 @@ class MainWindow(Gtk.ApplicationWindow):
         self._stop_event.set()
         if self._fingerprint_session is not None:
             self._fingerprint_session.stop()
+        self._close_committed = True
         return False
+
+    def _refresh_close_review(self) -> None:
+        dialog = self._close_review_dialog
+        if dialog is None:
+            return
+        modes = list(dialog.copy_buttons)
+        active = self._queue_active
+        updating = self._bank_update_active
+        heading = ("Stop the fingerprint library update and discard these results?" if updating else
+                   "Stop the running test and discard these results?" if modes and active else
+                   "Stop the running test and close?" if active else "Close and discard these results?")
+        dialog.heading.set_text(heading)
+        paragraphs = ["Your profiles and settings are saved."]
+        if modes:
+            paragraphs.append("Results last only in this window and cannot be recovered after closing.")
+        if updating:
+            paragraphs.append("A fingerprint library update is running. Closing requests a stop and waits for cleanup; a commit already in progress must finish. Copying is unavailable until the update finishes.")
+        elif active:
+            paragraphs.extend(("A test is still running; closing stops it.",
+                               "Copying is unavailable while a test runs. Choose Keep open, stop the test, then copy the report."))
+        elif modes:
+            paragraphs.append("Copy a report first if you need to keep the evidence; it leaves out prompts, generated text, metadata, and keys.")
+        if self._bank_check_active:
+            paragraphs.append("Closing also waits for the fingerprint library update check to stop.")
+        dialog.warning.set_text(" ".join(paragraphs))
+        for button in dialog.copy_buttons.values():
+            button.set_sensitive(not active and not updating)
 
     def _open_close_review(self) -> None:
         modes = [mode for mode, _ in TEST_OPTIONS if self._has_results(mode)]
-        active = self._queue_active
         dialog = Gtk.Window(title="Close LLM Model Tester?")
         dialog.add_css_class(self._window_css_class)
         dialog.set_transient_for(self)
@@ -3101,20 +3325,10 @@ class MainWindow(Gtk.ApplicationWindow):
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         for side in ("top", "bottom", "start", "end"):
             getattr(outer, f"set_margin_{side}")(12)
-        heading = ("Stop the running test and discard these results?" if modes and active else
-                   "Stop the running test and close?" if active else "Close and discard these results?")
-        dialog.heading = self._section_label(heading)
+        dialog.heading = self._section_label("")
         dialog.heading.set_wrap(True)
         outer.append(dialog.heading)
-        paragraphs = ["Your profiles and settings are saved."]
-        if modes:
-            paragraphs.append("Results last only in this window and cannot be recovered after closing.")
-        if active:
-            paragraphs.extend(("A test is still running; closing stops it.",
-                               "Copying is unavailable while a test runs. Choose Keep open, stop the test, then copy the report."))
-        elif modes:
-            paragraphs.append("Copy a report first if you need to keep the evidence; it leaves out prompts, generated text, metadata, and keys.")
-        dialog.warning = self._caption(" ".join(paragraphs))
+        dialog.warning = self._caption("")
         outer.append(dialog.warning)
         dialog.feedback = self._caption("")
         dialog.copy_buttons = {}
@@ -3123,7 +3337,6 @@ class MainWindow(Gtk.ApplicationWindow):
             dialog.feedback.set_text(self._copy_feedback[mode].get_text())
         for mode in modes:
             button = Gtk.Button(label="Copy fingerprint report" if mode == "fingerprints" else "Copy speed report")
-            button.set_sensitive(not active)
             button.connect("clicked", copy_report, mode)
             dialog.copy_buttons[mode] = button
             outer.append(button)
@@ -3155,13 +3368,19 @@ class MainWindow(Gtk.ApplicationWindow):
         self._close_review_dialog = None
         dialog.destroy()
         if accepted:
+            if self._begin_bank_close_pending():
+                return
             self._close_accepted = True
             self.close()
             self._close_accepted = False
         self._update_controls()
 
     def _update_controls(self) -> None:
-        busy = self._queue_active or self._replacement_pending or self._close_review_dialog is not None
+        busy = (self._bank_update_active or self._bank_close_pending or self._queue_active
+                or self._replacement_pending or self._close_review_dialog is not None)
+        self._bank_update_button.set_sensitive(bool(self._bank_update_pending) and not busy
+                                               and not self._bank_check_active and not self._fetching)
+        self._refresh_close_review()
         for widget in (
             self._profile_dropdown,
             self._new_button,

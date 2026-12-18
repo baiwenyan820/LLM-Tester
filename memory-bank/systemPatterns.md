@@ -9,12 +9,13 @@ A single Python package with a GTK application shell and separate networking, qu
 - `llm_model_tester/window.py`: setup/results/fingerprint views, validation, profile editing, worker coordination, and rendering.
 - `llm_model_tester/api.py`: model discovery, incremental SSE decoding, streaming measurements, and response errors.
 - `llm_model_tester/runner.py`: sequential repeated model runs, progress events, cooperative Stop handling, and summaries using medians of successful measurements.
-- `llm_model_tester/fingerprint.py`: standard-library detector worker. Builds the pinned `fpd` command and environment, streams detector progress from stderr, reads the `fpd-detection-v1` report from a temporary `--output` file, and runs one subprocess per model with sequential rounds.
+- `llm_model_tester/fingerprint.py`: detector subprocess worker and fingerprint-library updater. Streams detector progress, parses temporary reports, and runs one process per model. The updater owns registry validation, bounded extraction, locked package replacement/rollback, and one-shot background sessions.
 - `llm_model_tester/profiles.py`: versioned profile serialization, URL validation, secret-store abstraction, and serialized key mutations.
 - `tests/`: API, queue, persistence, and fingerprint tests; `tests/mock_server.py` supplies a local HTTP fixture.
 
 ## Conventions
 Network, secret-store, and detector work runs on background threads. Workers communicate through a queue drained by a GLib timer; GTK updates stay in the UI path. Cancellation is cooperative.
+Updater events carry a window generation; accepted close consumes the active terminal before dispatching close. Installation and tests exclude each other. Update checks are read-only apart from the success cache and do not block detection.
 
 The fingerprint subprocess boundary passes `BASE_URL`, `API_KEY`, and `MODEL` only through the child environment; credentials never appear in argv, logs, reports, or streamed progress. One process handles all rounds for one model, and runtime reports are parsed into a separate UI data model rather than reusing comparison records. Stopping terminates the active child process. HTTP failures, including 401/403, remain local to the current model/run in both workflows; subsequent models and all scheduled speed repetitions continue unless stopped or cancelled. Queue completion counts attempted work, not successful results.
 
