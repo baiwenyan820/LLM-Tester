@@ -3,6 +3,9 @@
 Rotated history from `activeContext.md`. NOT read at session start — open only when
 investigating a specific past decision.
 
+## 2026-12-18
+- Retained canonical fingerprint reports and library-relative evidence limits.
+
 ## 2026-12-07
 - Added shown/selected/filter-hidden counts and native review of all selected model names without changing filter-scoped bulk actions; clearing selection or unloading models collapses and hides the review, with regression coverage for keyboard access after reselecting or reloading.
 

@@ -34,12 +34,16 @@ from .api import CHAT_COMPLETIONS, RESPONSES
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 FPD_SCRIPT = PROJECT_DIR / "node_modules" / "lmfpd" / "bin" / "fpd.js"
+FPD_STALL_GUARD = Path(__file__).resolve().parent / "fpd_stall_guard.cjs"
+STALL_TIMEOUT_ENV = "FPD_STALL_TIMEOUT_MS"
+STALL_ERROR_PREFIX = "Response stalled: "
 
 
 @dataclass(frozen=True)
 class DetectionConfig:
     rounds: int
     timeout_s: int
+    stall_timeout_s: int
     protocol: str = CHAT_COMPLETIONS
 
 
@@ -98,6 +102,10 @@ class ModelDetection:
         return tuple(texts)
 
     @property
+    def stalled(self) -> bool:
+        return any(text.startswith(STALL_ERROR_PREFIX) for text in self.error_texts)
+
+    @property
     def http_statuses(self) -> frozenset[int]:
         return frozenset(
             status for text in self.error_texts
@@ -145,6 +153,8 @@ def detector_problem() -> str | None:
         return "Fingerprint detector requires Node.js 22+ on PATH."
     if not FPD_SCRIPT.is_file():
         return "Fingerprint detector is not installed. Run pnpm install in llm-model-tester."
+    if not FPD_STALL_GUARD.is_file():
+        return "Fingerprint stall guard is missing. Restore llm_model_tester/fpd_stall_guard.cjs."
     return None
 
 
@@ -152,7 +162,7 @@ def build_command(
     config: DetectionConfig, output_path: Path | None = None
 ) -> list[str]:
     command = [
-        "node", str(FPD_SCRIPT), "detect", "--api",
+        "node", "--require", str(FPD_STALL_GUARD), str(FPD_SCRIPT), "detect", "--api",
         "responses" if config.protocol == RESPONSES else "cc", "--count", "3",
         "--parallel", "1", "--repeat", str(config.rounds),
         "--timeout", str(config.timeout_s), "--no-update-check",
@@ -166,10 +176,12 @@ def build_env(
     base_url: str,
     api_key: str,
     model: str,
+    stall_timeout_s: int,
     base_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     env = dict(os.environ if base_env is None else base_env)
     env.update(BASE_URL=base_url, API_KEY=api_key, MODEL=model)
+    env[STALL_TIMEOUT_ENV] = str(stall_timeout_s * 1000)
     return env
 
 
@@ -454,7 +466,7 @@ class FingerprintSession:
             process = self._popen(
                 build_command(self.config, report_path), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                encoding="utf-8", env=build_env(self.base_url, self._api_key, model),
+                encoding="utf-8", env=build_env(self.base_url, self._api_key, model, self.config.stall_timeout_s),
             )
             with self._process_lock:
                 self._process = process

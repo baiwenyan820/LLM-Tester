@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,7 @@ from llm_model_tester.fingerprint import (
 )
 
 
-CONFIG = DetectionConfig(rounds=2, timeout_s=120)
+CONFIG = DetectionConfig(rounds=2, timeout_s=120, stall_timeout_s=60)
 
 
 def candidate(model: str = "bank-first", score: float = 0.1, probability: float | None = 0.75) -> dict:
@@ -63,13 +64,13 @@ def parsed(rounds: list | None = None, **fields) -> ModelDetection:
 
 class CommandTests(unittest.TestCase):
     def test_exact_command_keeps_credentials_out_of_argv(self) -> None:
-        env = build_env("https://endpoint.test/v1", "secret-key", "selected-model", {})
+        env = build_env("https://endpoint.test/v1", "secret-key", "selected-model", 60, {})
         report_path = Path("/tmp/report.json")
         command = build_command(CONFIG, report_path)
         self.assertEqual(command, [
-            "node", str(fingerprint.FPD_SCRIPT), "detect", "--api", "cc", "--count", "3",
-            "--parallel", "1", "--repeat", "2", "--timeout", "120", "--no-update-check",
-            "--output", str(report_path),
+            "node", "--require", str(fingerprint.FPD_STALL_GUARD), str(fingerprint.FPD_SCRIPT),
+            "detect", "--api", "cc", "--count", "3", "--parallel", "1", "--repeat", "2",
+            "--timeout", "120", "--no-update-check", "--output", str(report_path),
         ])
         self.assertNotIn("--json", command)
         self.assertNotIn("secret-key", command)
@@ -80,37 +81,47 @@ class CommandTests(unittest.TestCase):
             fingerprint.FPD_SCRIPT,
             Path(fingerprint.__file__).resolve().parent.parent / "node_modules/lmfpd/bin/fpd.js",
         )
+        self.assertEqual(
+            fingerprint.FPD_STALL_GUARD,
+            Path(fingerprint.__file__).resolve().parent / "fpd_stall_guard.cjs",
+        )
 
     def test_responses_command(self) -> None:
         report_path = Path("/tmp/report.json")
         command = build_command(replace(CONFIG, protocol="openai-responses"), report_path)
         self.assertEqual(command, [
-            "node", str(fingerprint.FPD_SCRIPT), "detect", "--api", "responses", "--count", "3",
-            "--parallel", "1", "--repeat", "2", "--timeout", "120", "--no-update-check",
-            "--output", str(report_path),
+            "node", "--require", str(fingerprint.FPD_STALL_GUARD), str(fingerprint.FPD_SCRIPT),
+            "detect", "--api", "responses", "--count", "3", "--parallel", "1", "--repeat", "2",
+            "--timeout", "120", "--no-update-check", "--output", str(report_path),
         ])
 
     def test_environment_overrides_without_mutating_parent(self) -> None:
-        parent = {"KEEP": "yes", "API_KEY": "parent-key", "BASE_URL": "parent-url", "MODEL": "parent-model"}
+        parent = {
+            "KEEP": "yes", "API_KEY": "parent-key", "BASE_URL": "parent-url",
+            "MODEL": "parent-model", "FPD_STALL_TIMEOUT_MS": "1",
+        }
         before = parent.copy()
-        env = build_env("https://endpoint.test/v1", "secret-key", "selected-model", parent)
+        env = build_env("https://endpoint.test/v1", "secret-key", "selected-model", 60, parent)
         self.assertEqual(parent, before)
         self.assertEqual(env, {
-            "KEEP": "yes", "API_KEY": "secret-key", "BASE_URL": "https://endpoint.test/v1", "MODEL": "selected-model",
+            "KEEP": "yes", "API_KEY": "secret-key", "BASE_URL": "https://endpoint.test/v1",
+            "MODEL": "selected-model", "FPD_STALL_TIMEOUT_MS": "60000",
         })
         self.assertIsNot(env, parent)
 
     def test_default_environment_is_copied(self) -> None:
         with patch.dict(os.environ, {"FP_TEST_KEEP": "kept", "API_KEY": "old-key"}):
             before = dict(os.environ)
-            env = build_env("url", "new-key", "model")
+            env = build_env("url", "new-key", "model", 60)
             self.assertEqual(dict(os.environ), before)
             self.assertEqual(env["FP_TEST_KEEP"], "kept")
+            self.assertEqual(env["FPD_STALL_TIMEOUT_MS"], "60000")
             self.assertEqual(env["API_KEY"], "new-key")
 
     def test_empty_base_environment_does_not_inherit_parent(self) -> None:
-        self.assertEqual(build_env("url", "key", "model", {}), {
+        self.assertEqual(build_env("url", "key", "model", 60, {}), {
             "BASE_URL": "url", "API_KEY": "key", "MODEL": "model",
+            "FPD_STALL_TIMEOUT_MS": "60000",
         })
 
     def test_missing_node_preflight(self) -> None:
@@ -123,6 +134,14 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(
                 detector_problem(),
                 "Fingerprint detector is not installed. Run pnpm install in llm-model-tester.",
+            )
+
+    def test_missing_stall_guard_preflight(self) -> None:
+        with patch.object(fingerprint.shutil, "which", return_value="/usr/bin/node"), \
+                patch.object(Path, "is_file", side_effect=[True, False]):
+            self.assertEqual(
+                detector_problem(),
+                "Fingerprint stall guard is missing. Restore llm_model_tester/fpd_stall_guard.cjs.",
             )
 
     def test_installed_detector_preflight(self) -> None:
@@ -151,6 +170,12 @@ class ReportTests(unittest.TestCase):
             Candidate("bank-first", "Bank-First", "Reference family", 0.1, 0.75),
             Candidate("bank-second", "Bank-Second", "Reference family", 0.9, 0.25),
         ))
+
+    def test_stall_property_matches_only_the_guard_error_prefix(self) -> None:
+        stalled = parsed([{"samples": [{"error": "Response stalled: no new data for 60s (chunk stall limit)."}]}])
+        ordinary = parsed([{"samples": [{"error": "connection timed out"}]}])
+        self.assertTrue(stalled.stalled)
+        self.assertFalse(ordinary.stalled)
 
     def test_all_candidates_retained_without_top_k_or_sorting(self) -> None:
         round_ = scored_round()
@@ -632,6 +657,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(kwargs["env"]["API_KEY"], "secret-key")
         self.assertEqual(kwargs["env"]["BASE_URL"], "url")
         self.assertEqual(kwargs["env"]["MODEL"], "m1")
+        self.assertEqual(kwargs["env"]["FPD_STALL_TIMEOUT_MS"], "60000")
         self.assert_done("completed", 1, 1)
 
     def test_stdout_read_oserror_does_not_stop_queue(self) -> None:
@@ -868,7 +894,7 @@ class SessionTests(unittest.TestCase):
             with patch.object(fingerprint, "build_command", side_effect=command):
                 session = FingerprintSession(
                     ["secret-key selected-model"], "https://endpoint.test/v1", "secret-key",
-                    DetectionConfig(rounds=2, timeout_s=5), self.events.append,
+                    DetectionConfig(rounds=2, timeout_s=5, stall_timeout_s=60), self.events.append,
                     popen=subprocess.Popen,
                 )
                 session.run()
@@ -903,7 +929,7 @@ class SessionTests(unittest.TestCase):
 
             with patch.object(fingerprint, "build_command", side_effect=command):
                 session = FingerprintSession(
-                    ["m1"], "url", "secret-key", DetectionConfig(rounds=1, timeout_s=5),
+                    ["m1"], "url", "secret-key", DetectionConfig(rounds=1, timeout_s=5, stall_timeout_s=60),
                     self.events.append, popen=subprocess.Popen,
                 )
                 session.run()
@@ -955,6 +981,175 @@ class SessionTests(unittest.TestCase):
         self.session(models=(), emit=emit).start()
         self.assertTrue(done.wait(1))
         self.assertEqual(daemon_flags, [True])
+
+
+class StallGuardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if shutil.which("node") is None:
+            raise unittest.SkipTest("Node.js is unavailable")
+
+    def run_node(self, source: str, stall_timeout_ms: str | None = "100") -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root) / "stall_guard_test.cjs"
+            script.write_text(source, encoding="utf-8")
+            env = os.environ.copy()
+            if stall_timeout_ms is None:
+                env.pop("FPD_STALL_TIMEOUT_MS", None)
+            else:
+                env["FPD_STALL_TIMEOUT_MS"] = stall_timeout_ms
+            return subprocess.run(
+                ["node", "--require", str(fingerprint.FPD_STALL_GUARD), str(script)],
+                capture_output=True, text=True, timeout=10, env=env, check=False,
+            )
+
+    def test_chunks_within_limit_and_normal_eof(self) -> None:
+        result = self.run_node("""
+            const assert = require("node:assert/strict");
+            const encoder = new TextEncoder();
+            const stream = new ReadableStream({
+              start(controller) {
+                setTimeout(() => controller.enqueue(encoder.encode("a")), 0);
+                setTimeout(() => controller.enqueue(encoder.encode("b")), 120);
+                setTimeout(() => controller.enqueue(encoder.encode("c")), 240);
+                setTimeout(() => controller.close(), 360);
+              },
+            });
+            (async () => {
+              const reader = stream.getReader();
+              let text = "";
+              let done = false;
+              while (!done) {
+                const result = await reader.read();
+                done = result.done;
+                if (!done) text += new TextDecoder().decode(result.value);
+              }
+              assert.equal(text, "abc");
+              assert.equal(done, true);
+              await reader.closed;
+              reader.releaseLock();
+              assert.equal(stream.locked, false);
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+        """, "200")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_empty_chunk_does_not_reset_stall_deadline(self) -> None:
+        result = self.run_node("""
+            const assert = require("node:assert/strict");
+            const encoder = new TextEncoder();
+            const timers = [];
+            const stream = new ReadableStream({
+              start(controller) {
+                timers.push(setTimeout(() => controller.enqueue(encoder.encode("first")), 0));
+                timers.push(setTimeout(() => controller.enqueue(new Uint8Array(0)), 200));
+                timers.push(setTimeout(() => controller.enqueue(encoder.encode("late")), 400));
+              },
+              cancel() { timers.forEach(clearTimeout); },
+            });
+            (async () => {
+              const reader = stream.getReader();
+              await reader.read();
+              const empty = await reader.read();
+              assert.equal(empty.value.byteLength, 0);
+              await assert.rejects(reader.read(), {
+                message: "Response stalled: no new data for 0.3s (chunk stall limit).",
+              });
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+        """, "300")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_stall_after_first_chunk_cancels_http_stream(self) -> None:
+        result = self.run_node("""
+            const assert = require("node:assert/strict");
+            const http = require("node:http");
+            const server = http.createServer((_request, response) => {
+              response.writeHead(200);
+              response.write("first");
+            });
+            server.listen(0, "127.0.0.1", async () => {
+              try {
+                const address = server.address();
+                const response = await fetch(`http://127.0.0.1:${address.port}/`);
+                const reader = response.body.getReader();
+                const first = await reader.read();
+                assert.equal(new TextDecoder().decode(first.value), "first");
+                await assert.rejects(reader.read(), {
+                  message: "Response stalled: no new data for 0.1s (chunk stall limit).",
+                });
+              } catch (error) {
+                console.error(error);
+                process.exitCode = 1;
+              } finally {
+                const closed = new Promise(resolve => server.close(resolve));
+                server.closeAllConnections();
+                await closed;
+              }
+            });
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_first_chunk_is_not_bounded_by_guard(self) -> None:
+        result = self.run_node("""
+            const assert = require("node:assert/strict");
+            const encoder = new TextEncoder();
+            const stream = new ReadableStream({
+              start(controller) {
+                setTimeout(() => controller.enqueue(new Uint8Array(0)), 10);
+                setTimeout(() => controller.enqueue(encoder.encode("a")), 250);
+                setTimeout(() => controller.enqueue(encoder.encode("b")), 270);
+                setTimeout(() => controller.close(), 290);
+              },
+            });
+            (async () => {
+              const reader = stream.getReader();
+              assert.equal((await reader.read()).value.byteLength, 0);
+              const first = await reader.read();
+              const second = await reader.read();
+              const end = await reader.read();
+              assert.equal(new TextDecoder().decode(first.value), "a");
+              assert.equal(new TextDecoder().decode(second.value), "b");
+              assert.equal(end.done, true);
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_cancel_forwarding_resolves_pending_read(self) -> None:
+        result = self.run_node("""
+            const assert = require("node:assert/strict");
+            let cancelledWith;
+            const stream = new ReadableStream({
+              start(controller) { controller.enqueue(new Uint8Array([1])); },
+              cancel(reason) { cancelledWith = reason; },
+            });
+            const reader = stream.getReader();
+            (async () => {
+              assert.deepEqual((await reader.read()).value, new Uint8Array([1]));
+              const pending = reader.read();
+              await reader.cancel("stopped");
+              assert.deepEqual(await pending, { value: undefined, done: true });
+              assert.equal(cancelledWith, "stopped");
+              await reader.closed;
+              reader.releaseLock();
+              assert.equal(stream.locked, false);
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_preload_fails_closed_for_invalid_limits(self) -> None:
+        for value, message in (
+            (None, "Fingerprint chunk stall limit is missing or invalid."),
+            ("", "Fingerprint chunk stall limit is missing or invalid."),
+            ("bad", "Fingerprint chunk stall limit is missing or invalid."),
+            ("0", "Fingerprint chunk stall limit is missing or invalid."),
+            ("1.5", "Fingerprint chunk stall limit is missing or invalid."),
+            ("-1", "Fingerprint chunk stall limit is missing or invalid."),
+            ("9007199254740992", "Fingerprint chunk stall limit is too large."),
+        ):
+            with self.subTest(value=value):
+                result = self.run_node("process.stdout.write('preload completed');", value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(result.stdout, "")
 
 
 if __name__ == "__main__":

@@ -370,6 +370,7 @@ class WindowConfigTests(UITestCase):
             win._usage_check.set_active(False)
             win._rounds_spin.set_value(3)
             win._detection_timeout_spin.set_value(90)
+            win._detection_stall_spin.set_value(75)
             win._prompt_view.get_buffer().set_text("Restored prompt")
             win._profile_dropdown.set_selected(1)
             win._rebuild_models(["model-a", "model-b"])
@@ -378,6 +379,7 @@ class WindowConfigTests(UITestCase):
             win.destroy()
 
             self.assertEqual(state.config.profile_id, "b" * 32)
+            self.assertEqual(state.config.detection_stall_timeout_s, 75)
             self.assertEqual(state.config.test_type, "fingerprints")
             self.assertEqual(state.config.selected_models, ("model-b",))
 
@@ -390,6 +392,7 @@ class WindowConfigTests(UITestCase):
             self.assertFalse(win2._usage_check.get_active())
             self.assertEqual(win2._rounds_spin.get_value_as_int(), 3)
             self.assertEqual(win2._detection_timeout_spin.get_value_as_int(), 90)
+            self.assertEqual(win2._detection_stall_spin.get_value_as_int(), 75)
             buffer = win2._prompt_view.get_buffer()
             self.assertEqual(
                 buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True),
@@ -2115,6 +2118,15 @@ class InterpretationTests(UITestCase):
         found, limits, next_step = win._detection_reading(parsed([round_]))
         self.assertEqual(next_step, "Next: only 2 of 3 samples in that round were valid; review the sample errors, then run current setup again.")
 
+    def test_stall_failure_offers_actionable_recovery(self) -> None:
+        win = self.ready_window(mode="fingerprints")
+        result = parsed([no_score_round(1, "Response stalled: no new data for 60s (chunk stall limit).")])
+        self.assertEqual(
+            win._detection_reading(result)[2],
+            "Next: the endpoint stalled before the response finished. Check the endpoint or raise "
+            "Chunk stall limit in Setup, then run current setup again.",
+        )
+
     def test_not_a_model_reply_interpretation(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed([scored_round(label="Not like a language model reply")])
@@ -3234,6 +3246,7 @@ class LayoutAndAccessibilityTests(UITestCase):
                 )
             win.destroy()
 
+
     def test_accessible_labels_descriptions_and_focusability(self) -> None:
         state = FakeState(make_profiles())
         with self.patches(state):
@@ -3315,9 +3328,11 @@ class LayoutAndAccessibilityTests(UITestCase):
                 "Max duration (s)": win._duration_spin,
                 "Rounds requested": win._rounds_spin,
                 "Timeout (s)": win._detection_timeout_spin,
+                "Chunk stall limit (s)": win._detection_stall_spin,
             }
             for text, widget in associations.items():
-                win._test_type.set_selected(0 if widget in (win._rounds_spin, win._detection_timeout_spin) else 1)
+                win._test_type.set_selected(0 if widget in (win._rounds_spin, win._detection_timeout_spin,
+                                                            win._detection_stall_spin) else 1)
                 win._connection_expander.set_expanded(True)
                 win._advanced_connection.set_expanded(True)
                 win._advanced.set_expanded(True)
@@ -3332,6 +3347,24 @@ class LayoutAndAccessibilityTests(UITestCase):
                 finally:
                     widget.disconnect(handler)
                 self.assertEqual(activated, [True], text)
+            fingerprints_page = win._test_stack.get_child_by_name("fingerprints")
+            self.assertIn(win._rounds_spin, self.descendants(fingerprints_page))
+            self.assertIn(win._detection_timeout_spin, self.descendants(fingerprints_page))
+            self.assertIn(win._detection_stall_spin, self.descendants(fingerprints_page))
+            self.assertEqual(
+                win._detection_timeout_spin.get_tooltip_text(),
+                "Time allowed for a response to start; in streaming mode this waits for the first byte.",
+            )
+            self.assertEqual(
+                win._detection_stall_spin.get_tooltip_text(),
+                "Maximum time between response chunks before detection stops that response.",
+            )
+            self.assertIn(
+                "Each round sends three sequential number-generation prompts. Timeout applies to each response. "
+                "Chunk stall limit stops a response when no new data arrives for that long. More rounds add "
+                "another attempt at usable evidence; they do not confirm identity or combine into a stronger result.",
+                [widget.get_text() for widget in self.descendants(fingerprints_page) if isinstance(widget, Gtk.Label)],
+            )
             win.destroy()
 
     def test_essential_guidance_uses_normal_theme_contrast(self) -> None:
@@ -3589,6 +3622,7 @@ class ProvenanceAndActionTests(UITestCase):
         speed_before = win._snapshots["latency"]
         win._rounds_spin.set_value(2)
         win._detection_timeout_spin.set_value(45)
+        win._detection_stall_spin.set_value(75)
         captured = []
         class Session(FakeFingerprintSession):
             def __init__(self, *args):
@@ -3605,11 +3639,12 @@ class ProvenanceAndActionTests(UITestCase):
         self.assertEqual(snapshot.models, tuple(models))
         self.assertEqual(snapshot.endpoint, endpoint)
         self.assertEqual(key, "private-fingerprint-key")
-        self.assertEqual((config.rounds, config.timeout_s), (2, 45))
+        self.assertEqual((config.rounds, config.timeout_s, config.stall_timeout_s), (2, 45, 75))
         self.assertEqual(config.protocol, "chat-completions")
         self.assertEqual(snapshot.settings, (
             ("Protocol", "Chat Completions"),
-            ("Rounds requested", 2), ("Per-response timeout (s)", 45), ("Samples per round", 3),
+            ("Rounds requested", 2), ("Per-response timeout (s)", 45),
+            ("Chunk stall limit (s)", 75), ("Samples per round", 3),
             ("Parallel responses", 1), ("Update check", False),
         ))
         self.assertNotIn(key, repr(snapshot) + win._provenance["fingerprints"][2].get_text())
@@ -3771,6 +3806,7 @@ class ProvenanceAndActionTests(UITestCase):
         report = win._result_report("fingerprints")
         self.assertIn("Probability within library", report)
         self.assertIn("not verified upstream identity", report)
+        self.assertIn("Chunk stall limit (s): 60", report)
         self.assertIn("not-run\nEvidence: no result returned", report)
 
     def test_copy_report_failure_preserves_evidence_and_announces_recovery(self) -> None:
@@ -4554,9 +4590,11 @@ class ReplacementReviewTests(UITestCase):
         win._detection_results = [parsed()]
         win._rounds_spin.set_value(4)
         win._detection_timeout_spin.set_value(45)
+        win._detection_stall_spin.set_value(75)
         dialog = self.open_replacement(win)
         text = dialog.current_settings.get_text()
-        for value in ("Rounds requested: 4", "Per-response timeout (s): 45", "Samples per round: 3",
+        for value in ("Rounds requested: 4", "Per-response timeout (s): 45",
+                      "Chunk stall limit (s): 75", "Samples per round: 3",
                       "Parallel responses: 1", "Update check: Disabled"):
             self.assertIn(value, text)
         self.assertNotIn("Prompt:", text)

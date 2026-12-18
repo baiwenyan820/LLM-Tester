@@ -222,6 +222,7 @@ class LastConfigTests(unittest.TestCase):
 
     def test_missing_file_uses_defaults(self) -> None:
         self.assertEqual(LastConfig().test_type, "fingerprints")
+        self.assertEqual(LastConfig().detection_stall_timeout_s, 60)
         with tempfile.TemporaryDirectory() as root:
             self.assertEqual(load_config(self._path(root)), LastConfig())
 
@@ -237,6 +238,7 @@ class LastConfigTests(unittest.TestCase):
             test_type="fingerprints",
             rounds=4,
             detection_timeout_s=90,
+            detection_stall_timeout_s=75,
             selected_models=("model-b", "model-a", "model-b"),
         )
         with tempfile.TemporaryDirectory() as root:
@@ -247,9 +249,17 @@ class LastConfigTests(unittest.TestCase):
             data = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(data["version"], 2)
             self.assertEqual(data["selected_models"], ["model-b", "model-a", "model-b"])
+            self.assertEqual(data["detection_stall_timeout_s"], 75)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
             self.assertEqual(path.read_bytes()[-1:], b"\n")
+
+    def test_chunk_stall_limit_preserves_unclamped_integers(self) -> None:
+        for value in (0, 601):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as root:
+                path = self._path(root)
+                save_config(LastConfig(detection_stall_timeout_s=value), path)
+                self.assertEqual(load_config(path).detection_stall_timeout_s, value)
 
     def test_explicit_latency_is_restored(self) -> None:
         config = LastConfig(
@@ -306,6 +316,7 @@ class LastConfigTests(unittest.TestCase):
             "test_type": "unknown",
             "rounds": -2,
             "detection_timeout_s": 0,
+            "detection_stall_timeout_s": "bad",
             "selected_models": ["kept", 3],
             "unknown": "ignored",
         }
@@ -319,6 +330,7 @@ class LastConfigTests(unittest.TestCase):
             self.assertEqual(
                 loaded, replace(LastConfig(), rounds=-2, detection_timeout_s=0)
             )
+            self.assertEqual(loaded.detection_stall_timeout_s, 60)
 
     def test_missing_fields_use_defaults_and_unknown_fields_are_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as root:

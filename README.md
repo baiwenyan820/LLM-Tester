@@ -127,8 +127,11 @@ restored unchanged; obsolete tasks fall back to fingerprints. The secondary mode
 `Speed comparison`, measures streaming responsiveness, not answer quality.
 
 Fingerprint detection reuses the selected endpoint profile and selected models.
-`Rounds requested` controls how many detection rounds run (1–20, default 1), and
-`Timeout (s)` applies to each response (5–600, default 120).
+`Rounds requested` controls how many detection rounds run (1–20, default 1).
+`Timeout (s)` applies to each response (5–600, default 120) and waits for
+response start; in streaming mode, that means the first byte. `Chunk stall
+limit (s)` (5–600, default 60) stops a streamed response if no new data arrives
+for that long, between chunks after the first chunk.
 
 Each round sends three sequential number-generation prompts. One detector
 process per model runs every configured round, and results arrive per model.

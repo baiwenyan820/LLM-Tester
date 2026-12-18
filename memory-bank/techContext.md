@@ -15,6 +15,7 @@ Run from the project root:
 - Launch: `python3 -m llm_model_tester`
 - All tests: `python3 -m unittest discover -s tests -v`
 - Focused fingerprint tests: `python3 -m unittest tests.test_fingerprint tests.test_fingerprint_update -v`
+- Fingerprint guard syntax and settings tests: `node --check llm_model_tester/fpd_stall_guard.cjs` and `python3 -B -m unittest tests.test_fingerprint tests.test_profiles -v`
 - GTK restore tests (requires a display): `python3 -m unittest tests.test_ui -v`
 - Other focused tests (isolated `XDG_CONFIG_HOME` before imports; loopback `NO_PROXY`): `python3 -B -m unittest tests.test_api tests.test_runner tests.test_profiles -v`
 - Compile check: `python3 -m py_compile llm_model_tester/*.py`

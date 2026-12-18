@@ -621,9 +621,18 @@ class MainWindow(Gtk.ApplicationWindow):
         self._rounds_spin.set_value(1)
         self._detection_timeout_spin = Gtk.SpinButton.new_with_range(5, 600, 5)
         self._detection_timeout_spin.set_value(120)
+        self._detection_stall_spin = Gtk.SpinButton.new_with_range(5, 600, 1)
+        self._detection_stall_spin.set_value(60)
+        self._detection_stall_spin.set_tooltip_text(
+            "Maximum time between response chunks before detection stops that response."
+        )
+        self._detection_timeout_spin.set_tooltip_text(
+            "Time allowed for a response to start; in streaming mode this waits for the first byte."
+        )
         for index, (title, widget) in enumerate((
             ("Round_s requested", self._rounds_spin),
             ("Timeo_ut (s)", self._detection_timeout_spin),
+            ("Chunk st_all limit (s)", self._detection_stall_spin),
         )):
             label = Gtk.Label(label=title, xalign=0)
             label.set_mnemonic_widget(widget)
@@ -633,8 +642,9 @@ class MainWindow(Gtk.ApplicationWindow):
         fingerprints.append(detection_grid)
         fingerprints.append(self._caption(
             "Each round sends three sequential number-generation prompts. "
-            "Timeout applies to each response. More rounds add another attempt at usable evidence; "
-            "they do not confirm identity or combine into a stronger result."
+            "Timeout applies to each response. Chunk stall limit stops a response when no "
+            "new data arrives for that long. More rounds add another attempt at usable "
+            "evidence; they do not confirm identity or combine into a stronger result."
         ))
         bank_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._bank_status_label = Gtk.Label(label="Fingerprint library: loading…", xalign=0)
@@ -698,6 +708,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._duration_spin,
             self._rounds_spin,
             self._detection_timeout_spin,
+            self._detection_stall_spin,
         ):
             spin.connect("value-changed", lambda *_: self._schedule_config_save())
         self._prompt_view.get_buffer().connect(
@@ -1222,6 +1233,7 @@ class MainWindow(Gtk.ApplicationWindow):
                  "Models: " + ", ".join(snapshot.models), "", "Original test settings"]
         allowed = {"Protocol", "Runs per model", "Max tokens", "Stall timeout (s)", "Max duration (s)",
                    "Request token usage", "Rounds requested", "Per-response timeout (s)", "Samples per round",
+                   "Chunk stall limit (s)",
                    "Parallel responses", "Update check"}
         for name, value in snapshot.settings:
             if name in allowed:
@@ -1747,6 +1759,9 @@ class MainWindow(Gtk.ApplicationWindow):
             return self._detection_recovery(statuses) + self._responses_retry_hint(
                 "fingerprints", statuses=set(statuses)
             )
+        if result.stalled:
+            return ("Next: the endpoint stalled before the response finished. Check the endpoint "
+                    "or raise Chunk stall limit in Setup, then run current setup again.")
         if result.error_texts:
             return ("Next: some detection work failed and the cause was not reported. Review the "
                     "errors below; if they name a cause, fix it before running current setup again.")
@@ -1865,6 +1880,7 @@ class MainWindow(Gtk.ApplicationWindow):
             test_type=self._test_type_value(),
             rounds=self._rounds_spin.get_value_as_int(),
             detection_timeout_s=self._detection_timeout_spin.get_value_as_int(),
+            detection_stall_timeout_s=self._detection_stall_spin.get_value_as_int(),
             selected_models=(
                 self._saved_models
                 if self._saved_models is not None
@@ -1943,6 +1959,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._usage_check.set_active(config.request_usage)
         self._rounds_spin.set_value(config.rounds)
         self._detection_timeout_spin.set_value(config.detection_timeout_s)
+        self._detection_stall_spin.set_value(config.detection_stall_timeout_s)
         self._set_connection_status("\n".join(messages))
         self._show_key_status()
 
@@ -2499,6 +2516,7 @@ class MainWindow(Gtk.ApplicationWindow):
                     ("Request token usage", True if protocol == RESPONSES else self._usage_check.get_active()))
         return (("Protocol", self._protocol_label()), ("Rounds requested", self._rounds_spin.get_value_as_int()),
                 ("Per-response timeout (s)", self._detection_timeout_spin.get_value_as_int()),
+                ("Chunk stall limit (s)", self._detection_stall_spin.get_value_as_int()),
                 ("Samples per round", 3), ("Parallel responses", 1), ("Update check", False))
 
     def _on_start(self, _button: Gtk.Button) -> None:
@@ -2727,6 +2745,7 @@ class MainWindow(Gtk.ApplicationWindow):
         config = DetectionConfig(
             rounds=self._rounds_spin.get_value_as_int(),
             timeout_s=self._detection_timeout_spin.get_value_as_int(),
+            stall_timeout_s=self._detection_stall_spin.get_value_as_int(),
             protocol=self._protocol_value(),
         )
         self._capture_snapshot("fingerprints", base_url, models, self._current_test_settings("fingerprints"))
@@ -3398,6 +3417,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._test_type,
             self._rounds_spin,
             self._detection_timeout_spin,
+            self._detection_stall_spin,
         ):
             widget.set_sensitive(not busy)
         self._usage_check.set_sensitive(

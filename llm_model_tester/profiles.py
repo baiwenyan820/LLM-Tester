@@ -45,6 +45,7 @@ class LastConfig:
     test_type: str = "fingerprints"
     rounds: int = 1
     detection_timeout_s: int = 120
+    detection_stall_timeout_s: int = 60
     selected_models: tuple[str, ...] = ()
 
 
@@ -171,6 +172,7 @@ def load_config(path: Path | None = None) -> LastConfig:
         test_type=test_type if test_type in _CONFIG_TEST_TYPES else defaults.test_type,
         rounds=integer("rounds"),
         detection_timeout_s=integer("detection_timeout_s"),
+        detection_stall_timeout_s=integer("detection_stall_timeout_s"),
         selected_models=(
             tuple(models)
             if isinstance(models, list) and all(isinstance(item, str) for item in models)
@@ -193,6 +195,7 @@ def save_config(config: LastConfig, path: Path | None = None) -> None:
         "test_type": config.test_type,
         "rounds": config.rounds,
         "detection_timeout_s": config.detection_timeout_s,
+        "detection_stall_timeout_s": config.detection_stall_timeout_s,
         "selected_models": list(config.selected_models),
     }
     _write_json(target, payload)

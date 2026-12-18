@@ -9,7 +9,7 @@ A small desktop tool for comparing the streaming responsiveness of OpenAI-compat
 - Report first-byte latency, time to first text, total duration, throughput when token usage is available, and stream-gap statistics.
 - Show per-run output, reasoning, errors, and per-model summaries.
 - Persist profiles without storing API keys in profile JSON.
-- Run fingerprint detection for selected models with configurable rounds and per-response timeout, showing per-model progress, latest candidate and confidence, and each round's ranking and errors.
+- Run fingerprint detection for selected models with configurable rounds, response-start timeout, and between-chunk stall limit, showing per-model progress, latest candidate and confidence, and each round's ranking and errors.
 - Stop fingerprint detection while retaining completed model results.
 - Show installed library details, check release availability in the background, and explicitly update an existing detector with verification and rollback while preserving session results.
 
