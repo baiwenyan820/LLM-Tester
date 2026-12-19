@@ -56,6 +56,8 @@ class Candidate:
     probability: float | None
 
 
+_NO_IDENTIFIED_REPLY_LABELS = ("Not like a language model reply", "Not a model reply")
+
 @dataclass(frozen=True)
 class DetectionRound:
     index: int
@@ -66,6 +68,12 @@ class DetectionRound:
     candidates: tuple[Candidate, ...]
     error: str | None = None
     sample_errors: tuple[tuple[int, str], ...] = ()
+
+@dataclass(frozen=True)
+class RoundLeaderCount:
+    model: str
+    display_name: str
+    round_indices: tuple[int, ...]
 
 
 def _status_prefix(text: str) -> int | None:
@@ -89,6 +97,22 @@ class ModelDetection:
     @property
     def latest_scored_round(self) -> DetectionRound | None:
         return next((round_ for round_ in reversed(self.rounds) if round_.candidates), None)
+
+    @property
+    def round_leader_counts(self) -> tuple[RoundLeaderCount, ...]:
+        leaders: dict[str, tuple[str, list[int]]] = {}
+        for round_ in self.rounds:
+            if not round_.candidates or round_.label in _NO_IDENTIFIED_REPLY_LABELS:
+                continue
+            candidate = round_.candidates[0]
+            if candidate.model in leaders:
+                leaders[candidate.model][1].append(round_.index)
+            else:
+                leaders[candidate.model] = (candidate.display_name, [round_.index])
+        return tuple(
+            RoundLeaderCount(model, display_name, tuple(indices))
+            for model, (display_name, indices) in leaders.items()
+        )
 
     @property
     def error_texts(self) -> tuple[str, ...]:
@@ -131,7 +155,7 @@ class ModelDetection:
             return "Complete ranking"
         if latest.label in ("Partial sample ranking", "Partial ranking", "Partial"):
             return "Partial ranking"
-        if latest.label in ("Not like a language model reply", "Not a model reply"):
+        if latest.label in _NO_IDENTIFIED_REPLY_LABELS:
             return "No identified reply"
         return "Uncalibrated ranking"
 

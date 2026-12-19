@@ -9,7 +9,7 @@ import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import islice
-from typing import Any
+from typing import Any, Sequence
 
 import httpx
 
@@ -82,6 +82,13 @@ def _format_tokens(value: float | None) -> str:
 def _error_text(exc: BaseException) -> str:
     return str(exc) or type(exc).__name__
 
+
+def _round_leader_text(indices: Sequence[int]) -> str:
+    if len(indices) == 1:
+        return f"round {indices[0]}"
+    if len(indices) == 2:
+        return f"rounds {indices[0]} and {indices[1]}"
+    return "rounds " + ", ".join(str(index) for index in indices[:-1]) + f" and {indices[-1]}"
 
 def _count_text(count: int, noun: str) -> str:
     return f"{count} {noun}{'' if count == 1 else 's'}"
@@ -875,14 +882,19 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fp_finding_heading.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self._fp_finding_probability = self._caption("")
         self._fp_found = self._caption("")
+        self._fp_consistency = self._caption("")
+        self._fp_consistency.set_tooltip_text(
+            "Top-candidate agreement across ranked rounds. This is descriptive only and does not combine "
+            "probabilities or strengthen identity evidence."
+        )
         self._fp_limits = self._caption("")
         self._fp_next = self._caption("")
         for widget in (self._fp_finding_heading, self._fp_finding_probability,
-                       self._fp_found, self._fp_limits, self._fp_next):
+                       self._fp_found, self._fp_consistency, self._fp_limits, self._fp_next):
             widget.set_wrap(True)
             widget.set_selectable(True)
             self._fp_finding_box.append(widget)
-        for widget in (self._fp_found, self._fp_limits, self._fp_next):
+        for widget in (self._fp_found, self._fp_consistency, self._fp_limits, self._fp_next):
             widget.set_focusable(True)
         self._fp_calibration_expander = Gtk.Expander(label="How to interpret fingerprint rankings")
         self._fp_calibration_expander.set_child(self._caption(
@@ -1266,10 +1278,11 @@ class MainWindow(Gtk.ApplicationWindow):
                     candidate = latest.candidates[0] if latest and result.evidence_status != "No identified reply" else None
                     probability = result.calibrated_probability
                     lines.append(f"Latest candidate: {candidate.display_name if candidate else DASH} · Probability within library: {f'{probability:.1%}' if probability is not None else DASH}")
+                    lines.append(self._cross_round_consistency(result))
                     for round_ in result.rounds:
                         lines.append(f"Round {round_.index}: {round_.label} · Samples used: {round_.used_outputs}/{round_.sample_count} · Errors: {len(round_.sample_errors) + bool(round_.error)}")
                 lines.append("Outcome: " + outcomes.get(model, "No terminal outcome recorded").split(" · ")[0])
-            caveat = "Rankings and calibrated probabilities are relative to the installed fingerprint library, not verified upstream identity or general accuracy. Probability requires three valid samples and a calibrated ranking. — means unavailable."
+            caveat = "Rankings and calibrated probabilities are relative to the installed fingerprint library, not verified upstream identity or general accuracy. Probability requires three valid samples and a calibrated ranking. — means unavailable. Cross-round consistency reports top-candidate agreement across ranked rounds with an identified candidate; it does not combine probabilities or strengthen identity evidence."
         lines.extend(("", "Evidence limitations", caveat,
                       "Session-only evidence. Full prompts, generated text, raw endpoint metadata, and credentials are excluded."))
         report = "\n".join(lines)
@@ -1636,7 +1649,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._selected_detection_model = None
             self._fp_finding_box.set_visible(False)
             self._fp_detail_buffer.set_text("")
-            for label in (self._fp_found, self._fp_limits, self._fp_next):
+            for label in (self._fp_found, self._fp_consistency, self._fp_limits, self._fp_next):
                 label.set_text("")
             self._fp_failures.set_text("")
             self._fp_failures.set_visible(False)
@@ -1651,7 +1664,7 @@ class MainWindow(Gtk.ApplicationWindow):
     ) -> None:
         if row is None:
             self._fp_finding_box.set_visible(False)
-            for label in (self._fp_found, self._fp_limits, self._fp_next):
+            for label in (self._fp_found, self._fp_consistency, self._fp_limits, self._fp_next):
                 label.set_text("")
             self._fp_failures.set_text("")
             self._fp_failures.set_visible(False)
@@ -1671,6 +1684,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fp_finding_box.set_visible(True)
         found, limits, next_step = self._detection_reading(result)
         self._fp_found.set_text(found)
+        self._fp_consistency.set_text(self._cross_round_consistency(result))
         self._fp_limits.set_text(limits)
         self._fp_next.set_text(next_step)
         lines = [f"Model: {result.model}", f"Fingerprint library: {result.bank_models if result.bank_models is not None else DASH} models."]
@@ -1774,6 +1788,28 @@ class MainWindow(Gtk.ApplicationWindow):
                     "then run current setup again. More rounds add another attempt at usable evidence; "
                     "they do not confirm identity or combine into a stronger result.")
         return "Next: treat this as a lead, not proof of identity."
+
+    def _cross_round_consistency(self, result: ModelDetection) -> str:
+        leaders = result.round_leader_counts
+        if not leaders:
+            return "Cross-round consistency: unavailable — no ranked round had an identified candidate."
+        total = sum(len(leader.round_indices) for leader in leaders)
+        if total == 1:
+            return (
+                "Cross-round consistency: unavailable — needs at least two ranked rounds with an identified "
+                "candidate (1 available)."
+            )
+        if len(leaders) == 1:
+            leader = leaders[0]
+            return (
+                f"Cross-round consistency: consistent — {leader.display_name} led all {total} ranked rounds "
+                "with an identified candidate."
+            )
+        parts = "; ".join(
+            f"{leader.display_name} led {_round_leader_text(leader.round_indices)}"
+            for leader in leaders
+        )
+        return f"Cross-round consistency: mixed — {parts}."
 
     def _detection_reading(self, result: ModelDetection) -> tuple[str, str, str]:
         return (self._detection_found(result), self._detection_limits(result),

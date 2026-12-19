@@ -21,6 +21,7 @@ from llm_model_tester.fingerprint import (
     DetectionRound,
     FingerprintSession,
     ModelDetection,
+    RoundLeaderCount,
     build_command,
     build_env,
     detector_problem,
@@ -280,6 +281,47 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(result.evidence_status, "No identified reply")
                 self.assertIsNone(result.calibrated_probability)
                 self.assertEqual(result.rounds[0].candidates[0].probability, 0.75)
+
+    def test_round_leaders_group_by_model_and_keep_first_display_name(self) -> None:
+        first = scored_round(1)
+        second = scored_round(2)
+        second["analysis"]["results"][0]["display_name"] = "Bank-First Renamed"
+        result = parsed([first, second])
+        self.assertEqual(result.round_leader_counts, (
+            RoundLeaderCount("bank-first", "Bank-First", (1, 2)),
+        ))
+
+    def test_round_leaders_keep_first_appearance_order_and_indices(self) -> None:
+        second = scored_round(2)
+        second["analysis"]["results"][0].update(model="bank-second", display_name="Bank-Second")
+        result = parsed([scored_round(1), second, scored_round(3)])
+        self.assertEqual(result.round_leader_counts, (
+            RoundLeaderCount("bank-first", "Bank-First", (1, 3)),
+            RoundLeaderCount("bank-second", "Bank-Second", (2,)),
+        ))
+
+    def test_round_leaders_include_partial_and_uncalibrated_and_exclude_non_identifying_rounds(self) -> None:
+        no_candidates = scored_round(4)
+        no_candidates["analysis"]["results"] = []
+        unscored = {"index": 3, "samples": [], "analysis": {"results": []}}
+        result = parsed([
+            scored_round(1, "Partial ranking"),
+            scored_round(2, "Uncalibrated ranking"),
+            unscored,
+            no_candidates,
+            scored_round(5, "Not like a language model reply"),
+            scored_round(6, "Not a model reply"),
+        ])
+        self.assertEqual(result.round_leader_counts, (
+            RoundLeaderCount("bank-first", "Bank-First", (1, 2)),
+        ))
+
+    def test_round_leaders_empty_without_qualifying_rounds(self) -> None:
+        result = parsed([
+            {"index": 1, "samples": [], "analysis": {"results": []}},
+            scored_round(2, "Not a model reply"),
+        ])
+        self.assertEqual(result.round_leader_counts, ())
 
     def test_invalid_json_uses_first_error_line(self) -> None:
         result = parse_report("model", "not json", "warning\n Error: permission denied \nError: other error\ntrailer", 1, 4)

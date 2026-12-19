@@ -2253,12 +2253,15 @@ class InterpretationTests(UITestCase):
         result = parsed()
         detail = self.render_detection(win, result)
         found, limits, next_step = win._detection_reading(result)
+        consistency = win._fp_consistency.get_text()
         self.assertEqual(win._fp_found.get_text(), found)
+        self.assertEqual(consistency, win._cross_round_consistency(result))
         self.assertEqual(win._fp_limits.get_text(), limits)
         self.assertEqual(win._fp_next.get_text(), next_step)
         self.assertIn("Bank-First", detail)
-        for text in (found, limits, next_step):
+        for text in (found, consistency, limits, next_step):
             self.assertNotIn(text, detail)
+        self.assertNotIn(win._fp_technical, self.ancestors(win._fp_consistency))
 
     def test_failures_remain_visible_outside_collapsed_technical_details(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -2274,7 +2277,7 @@ class InterpretationTests(UITestCase):
         self.assertIn("stopped", win._fp_failures.get_text())
         self.assertTrue(win._fp_failures.get_visible())
         self.assertNotIn(win._fp_technical, self.ancestors(win._fp_failures))
-        for label in (win._fp_found, win._fp_limits, win._fp_next):
+        for label in (win._fp_found, win._fp_consistency, win._fp_limits, win._fp_next):
             self.assertNotIn(win._fp_technical, self.ancestors(label))
 
     def test_empty_failure_area_is_hidden(self) -> None:
@@ -3806,6 +3809,19 @@ class ProvenanceAndActionTests(UITestCase):
         report = win._result_report("fingerprints")
         self.assertIn("Probability within library", report)
         self.assertIn("not verified upstream identity", report)
+        self.assertIn(
+            "Cross-round consistency: unavailable — needs at least two ranked rounds with an identified "
+            "candidate (1 available).",
+            report,
+        )
+        self.assertEqual(report.count("Cross-round consistency:"), 1)
+        self.assertIn(
+            "Cross-round consistency reports top-candidate agreement across ranked rounds with an identified "
+            "candidate; it does not combine probabilities or strengthen identity evidence.",
+            report,
+        )
+        not_run = report.split("not-run\n", 1)[1].split("\n\n", 1)[0]
+        self.assertNotIn("Cross-round consistency:", not_run)
         self.assertIn("Chunk stall limit (s): 60", report)
         self.assertIn("not-run\nEvidence: no result returned", report)
 
@@ -4501,19 +4517,28 @@ class FingerprintFindingTests(UITestCase):
         self.assertEqual(win._fp_finding_probability.get_text(), "Probability within the fingerprint library: 75%")
         self.assertFalse(win._fp_calibration_expander.get_expanded())
         self.assertTrue(win._fp_finding_box.get_visible())
-        for label in (win._fp_found, win._fp_limits, win._fp_next):
+        for label in (win._fp_found, win._fp_consistency, win._fp_limits, win._fp_next):
             self.assertTrue(label.get_focusable())
             self.assertTrue(label.get_visible())
             self.assertTrue(label.get_wrap())
             self.assertTrue(label.get_selectable())
         self.assertEqual(win._fp_found.get_text(), "Found: round 1 produced a complete ranking.")
+        self.assertEqual(
+            win._fp_consistency.get_text(),
+            "Cross-round consistency: unavailable — needs at least two ranked rounds with an identified candidate (1 available).",
+        )
+        self.assertEqual(
+            win._fp_consistency.get_tooltip_text(),
+            "Top-candidate agreement across ranked rounds. This is descriptive only and does not combine probabilities or strengthen identity evidence.",
+        )
         self.assertNotIn("Bank-First", win._fp_found.get_text())
         self.assertNotIn("75%", win._fp_found.get_text())
         self.assertEqual(win._evidence_label(parsed()), "Round 1 complete")
         complete = parsed([scored_round(1), scored_round(2)])
         found, limits, next_step = win._detection_reading(complete)
         self.assertNotIn("requested rounds produced", limits)
-        self.assertIs(win._fp_found.get_next_sibling(), win._fp_limits)
+        self.assertIs(win._fp_found.get_next_sibling(), win._fp_consistency)
+        self.assertIs(win._fp_consistency.get_next_sibling(), win._fp_limits)
         self.assertIs(win._fp_limits.get_next_sibling(), win._fp_next)
         self.assertIs(win._fp_next.get_next_sibling(), win._fp_failures)
         self.assertIs(win._fp_failures.get_next_sibling(), win._fp_calibration_expander)
@@ -4521,6 +4546,28 @@ class FingerprintFindingTests(UITestCase):
         self.assertNotIn(win._result_panes_by_mode["fingerprints"], self.ancestors(win._fp_next))
         win._on_detection_selected(win._fp_list, None)
         self.assertFalse(win._fp_finding_box.get_visible())
+        self.assertEqual(win._fp_consistency.get_text(), "")
+
+    def test_cross_round_consistency_wording(self):
+        win = self.ready_window(mode="fingerprints")
+        self.assertEqual(
+            win._cross_round_consistency(parsed([])),
+            "Cross-round consistency: unavailable — no ranked round had an identified candidate.",
+        )
+        self.assertEqual(
+            win._cross_round_consistency(parsed([scored_round(1), no_score_round(2)])),
+            "Cross-round consistency: unavailable — needs at least two ranked rounds with an identified candidate (1 available).",
+        )
+        self.assertEqual(
+            win._cross_round_consistency(parsed([scored_round(1), scored_round(2)])),
+            "Cross-round consistency: consistent — Bank-First led all 2 ranked rounds with an identified candidate.",
+        )
+        second = scored_round(2)
+        second["analysis"]["results"][0].update(model="bank-second", display_name="Bank-Second")
+        self.assertEqual(
+            win._cross_round_consistency(parsed([scored_round(1), second, scored_round(3)])),
+            "Cross-round consistency: mixed — Bank-First led rounds 1 and 3; Bank-Second led round 2.",
+        )
 
     def test_unusable_and_incomplete_rankings_never_leak_raw_probability(self):
         win = self.ready_window(mode="fingerprints")
