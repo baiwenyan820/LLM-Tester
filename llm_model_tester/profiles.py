@@ -51,7 +51,7 @@ class LastConfig:
     selected_models: tuple[str, ...] = ()
 
 
-def new_profile(name: str = "New connection", base_url: str = "") -> Profile:
+def new_profile(name: str = "", base_url: str = "") -> Profile:
     return Profile(uuid.uuid4().hex, name, base_url)
 
 

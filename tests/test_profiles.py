@@ -36,7 +36,7 @@ class ProfileFileTests(unittest.TestCase):
     def test_new_profile(self) -> None:
         profile = new_profile()
         self.assertRegex(profile.id, r"^[0-9a-f]{32}$")
-        self.assertEqual(profile.name, "New connection")
+        self.assertEqual(profile.name, "")
         self.assertEqual(profile.base_url, "")
 
     def test_round_trip_and_permissions(self) -> None:

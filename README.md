@@ -150,7 +150,9 @@ the API address and API key fields, and a collapsed Advanced connection section
 for Name, Protocol, and protocol help. Ready restored connections stay collapsed
 until attention is needed; new or invalid addresses and connection errors open
 Connection. Fingerprint's missing-key recovery opens it after saved keys have been
-checked; Speed keeps optional-key behavior. The collapsed Connection summary shows
+checked; Speed keeps optional-key behavior. A new unnamed connection is shown as
+`Unnamed connection` and takes its name from the API address host when saved; Delete
+connection is hidden while the single connection is empty. The collapsed Connection summary shows
 the safe endpoint, protocol, and key readiness, adding the profile name only when
 there is more than one profile; opening it leaves detailed key status beside the
 key field. Endpoint user information, query, and fragment are omitted.
@@ -159,24 +161,28 @@ Models shows the chosen scope and `Fetch models`; while fetching, a spinner and
 `Cancel fetch` remain visible. `Cancel fetch` stops waiting and discards late
 discovery events without changing existing models or selections. An already-sent
 request may still finish in its worker or reach the existing timeout; this does
-not cancel a remote request. The model list grows from 96 to 280 px and scrolls
+not cancel a remote request. A failed fetch stays in Models with a plain error and a
+collapsed `Details` disclosure showing the raw error; an empty result also stays in
+Models with retry guidance and focuses `Fetch models` again. The model list grows from 96 to 280 px and scrolls
 when needed, keeping Setup usable at 820×600. `Filter models` narrows the visible
 rows; `Clear filter` appears when the filter has text and no visible rows.
 Filtering does not clear hidden selections; `Select all visible` and `Clear visible`
 affect only the visible models. The Models summary shows the shown, selected, and
-filter-hidden selected counts, for example `1 shown · 6 selected · 5 hidden by filter`.
+filter-hidden selected counts, for example `1 shown · 6 selected · 5 selected hidden by filter`.
+When all selected models are filtered out, it reads `N selected hidden by filter`.
 `Review selected models (N)` opens the full selected-model list. Empty and no-match
 guidance appears inside the model list. After a successful fetch, focus moves to
 the first model and a one-time hint explains Space to toggle it.
 
-Start shows the test summary and `Start`; `Test settings` is collapsed by default
-with a summary of rounds or runs and the selected-timeout or prompt kind. Speed's
+Start shows the test summary and `Start`; while Start is collapsed, its step summary
+describes the mode, the rounds or runs, and the response wait limit or prompt kind.
+Expanding Start shows the test settings directly. Speed's
 prompt defaults to a short example and the settings are `Prompt`, `Runs per model`,
 `Max reply length (tokens)`, `Stop if no data arrives (s)`, `Maximum time per run
 (s)`, and `Ask for reported token counts`. Fingerprint settings are `Rounds`,
 `Response wait limit (s)`, `Stop if no data arrives (s)`, `Samples per round`,
 `Parallel responses`, and `Update check`, with `What these settings mean` available
-inside the disclosure. Start stays in a compact persistent footer beside a wrapping
+below them. Start stays in a compact persistent footer beside a wrapping
 requirement or scope hint so it remains available while Setup scrolls. When ready,
 the hint shows the selected scope (`Selected: model-a, model-b +3`); its tooltip
 and Start's accessible description include every selected name. Setup scrollbars

@@ -134,7 +134,7 @@ class CommandTests(unittest.TestCase):
         with patch.object(fingerprint.shutil, "which", return_value="/usr/bin/node"), patch.object(Path, "is_file", return_value=False):
             self.assertEqual(
                 detector_problem(),
-                "Fingerprint detector is not installed. Run pnpm install in llm-model-tester.",
+                "Fingerprint detector is not installed. Reinstall LLM Model Tester, then try again.",
             )
 
     def test_missing_stall_guard_preflight(self) -> None:
@@ -1004,7 +1004,7 @@ class SessionTests(unittest.TestCase):
         self.assert_done("error", 0)
         self.assertEqual(
             self.events[-1].message,
-            "Fingerprint detection requires an API key. Enter one or use a profile with a stored key.",
+            "Fingerprint detection requires an API key. Enter one or use a connection with a stored key.",
         )
 
     def test_empty_queue_completes(self) -> None:

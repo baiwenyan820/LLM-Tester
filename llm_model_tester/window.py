@@ -50,6 +50,7 @@ from .runner import ModelSummary, Progress, RunConfig, RunRecord, run_queue, sum
 TEST_OPTIONS = (("fingerprints", "Fingerprint detection"), ("latency", "Speed comparison"))
 RESULT_TITLES = {"fingerprints": "Fingerprint results", "latency": "Speed results"}
 DASH = "—"
+FETCH_ERROR = "Could not fetch models. Check the API address and API key, then try again."
 COMPACT_TABS_CSS = ".compact-tabs button { padding-left: 4px; padding-right: 4px; }"
 
 COLUMNS: tuple[tuple[str, int, str], ...] = (
@@ -116,6 +117,8 @@ def _selected_scope_text(models: list[str]) -> str:
 def _scope_count_text(shown: int, selected: int, hidden: int) -> str:
     if shown == 0 and selected == 0:
         return ""
+    if shown == 0:
+        return f"{selected} selected hidden by filter"
     text = f"{shown} shown · {selected} selected"
     return text + (f" · {hidden} selected hidden by filter" if hidden else "")
 
@@ -139,6 +142,14 @@ def _safe_endpoint(url: str) -> str:
     except ValueError:
         return "Invalid endpoint"
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", ""))
+
+def _profile_display_name(profile: Profile) -> str:
+    return profile.name.strip() or "Unnamed connection"
+
+def _profile_tooltip(profile: Profile) -> str:
+    display = _profile_display_name(profile)
+    endpoint = _safe_endpoint(profile.base_url)
+    return f"{display}\n{endpoint}" if endpoint else display
 
 
 @dataclass(frozen=True)
@@ -250,7 +261,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self._copy_feedback_sources: dict[str, int] = {}
         self._setup_step = "connection"
         self._updating_setup_steps = False
-        self._updating_test_settings = False
         self._start_label_text = ""
         self._install_result_actions()
         self._install_setup_actions()
@@ -483,6 +493,7 @@ class MainWindow(Gtk.ApplicationWindow):
     def _build_connection_step(self) -> Gtk.Box:
         connection_form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         connection_form.set_hexpand(True)
+        label_group = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
 
         saved_grid = Gtk.Grid(column_spacing=12, row_spacing=6)
         saved_grid.set_hexpand(True)
@@ -492,6 +503,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._profile_dropdown.connect("notify::selected", self._on_profile_selected)
         saved_label.set_mnemonic_widget(self._profile_dropdown)
         saved_label.set_text_with_mnemonic("Saved connecti_on")
+        label_group.add_widget(saved_label)
         saved_grid.attach(saved_label, 0, 0, 1, 1)
         saved_grid.attach(self._profile_dropdown, 1, 0, 1, 1)
         profile_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -511,6 +523,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._base_entry.set_hexpand(True)
         base_label.set_mnemonic_widget(self._base_entry)
         base_label.set_text_with_mnemonic("_API address")
+        label_group.add_widget(base_label)
         connection_grid.attach(base_label, 0, 0, 1, 1)
         connection_grid.attach(self._base_entry, 1, 0, 1, 1)
         self._base_url_hint = self._caption(
@@ -528,6 +541,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._key_entry.set_hexpand(True)
         key_label.set_mnemonic_widget(self._key_entry)
         key_label.set_text_with_mnemonic("API _key")
+        label_group.add_widget(key_label)
         connection_grid.attach(key_label, 0, 3, 1, 1)
         connection_grid.attach(self._key_entry, 1, 3, 1, 1)
 
@@ -552,6 +566,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._name_entry.set_hexpand(True)
         name_label.set_mnemonic_widget(self._name_entry)
         name_label.set_text_with_mnemonic("_Connection name")
+        label_group.add_widget(name_label)
         advanced_grid.attach(name_label, 0, 0, 1, 1)
         advanced_grid.attach(self._name_entry, 1, 0, 1, 1)
         protocol_label = Gtk.Label(label="Protocol", xalign=0)
@@ -562,6 +577,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._protocol_dropdown.set_hexpand(True)
         protocol_label.set_mnemonic_widget(self._protocol_dropdown)
         protocol_label.set_text_with_mnemonic("_Protocol")
+        label_group.add_widget(protocol_label)
         advanced_grid.attach(protocol_label, 0, 1, 1, 1)
         advanced_grid.attach(self._protocol_dropdown, 1, 1, 1, 1)
         self._protocol_help = self._caption(
@@ -600,6 +616,14 @@ class MainWindow(Gtk.ApplicationWindow):
         self._models_status = Gtk.Label(xalign=0)
         self._models_status.set_wrap(True)
         models_section.append(self._models_status)
+
+        self._models_error_details = Gtk.Expander(label="Details")
+        self._models_error_details.set_visible(False)
+        self._models_error_details.set_expanded(False)
+        self._models_error_detail_label = self._reading_label("Fetch error details")
+        self._models_error_detail_label.set_text("")
+        self._models_error_details.set_child(self._models_error_detail_label)
+        models_section.append(self._models_error_details)
 
         self._search = Gtk.SearchEntry()
         self._search.set_placeholder_text("Filter models")
@@ -671,21 +695,6 @@ class MainWindow(Gtk.ApplicationWindow):
         return models_section
 
     def _build_start_step(self, start_content: Gtk.Box) -> None:
-        self._test_settings_expander = Gtk.Expander()
-        settings_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        settings_header.set_hexpand(True)
-        settings_header.append(self._section_label("Test settings"))
-        self._test_settings_summary = Gtk.Label(xalign=1, hexpand=True)
-        self._test_settings_summary.set_ellipsize(Pango.EllipsizeMode.END)
-        self._test_settings_summary.set_width_chars(1)
-        self._test_settings_summary.add_css_class("dim-label")
-        settings_header.append(self._test_settings_summary)
-        self._test_settings_expander.set_label_widget(settings_header)
-        self._test_settings_expander.update_property([Gtk.AccessibleProperty.LABEL], ["Test settings"])
-        self._test_settings_expander.set_expanded(False)
-        self._test_settings_expander.connect("notify::expanded", self._on_test_settings_expanded)
-        settings_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        settings_content.set_margin_start(12)
         self._test_stack = Gtk.Stack()
         self._test_stack.set_vhomogeneous(False)
 
@@ -815,9 +824,7 @@ class MainWindow(Gtk.ApplicationWindow):
         fingerprints.append(self._bank_technical)
         self._test_stack.add_named(fingerprints, "fingerprints")
 
-        settings_content.append(self._test_stack)
-        self._test_settings_expander.set_child(settings_content)
-        start_content.append(self._test_settings_expander)
+        start_content.append(self._test_stack)
 
     def _discovery_scope(self) -> tuple[str, str, str]:
         profile = self._current_profile
@@ -2130,18 +2137,19 @@ class MainWindow(Gtk.ApplicationWindow):
     def _profile_display_names(self) -> list[str]:
         groups: dict[str, list[str]] = {}
         for profile in self._profiles:
-            groups.setdefault(profile.name, []).append(_safe_endpoint(profile.base_url))
+            groups.setdefault(_profile_display_name(profile), []).append(_safe_endpoint(profile.base_url))
         ordinals: dict[tuple[str, str], int] = {}
         names = []
         for profile in self._profiles:
-            label = profile.name
-            endpoints = groups[profile.name]
+            display = _profile_display_name(profile)
+            label = display
+            endpoints = groups[display]
             if len(endpoints) > 1:
                 safe = _safe_endpoint(profile.base_url)
                 endpoint = urllib.parse.urlsplit(safe)
                 label += f" — {endpoint.netloc}{endpoint.path}"
                 if endpoints.count(safe) > 1:
-                    key = (profile.name, safe)
+                    key = (display, safe)
                     ordinals[key] = ordinals.get(key, 0) + 1
                     label += f" ({ordinals[key]})"
             names.append(label)
@@ -2164,7 +2172,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._updating_profiles = False
         if self._profiles:
             profile = self._profiles[index]
-            self._profile_dropdown.set_tooltip_text(f"{profile.name}\n{_safe_endpoint(profile.base_url)}")
+            self._profile_dropdown.set_tooltip_text(_profile_tooltip(profile))
         else:
             self._profile_dropdown.set_tooltip_text(None)
         return index
@@ -2190,7 +2198,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._loading_profile_fields = False
         self._key_entry.set_text("")
         self._set_connection_status("")
-        self._profile_dropdown.set_tooltip_text(f"{profile.name}\n{_safe_endpoint(profile.base_url)}" if profile else None)
+        self._profile_dropdown.set_tooltip_text(_profile_tooltip(profile) if profile else None)
         self._show_key_status()
         self._update_controls()
         self._sync_connection_readiness(restoring=True)
@@ -2200,6 +2208,20 @@ class MainWindow(Gtk.ApplicationWindow):
         self._connection_status.set_visible(bool(text))
         if text:
             self._expand_connection()
+
+    def _has_connection_content(self) -> bool:
+        profile = self._current_profile
+        if profile is None:
+            return False
+        if len(self._profiles) > 1:
+            return True
+        return bool(
+            profile.name.strip()
+            or profile.base_url.strip()
+            or self._effective_key().strip()
+            or self._name_entry.get_text().strip()
+            or self._base_entry.get_text().strip()
+        )
 
     def _connection_needs_attention(self) -> bool:
         return (
@@ -2247,16 +2269,6 @@ class MainWindow(Gtk.ApplicationWindow):
             self._show_setup_step(step_key)
         else:
             self._refresh_setup_step_summaries()
-
-    def _on_test_settings_expanded(self, expander: Gtk.Expander, _pspec: Any) -> None:
-        if self._updating_test_settings:
-            return
-        if not expander.get_expanded() and self._bank_update_active:
-            self._updating_test_settings = True
-            try:
-                expander.set_expanded(True)
-            finally:
-                self._updating_test_settings = False
 
     def _expand_connection(self) -> None:
         self._fetch_focus_hint = False
@@ -2325,7 +2337,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._test_type_value() == "fingerprints":
             rounds = self._rounds_spin.get_value_as_int()
             timeout = self._detection_timeout_spin.get_value_as_int()
-            return f"{_count_text(rounds, 'round')} · {timeout}s timeout · {self._library_summary_text()}"
+            return f"{_count_text(rounds, 'round')} · Response wait limit: {timeout} s · {self._library_summary_text()}"
         runs = self._runs_spin.get_value_as_int()
         prompt = self._view_text(self._prompt_view).strip()
         prompt_kind = (
@@ -2353,12 +2365,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self._models_expander.update_property([Gtk.AccessibleProperty.DESCRIPTION], [models_text])
 
         settings_text = self._test_settings_summary_text()
-        self._test_settings_summary.set_text(settings_text)
-        self._test_settings_summary.set_tooltip_text(settings_text)
-        self._test_settings_summary.set_visible(True)
-        self._test_settings_summary.update_property([Gtk.AccessibleProperty.DESCRIPTION], [settings_text])
-        self._test_settings_expander.update_property([Gtk.AccessibleProperty.DESCRIPTION], [settings_text])
-
         start_text = f"{dict(TEST_OPTIONS)[self._test_type_value()]} · {settings_text}"
         self._start_step_summary.set_text(start_text)
         self._start_step_summary.set_tooltip_text(start_text)
@@ -2376,9 +2382,9 @@ class MainWindow(Gtk.ApplicationWindow):
         typed = self._key_entry.get_text().strip()
         profile = self._current_profile
         stored = profile is not None and bool(self._keys.get(profile.id))
-        self._key_entry.set_property("placeholder-text", "Saved key set" if stored else "")
+        self._key_entry.set_property("placeholder-text", "")
         self._key_entry.set_tooltip_text(
-            "Saved key set. Enter a new key to replace it." if stored else None
+            "Stored key. Enter a new key to replace it." if stored else None
         )
         if self._key_warning:
             status = "Keyring unavailable; keys are kept for this session only."
@@ -2409,7 +2415,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 self._updating_profiles = False
         profile = self._current_profile
         if profile is not None:
-            self._profile_dropdown.set_tooltip_text(f"{profile.name}\n{_safe_endpoint(profile.base_url)}")
+            self._profile_dropdown.set_tooltip_text(_profile_tooltip(profile))
 
     def _on_profile_selected(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
         if self._updating_profiles:
@@ -2435,11 +2441,13 @@ class MainWindow(Gtk.ApplicationWindow):
 
         name = self._name_entry.get_text().strip()
         if not name:
-            name = (
-                urllib.parse.urlparse(self._base_entry.get_text()).hostname
-                or "Untitled connection"
-            )
-            self._name_entry.set_text(name)
+            try:
+                hostname = urllib.parse.urlparse(self._base_entry.get_text().strip()).hostname
+            except ValueError:
+                hostname = None
+            name = hostname or ""
+            if name:
+                self._name_entry.set_text(name)
         profile.name = name
         profile.base_url = self._base_entry.get_text().strip()
         profile.protocol = self._protocol_value()
@@ -2458,7 +2466,7 @@ class MainWindow(Gtk.ApplicationWindow):
         key = self._key_entry.get_text().strip()
         if key:
             profile_id = profile.id
-            label = f"LLM Model Tester: {profile.name}"
+            label = f"LLM Model Tester: {_profile_display_name(profile)}"
             self._keys[profile_id] = key
             self._key_entry.set_text("")
             self._key_mutations.set(profile_id, label, key)
@@ -2514,7 +2522,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if profile is None:
             return
         dialog = Gtk.AlertDialog()
-        dialog.set_message(f'Delete saved connection "{profile.name}"?')
+        dialog.set_message(f'Delete saved connection "{_profile_display_name(profile)}"?')
         detail = "This removes the saved connection and its stored API key."
         if len(self._profiles) == 1:
             detail += " A new empty connection will replace it."
@@ -2613,6 +2621,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fetch_spinner.set_visible(True)
         self._fetch_spinner.start()
         self._fetch_button.set_label("Fetching…")
+        self._clear_models_error_details()
         self._models_status.set_text("Fetching models…")
         self._update_controls()
         threading.Thread(
@@ -2641,6 +2650,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fetch_spinner.set_visible(False)
         self._fetch_button.set_label("_Fetch models")
         message = "Model fetch cancelled. Existing models are unchanged."
+        self._clear_models_error_details()
         self._models_status.set_text(message)
         self._announce_status(message)
         self._update_controls()
@@ -2815,7 +2825,7 @@ class MainWindow(Gtk.ApplicationWindow):
             return detector_problem()
         buffer = self._prompt_view.get_buffer()
         if not buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True).strip():
-            return "Enter a prompt in Test settings."
+            return "Enter a prompt to start."
         return None
 
     def _focus_requirement(self) -> None:
@@ -2835,6 +2845,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 self._announce_status(requirement)
             return
         if not self._checked_models():
+            self._clear_models_error_details()
             self._models_status.set_text(requirement or "")
             self._show_setup_step("models")
             self._focus_models()
@@ -2844,7 +2855,6 @@ class MainWindow(Gtk.ApplicationWindow):
         prompt = self._view_text(self._prompt_view).strip()
         if (requirement and self._test_type_value() == "latency" and not prompt):
             self._show_setup_step("start")
-            self._test_settings_expander.set_expanded(True)
             self._prompt_view.grab_focus()
             self._announce_status(requirement)
             return
@@ -3345,6 +3355,11 @@ class MainWindow(Gtk.ApplicationWindow):
         self._show_key_status()
         self._update_controls()
 
+    def _clear_models_error_details(self) -> None:
+        self._models_error_details.set_expanded(False)
+        self._models_error_details.set_visible(False)
+        self._models_error_detail_label.set_text("")
+
     def _finish_model_fetch(self, scope: tuple[str, str, str]) -> bool:
         self._fetching = False
         self._fetch_focus_hint = False
@@ -3355,6 +3370,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._update_controls()
         if scope != self._discovery_scope():
             self._expand_connection()
+            self._clear_models_error_details()
             self._models_status.set_text("The connection changed. Fetch models again.")
             return False
         return True
@@ -3362,6 +3378,7 @@ class MainWindow(Gtk.ApplicationWindow):
     def _handle_models_ok(self, models: list[DiscoveredModel], scope: tuple[str, str, str]) -> None:
         if not self._finish_model_fetch(scope):
             return
+        self._clear_models_error_details()
         self._models_fetched_count = len(models)
         self._rebuild_models([model.id for model in models])
         self._fetch_focus_hint = bool(models)
@@ -3386,10 +3403,11 @@ class MainWindow(Gtk.ApplicationWindow):
                     GLib.idle_add(self._reveal_models)
         else:
             self._fetch_focus_hint = False
-            self._expand_connection()
-            self._models_status.set_text(
-                "No models returned. Check the API address and API key, then try Fetch models again."
-            )
+            self._show_setup_step("models")
+            message = "No models returned. Check the API address and API key, then try Fetch models again."
+            self._models_status.set_text(message)
+            self._announce_status(message)
+            self._fetch_button.grab_focus()
 
     def _clear_fetch_focus_hint(self) -> None:
         if self._fetch_focus_hint:
@@ -3399,8 +3417,13 @@ class MainWindow(Gtk.ApplicationWindow):
     def _handle_models_error(self, message: str, scope: tuple[str, str, str]) -> None:
         if not self._finish_model_fetch(scope):
             return
-        self._expand_connection()
-        self._models_status.set_text(message)
+        self._show_setup_step("models")
+        self._models_status.set_text(FETCH_ERROR)
+        self._models_error_detail_label.set_text(message)
+        self._models_error_details.set_expanded(False)
+        self._models_error_details.set_visible(True)
+        self._announce_status(FETCH_ERROR)
+        self._fetch_button.grab_focus()
 
     def _handle_progress(self, progress: Progress) -> None:
         self._progress.set_fraction(progress.completed / progress.total if progress.total else 0.0)
@@ -3490,7 +3513,6 @@ class MainWindow(Gtk.ApplicationWindow):
                 or self._bank_current):
             return
         self._show_setup_step("start")
-        self._test_settings_expander.set_expanded(True)
         self._cancel_bank_timer()
         self._bank_update_generation += 1
         generation = self._bank_update_generation
@@ -3522,11 +3544,7 @@ class MainWindow(Gtk.ApplicationWindow):
             summary + ("\n" + self._bank_status_message if self._bank_status_message else "")
         )
         self._bank_status_label.set_tooltip_text(tooltip)
-        self._bank_technical_label.set_text(
-            f"Fingerprint library version: {version}.\n"
-            "After an in-app update, run pnpm install in llm-model-tester/ once to refresh the lockfile.\n"
-            "Close other app instances and do not run a package manager during an update."
-        )
+        self._bank_technical_label.set_text(f"Fingerprint library version: {version}.")
         self._refresh_setup_step_summaries()
 
     def _handle_bank_progress(self, generation: int, progress: UpdateProgress) -> None:
@@ -3545,7 +3563,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._bank_current = False
             self._bank_status_message = (
                 "A newer fingerprint library is available. "
-                "Choose Update library to install it. Close other app windows first."
+                "Choose Update library to install it. Close other LLM Model Tester windows before updating."
             )
         elif progress.kind == "current":
             self._bank_current = True
@@ -3775,6 +3793,7 @@ class MainWindow(Gtk.ApplicationWindow):
         busy = (self._bank_update_active or self._bank_close_pending or self._queue_active
                 or self._replacement_pending or self._close_review_dialog is not None)
         self._bank_update_button.set_visible(not self._bank_current)
+        self._delete_button.set_visible(self._has_connection_content())
         self._bank_update_button.set_sensitive(not busy and not self._bank_check_active
                                                and not self._fetching)
         self._refresh_close_review()

@@ -176,7 +176,7 @@ def detector_problem() -> str | None:
     if shutil.which("node") is None:
         return "Fingerprint detector requires Node.js 22+ on PATH."
     if not FPD_SCRIPT.is_file():
-        return "Fingerprint detector is not installed. Run pnpm install in llm-model-tester."
+        return "Fingerprint detector is not installed. Reinstall LLM Model Tester, then try again."
     if not FPD_STALL_GUARD.is_file():
         return "Fingerprint stall guard is missing. Restore llm_model_tester/fpd_stall_guard.cjs."
     return None
@@ -417,7 +417,7 @@ class FingerprintSession:
         message = ""
         try:
             if not self._api_key:
-                raise ValueError("Fingerprint detection requires an API key. Enter one or use a profile with a stored key.")
+                raise ValueError("Fingerprint detection requires an API key. Enter one or use a connection with a stored key.")
             for model in self.models:
                 if self.stopping:
                     reason = "stopped"
