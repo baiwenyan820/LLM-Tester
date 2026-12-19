@@ -44,9 +44,12 @@ installation; initial installation still requires the command above.
 
 Fingerprint setup shows the installed version, library build date, and model count.
 The app checks for a newer release in the background; successful checks are cached
-for six hours. A failed check does not mean the library is current. Choose the
-update button to download and install the complete detector package, not just its
-reference data. Progress reports downloading, verification, and installation.
+for six hours and a failed check does not mean the library is current. Choose
+**Check for updates** to perform a fresh check and install a newer release
+immediately. The complete detector package is downloaded and installed, not just
+its reference data; progress reports downloading, verification, and installation.
+The updated library applies on the next detection, and the old package entry is
+removed after the new link and pins are verified.
 
 Updates wait until tests and replacement/close reviews are inactive. While an
 update runs, Start, Fetch, replacement, and report actions are unavailable. Closing

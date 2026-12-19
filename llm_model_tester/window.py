@@ -28,7 +28,6 @@ from .fingerprint import (
     ModelDetection,
     UpdateProgress,
     detector_problem,
-    update_available,
 )
 from .profiles import (
     LastConfig,
@@ -171,7 +170,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self._bank_update_generation = 0
         self._bank_update_active = False
         self._bank_check_active = False
-        self._bank_update_pending: str = ""
         self._bank_installed: InstalledBank | None = None
         self._bank_check_source = 0
         self._bank_close_pending = False
@@ -652,8 +650,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._bank_status_label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self._bank_status_label.set_selectable(True)
         self._bank_status_label.set_hexpand(True)
-        self._bank_update_button = Gtk.Button(label="Update fingerprint library")
-        self._bank_update_button.set_sensitive(False)
+        self._bank_update_button = Gtk.Button(label="Check for updates")
         self._bank_update_button.set_valign(Gtk.Align.START)
         self._bank_update_button.connect("clicked", self._on_bank_update)
         bank_header.append(self._bank_status_label)
@@ -3122,8 +3119,7 @@ class MainWindow(Gtk.ApplicationWindow):
     def _on_bank_update(self, _button: Gtk.Button) -> None:
         if (self._bank_disposed or self._bank_update_active or self._bank_check_active
                 or self._bank_close_pending or self._queue_active or self._fetching
-                or self._replacement_pending or self._close_review_dialog is not None
-                or not self._bank_update_pending):
+                or self._replacement_pending or self._close_review_dialog is not None):
             return
         self._cancel_bank_timer()
         self._bank_update_generation += 1
@@ -3164,20 +3160,18 @@ class MainWindow(Gtk.ApplicationWindow):
                   "verifying": "Verifying fingerprint library…",
                   "installing": "Installing fingerprint library…"}
         if progress.kind == "available":
-            self._bank_update_pending = progress.latest_version
-            self._bank_status_message = f"Fingerprint library {progress.latest_version} is available. Close other app instances and package managers before updating."
+            self._bank_status_message = (
+                f"Fingerprint library {progress.latest_version} is available. "
+                "Choose Check for updates to install it; close other app instances and package managers first."
+            )
         elif progress.kind == "current":
-            self._bank_update_pending = ""
             self._bank_status_message = "The installed fingerprint library is current."
         elif progress.kind == "done":
-            self._bank_update_pending = ""
             self._bank_status_message = progress.message or (
                 f"Updated the fingerprint library to {progress.installed_version}. "
                 "Run pnpm install in llm-model-tester/ once to refresh the lockfile; "
                 "until then the app uses the updated library directly.")
         elif progress.kind in ("failed", "cleanup_failed"):
-            if progress.kind == "cleanup_failed":
-                self._bank_update_pending = ""
             self._bank_status_message = progress.message or "Fingerprint library update unavailable."
         else:
             self._bank_status_message = progress.message or phases.get(progress.kind, "")
@@ -3193,8 +3187,6 @@ class MainWindow(Gtk.ApplicationWindow):
             self._bank_check_active = False
             self._bank_update_session = None
             self._bank_progress.set_visible(False)
-            if self._bank_installed and not update_available(self._bank_installed.version, self._bank_update_pending):
-                self._bank_update_pending = ""
             self._announce_status(self._bank_status_message)
         self._refresh_bank_status()
         self._update_controls()
@@ -3397,8 +3389,8 @@ class MainWindow(Gtk.ApplicationWindow):
     def _update_controls(self) -> None:
         busy = (self._bank_update_active or self._bank_close_pending or self._queue_active
                 or self._replacement_pending or self._close_review_dialog is not None)
-        self._bank_update_button.set_sensitive(bool(self._bank_update_pending) and not busy
-                                               and not self._bank_check_active and not self._fetching)
+        self._bank_update_button.set_sensitive(not busy and not self._bank_check_active
+                                               and not self._fetching)
         self._refresh_close_review()
         for widget in (
             self._profile_dropdown,

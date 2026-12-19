@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       lmfpd:
-        specifier: 0.0.1796327400986
-        version: 0.0.1796327400986
+        specifier: 0.0.1797620751605
+        version: 0.0.1797620751605
 
 packages:
 
@@ -107,8 +107,8 @@ packages:
     engines: {node: '>=20'}
     hasBin: true
 
-  lmfpd@0.0.1796327400986:
-    resolution: {integrity: sha512-s84ilTcovJnEfppq8fjP82MSbsoeUZm3R5bvaEnpEpnbovUTI1fztH41JmkLA82psyUEVgSuwIGc45WbvIsSxg==}
+  lmfpd@0.0.1797620751605:
+    resolution: {integrity: sha512-ghyCanG9XDPMwT8dHJVXotiDmWiFwAwCYNKK/CCzI2SvgQXGuQrLWrCUCFd3+wtYWFiqhMTX0pzIbvD0hqZMTw==}
     engines: {bun: '>=1.4.4', node: '>=22'}
     hasBin: true
 
@@ -299,7 +299,7 @@ snapshots:
 
   is-in-ci@2.0.0: {}
 
-  lmfpd@0.0.1796327400986:
+  lmfpd@0.0.1797620751605:
     dependencies:
       ink: 7.1.1(react@19.3.0)
       react: 19.3.0

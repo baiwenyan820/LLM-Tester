@@ -5014,8 +5014,7 @@ class BankUpdateUITests(UITestCase):
     def updating_window(self, results=False):
         win = self.ready_window(mode="fingerprints")
         self.start_check(win)
-        win._bank_update_pending = self.NEW
-        win._on_bank_update(win._bank_update_button)
+        win._bank_update_button.emit("clicked")
         if results:
             win._detection_results = [parsed()]
             win._capture_snapshot("fingerprints", "https://first.test/v1", ["model-a"], win._current_test_settings("fingerprints"))
@@ -5026,6 +5025,19 @@ class BankUpdateUITests(UITestCase):
         session.running = kind not in ("done", "current", "failed", "cleanup_failed", "available")
         session.emit(UpdateProgress(kind, **fields))
         win._drain_events()
+
+    def test_button_sensitive_at_idle_and_starts_fresh_check_without_available(self):
+        win = self.ready_window()
+        win._cancel_bank_timer()
+        self.assertEqual(win._bank_update_button.get_label(), "Check for updates")
+        self.assertTrue(win._bank_update_button.get_sensitive())
+        self.assertIsNone(win._bank_update_session)
+        win._bank_update_button.emit("clicked")
+        session = win._bank_update_session
+        self.assertIsNotNone(session)
+        self.assertTrue(session.running)
+        self.assertTrue(win._bank_update_active)
+        self.assertFalse(win._bank_update_button.get_sensitive())
 
     def test_startup_timer_loading_accessibility_and_iso_date(self):
         with self.accessible_calls() as calls, mock.patch.object(window.GLib, "timeout_add", return_value=0) as timer:
@@ -5079,7 +5091,8 @@ class BankUpdateUITests(UITestCase):
         self.assertTrue(win._queue_active)
         check = win._bank_update_session
         self.emit(win, check, "available", installed_version=self.OLD, latest_version=self.NEW)
-        self.assertEqual(win._bank_update_pending, self.NEW)
+        self.assertIn(self.NEW, win._bank_status_label.get_text())
+        self.assertIn("Choose Check for updates to install it", win._bank_status_label.get_text())
         self.assertFalse(win._bank_update_button.get_sensitive())
         with mock.patch.object(window, "FingerprintBankUpdateSession") as session:
             win._on_bank_update(win._bank_update_button)
@@ -5089,7 +5102,6 @@ class BankUpdateUITests(UITestCase):
     def test_update_guarded_during_replacement_close_review_and_fetch(self):
         win = self.ready_window()
         self.start_check(win)
-        win._bank_update_pending = self.NEW
         for state in ("_replacement_pending", "_fetching"):
             with self.subTest(state=state):
                 setattr(win, state, True)
@@ -5155,7 +5167,7 @@ class BankUpdateUITests(UITestCase):
         self.emit(win, win._bank_update_session, "cleanup_failed", installed_version=self.NEW,
                   built_at="2026-12-14T00:00:00Z", models=44, message=warning)
         self.assertTrue(win._bank_status_label.get_text().endswith(warning))
-        self.assertFalse(win._bank_update_button.get_sensitive())
+        self.assertTrue(win._bank_update_button.get_sensitive())
         self.assertFalse(win._bank_progress.get_visible())
 
     def test_success_shows_new_bank_and_lockfile_guidance(self):
@@ -5167,7 +5179,7 @@ class BankUpdateUITests(UITestCase):
         self.assertIn("44 models", text)
         self.assertIn("Run pnpm install in llm-model-tester/ once", text)
         self.assertTrue(win._start_button.get_sensitive())
-        self.assertEqual(win._bank_update_pending, "")
+        self.assertTrue(win._bank_update_button.get_sensitive())
 
     def test_accepted_close_waits_for_cleanup_and_actually_closes(self):
         for results in (False, True):
@@ -5278,8 +5290,7 @@ class BankUpdateUITests(UITestCase):
                     if check_only:
                         win._bank_startup_check()
                     else:
-                        win._bank_update_pending = self.NEW
-                        win._on_bank_update(win._bank_update_button)
+                        win._bank_update_button.emit("clicked")
                     self.pump_until(entered.is_set, "injected worker start")
                     session = win._bank_update_session
                     win.present()
@@ -5295,7 +5306,7 @@ class BankUpdateUITests(UITestCase):
                 self.assertEqual(worker_threads[0], worker_threads[1])
                 self.assertNotEqual(worker_threads[0], threading.get_ident())
 
-    def test_available_requires_explicit_update_and_current_clears_pending(self):
+    def test_available_and_current_update_status_without_gating_button(self):
         win = self.ready_window()
         win._cancel_bank_timer()
         with mock.patch.object(FakeBankUpdateSession, "check_only"):
@@ -5306,10 +5317,11 @@ class BankUpdateUITests(UITestCase):
         self.assertFalse(win._bank_update_active)
         self.assertTrue(win._bank_update_button.get_sensitive())
         self.assertIn(self.NEW, win._bank_status_label.get_text())
+        self.assertIn("Choose Check for updates to install it", win._bank_status_label.get_text())
         win._on_bank_update(win._bank_update_button)
         self.emit(win, win._bank_update_session, "current", installed_version=self.OLD, models=42)
-        self.assertEqual(win._bank_update_pending, "")
-        self.assertFalse(win._bank_update_button.get_sensitive())
+        self.assertIn("The installed fingerprint library is current.", win._bank_status_label.get_text())
+        self.assertTrue(win._bank_update_button.get_sensitive())
 
     def test_destroy_cancels_timer_stops_worker_and_ignores_stale_events(self):
         win = self.ready_window()
