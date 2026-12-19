@@ -2123,11 +2123,7 @@ class FingerprintBankUpdateSession:
         else:
             self._emit_terminal(UpdateProgress(
                 "done", percent=100, **fields,
-                message=(
-                    f"Updated the fingerprint library to {new_bank.version}. "
-                    "Run pnpm install in llm-model-tester/ once to refresh the lockfile; "
-                    "until then the app uses the updated library directly."
-                ),
+                message="Fingerprint library updated. The app is using the new library.",
             ))
         return True
 

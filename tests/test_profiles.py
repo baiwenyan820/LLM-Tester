@@ -36,7 +36,7 @@ class ProfileFileTests(unittest.TestCase):
     def test_new_profile(self) -> None:
         profile = new_profile()
         self.assertRegex(profile.id, r"^[0-9a-f]{32}$")
-        self.assertEqual(profile.name, "New profile")
+        self.assertEqual(profile.name, "New connection")
         self.assertEqual(profile.base_url, "")
 
     def test_round_trip_and_permissions(self) -> None:
@@ -190,7 +190,7 @@ class ProfileFileTests(unittest.TestCase):
                 self.assertEqual(backups[0].read_bytes(), original)
                 self.assertEqual(
                     warning,
-                    f"Profiles file was corrupt; backed up to {backups[0]}.",
+                    f"Saved connections file was corrupt; backed up to {backups[0]}.",
                 )
 
     def test_load_os_error_propagates(self) -> None:

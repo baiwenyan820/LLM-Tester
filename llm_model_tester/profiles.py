@@ -51,7 +51,7 @@ class LastConfig:
     selected_models: tuple[str, ...] = ()
 
 
-def new_profile(name: str = "New profile", base_url: str = "") -> Profile:
+def new_profile(name: str = "New connection", base_url: str = "") -> Profile:
     return Profile(uuid.uuid4().hex, name, base_url)
 
 
@@ -84,7 +84,7 @@ def _backup_corrupt(path: Path) -> str:
     stamp = datetime.now().strftime(_CORRUPT_SUFFIX_FORMAT)
     backup = path.with_name(f"{path.name}.corrupt-{stamp}")
     os.replace(path, backup)
-    return f"Profiles file was corrupt; backed up to {backup}."
+    return f"Saved connections file was corrupt; backed up to {backup}."
 
 
 def load_profiles(path: Path = PROFILES_PATH) -> tuple[list[Profile], str | None]:

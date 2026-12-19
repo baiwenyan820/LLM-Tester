@@ -425,7 +425,7 @@ class WindowConfigTests(UITestCase):
             self.assertEqual(win._connection_status.get_text(), "")
             self.assertFalse(win._connection_status.get_visible())
             self.assertIn(
-                "Last configuration restored; the saved profile no longer exists.",
+                "Last configuration restored; the saved connection no longer exists.",
                 win._profile_caption.get_text(),
             )
             self.assertNotIn(
@@ -470,16 +470,16 @@ class WindowConfigTests(UITestCase):
         state = FakeState(make_profiles(), LastConfig(profile_id="f" * 32))
 
         def load_with_warning():
-            return list(state.profiles), "Profiles file was corrupt; backed up."
+            return list(state.profiles), "Saved connections file was corrupt; backed up."
 
         with self.patches(state, load_profiles=load_with_warning):
             _app, win = self.make_window()
             self.assertEqual(
                 win._connection_status.get_text(),
-                "Profiles file was corrupt; backed up.",
+                "Saved connections file was corrupt; backed up.",
             )
             self.assertIn(
-                "Last configuration restored; the saved profile no longer exists.",
+                "Last configuration restored; the saved connection no longer exists.",
                 win._profile_caption.get_text(),
             )
             self.assertEqual(win._current_profile.id, "a" * 32)
@@ -621,7 +621,7 @@ class ModeTests(UITestCase):
         self.assertNotIn("Required for fingerprint detection", win._key_status.get_text())
         self.assertEqual(
             win._key_entry.get_property("placeholder-text"),
-            "Required for fingerprint detection",
+            "Saved key set",
         )
         self.assertEqual(
             win._stop_button.get_tooltip_text(),
@@ -637,7 +637,7 @@ class ModeTests(UITestCase):
         self.assertEqual(win._key_status.get_text(), "Key stored securely.")
         self.assertNotIn("Required for fingerprint detection", win._key_status.get_text())
         self.assertEqual(
-            win._key_entry.get_property("placeholder-text"), "Optional for local servers"
+            win._key_entry.get_property("placeholder-text"), "Saved key set"
         )
         self.assertEqual(
             win._stop_button.get_tooltip_text(),
@@ -646,6 +646,7 @@ class ModeTests(UITestCase):
 
     def test_key_status_combines_fingerprint_requirement_and_effective_key(self) -> None:
         win = self.ready_window(mode="fingerprints", key=None)
+        self.assertEqual(win._key_entry.get_property("placeholder-text"), "")
         self.assertEqual(
             win._key_status.get_text(),
             "No saved key. Required for fingerprint detection.",
@@ -698,8 +699,15 @@ class ReadinessTests(UITestCase):
         win._load_profile_fields(win._current_profile)
         self.assertFalse(win._connection_expander.get_expanded())
         self.assertEqual(win._key_entry.get_text(), "")
-        with mock.patch.object(win._key_mutations, "clear"):
+        dialog_mock = mock.MagicMock()
+        with mock.patch.object(window.Gtk, "AlertDialog", return_value=dialog_mock), \
+                mock.patch.object(win._key_mutations, "clear") as clear:
             win._on_forget_key(win._forget_button)
+            dialog_mock.set_message.assert_called_once_with("Forget API key?")
+            choice = mock.Mock()
+            choice.choose_finish.return_value = 1
+            win._on_forget_key_choice(choice, None)
+        clear.assert_called_once_with(win._current_profile.id)
         self.assertTrue(win._connection_expander.get_expanded())
         self.assertEqual(win._start_requirement(), KEY_REQUIRED)
         self.assertFalse(win._start_button.get_sensitive())
@@ -855,7 +863,7 @@ class ReadinessTests(UITestCase):
                 win._models_placeholder_label.get_text(),
                 "No models are available to select. Check the message above, then fetch again.",
             )
-            self.assertEqual(win._models_count.get_text(), "0 shown · 0 selected")
+            self.assertEqual(win._models_count.get_text(), "")
             self.assertEqual(win._start_hint.get_text(), FETCH_MODELS)
             win.destroy()
 
@@ -1134,7 +1142,7 @@ class ReadinessTests(UITestCase):
         self.assertFalse(win._test_settings_expander.get_expanded())
 
         win._models_expander.set_expanded(False)
-        self.assertTrue(win._models_expander.get_expanded())
+        self.assertFalse(win._models_expander.get_expanded())
         self.assertFalse(win._connection_expander.get_expanded())
         win._connection_expander.set_expanded(True)
         self.assertEqual(win._setup_step, "connection")
@@ -1219,6 +1227,7 @@ class ReadinessTests(UITestCase):
         win._handle_keys_loaded(({}, None))
         win._refresh_connection_summary()
         self.assertNotIn("First", win._connection_summary.get_text())
+        self.assertNotIn("Chat Completions", win._connection_summary.get_text())
         self.assertIn("https://first.test/v1", win._connection_summary.get_text())
 
     def test_unfetched_and_empty_discovery_focus_retry_fetch(self) -> None:
@@ -1360,7 +1369,7 @@ class ScopeAndFooterTests(UITestCase):
         self.assertEqual(win._selected_list.get_text(), "")
 
     def test_scope_count_formatter_covers_hidden_and_empty_selection(self) -> None:
-        self.assertEqual(window._scope_count_text(0, 0, 0), "0 shown · 0 selected")
+        self.assertEqual(window._scope_count_text(0, 0, 0), "")
         self.assertEqual(window._scope_count_text(1, 6, 5), "1 shown · 6 selected · 5 selected hidden by filter")
         self.assertEqual(window._scope_count_text(6, 6, 0), "6 shown · 6 selected")
 
@@ -1495,6 +1504,9 @@ class BulkFilterTests(UITestCase):
             self.assertEqual(win._models_placeholder_label.get_text(), NO_MATCH)
             self.assertTrue(win._models_placeholder_label.get_wrap())
             self.assertTrue(win._clear_filter_button.get_visible())
+            self.assertEqual(win._clear_filter_button.get_halign(), Gtk.Align.START)
+            self.assertFalse(win._select_all_button.get_sensitive())
+            self.assertFalse(win._clear_models_button.get_sensitive())
             self.assertEqual(win._checked_models(), ["beta"])
             self.assertEqual(win._models_count.get_text(), "0 shown · 1 selected · 1 selected hidden by filter")
             self.assertEqual(win._start_hint.get_text(), "Selected: beta")
@@ -1529,19 +1541,49 @@ class ForgetKeyTests(UITestCase):
             self.assertFalse(win._forget_button.get_sensitive())
             win._key_entry.set_text("typed")
             self.assertTrue(win._forget_button.get_sensitive())
-            win._forget_button.emit("clicked")
+            dialog_mock = mock.MagicMock()
+            with mock.patch.object(window.Gtk, "AlertDialog", return_value=dialog_mock):
+                win._forget_button.emit("clicked")
+            dialog_mock.set_message.assert_called_once_with("Forget API key?")
+            dialog_mock.set_detail.assert_called_once_with(
+                "The key will be removed from this connection. "
+                "You will need to enter it again to use it."
+            )
+            dialog_mock.set_buttons.assert_called_once_with(["Cancel", "Forget key"])
+            dialog_mock.set_cancel_button.assert_called_once_with(0)
+            dialog_mock.set_default_button.assert_called_once_with(0)
+            dialog_mock.choose.assert_called_once()
+
+            cancel = mock.Mock()
+            cancel.choose_finish.return_value = 0
+            win._on_forget_key_choice(cancel, None)
+            self.assertEqual(win._key_entry.get_text(), "typed")
+            self.assertEqual(win._key_status.get_text(), "Key entered. It will be saved when you leave this field.")
+
+            forget = mock.Mock()
+            forget.choose_finish.return_value = 1
+            win._on_forget_key_choice(forget, None)
             self.assertEqual(win._key_entry.get_text(), "")
             self.assertFalse(win._forget_button.get_sensitive())
             self.assertEqual(win._key_status.get_text(), "No saved key. Required for fingerprint detection.")
+            self.assertEqual(win._key_entry.get_property("placeholder-text"), "")
 
             win._keys[profile.id] = "stored"
             win._show_key_status()
             win._update_controls()
             self.assertTrue(win._forget_button.get_sensitive())
             self.assertEqual(win._key_status.get_text(), "Key stored securely.")
+            self.assertEqual(win._key_entry.get_property("placeholder-text"), "Saved key set")
+            self.assertEqual(
+                win._key_entry.get_tooltip_text(),
+                "Saved key set. Enter a new key to replace it.",
+            )
             win._forget_button.emit("clicked")
+            self.assertIn(profile.id, win._keys)
+            win._on_forget_key_choice(forget, None)
             self.assertNotIn(profile.id, win._keys)
             self.assertFalse(win._forget_button.get_sensitive())
+            self.assertEqual(win._key_entry.get_property("placeholder-text"), "")
             win.destroy()
 
     def test_forget_key_is_disabled_while_busy(self) -> None:
@@ -3999,24 +4041,28 @@ class SelectionContrastTests(UITestCase):
             "theme_selected_fg_color": (1.0, 1.0, 1.0),
             "theme_text_color": (0.0, 0.0, 0.0), "theme_base_color": (1.0, 1.0, 1.0),
         }
+        placeholder = (
+            f".{win._window_css_class} entry > text > placeholder "
+            "{ opacity: 0.55; font-style: italic; }"
+        )
         with mock.patch.object(win, "_theme_color", side_effect=colors.get), \
                 mock.patch.object(win, "_active_theme_name", return_value="Adwaita"), \
                 mock.patch.object(win._selection_provider, "load_from_string") as load:
             win._refresh_selection_contrast()
             css = load.call_args.args[0]
-            self.assertEqual(css, f"{window.COMPACT_TABS_CSS}\n.{win._selection_class} row:selected label {{ color: rgb(0, 0, 0); }}")
+            self.assertEqual(css, f"{window.COMPACT_TABS_CSS}\n{placeholder}\n.{win._selection_class} row:selected label {{ color: rgb(0, 0, 0); }}")
             for listbox in (win._results_list, win._fp_list):
                 self.assertTrue(listbox.has_css_class(win._selection_class))
             colors["theme_selected_bg_color"] = tuple(value / 255 for value in (21, 83, 158))
             win._refresh_selection_contrast()
-            load.assert_called_with(window.COMPACT_TABS_CSS)
+            load.assert_called_with(f"{window.COMPACT_TABS_CSS}\n{placeholder}")
             colors["theme_selected_bg_color"] = None
             win._refresh_selection_contrast()
-            load.assert_called_with(window.COMPACT_TABS_CSS)
+            load.assert_called_with(f"{window.COMPACT_TABS_CSS}\n{placeholder}")
             colors["theme_selected_bg_color"] = (0.0, 0.0, 0.0)
             colors["theme_selected_fg_color"] = None
             win._refresh_selection_contrast()
-            load.assert_called_with(window.COMPACT_TABS_CSS)
+            load.assert_called_with(f"{window.COMPACT_TABS_CSS}\n{placeholder}")
 
 
 
@@ -4025,6 +4071,7 @@ class SelectionContrastTests(UITestCase):
         self.assertTrue(win.has_css_class(win._window_css_class))
         expected = (
             f"{window.COMPACT_TABS_CSS}\n"
+            f".{win._window_css_class} entry > text > placeholder {{ opacity: 0.55; font-style: italic; }}\n"
             f".{win._window_css_class} scrollbar.vertical slider {{ min-width: 8px; }}\n"
             f".{win._window_css_class} scrollbar.horizontal slider {{ min-height: 8px; }}"
         )
@@ -4334,21 +4381,27 @@ class ConnectionRefinementTests(UITestCase):
         win._base_entry.set_text("https://user:pass@edited.test/v2?token=secret#fragment")
         with mock.patch.object(win, "_commit_current_profile") as commit:
             win._connection_expander.set_expanded(False)
-            self.assertTrue(win._connection_expander.get_expanded())
+            self.assertFalse(win._connection_expander.get_expanded())
             win._show_setup_step("models")
         commit.assert_not_called()
         self.assertIs(win._current_profile, profile)
         self.assertFalse(win._connection_expander.get_expanded())
         self.assertTrue(win._models_expander.get_expanded())
         text = win._connection_summary.get_text()
-        for value in ("https://edited.test/v2", "Chat Completions", win._key_status.get_text()):
+        for value in ("https://edited.test/v2", win._key_status.get_text()):
             self.assertIn(value, text)
+        self.assertNotIn("Chat Completions", text)
         for value in ("private-key", "user:pass", "token:secret", "token=secret", "#fragment"):
             self.assertNotIn(value, text)
         self.assertNotIn("Edited", text)
         self.assertEqual(win._connection_summary.get_tooltip_text(), text)
         self.assertTrue(win._connection_summary.get_visible())
         self.assertFalse(win._models_summary.get_visible())
+        win._protocol_dropdown.set_selected(1)
+        win._refresh_connection_summary()
+        self.assertIn("Responses", win._connection_summary.get_text())
+        win._protocol_dropdown.set_selected(0)
+        win._refresh_connection_summary()
         win._queue_active = True
         win._update_controls()
         self.assertTrue(win._connection_expander.get_sensitive())
@@ -4455,7 +4508,7 @@ class CloseReviewTests(UITestCase):
         self.assertEqual(dialog.copy_buttons["latency"].get_label(), "Copy speed report")
         self.assertEqual(dialog.copy_buttons["fingerprints"].get_label(), "Copy fingerprint report")
         self.assertTrue(all(button.get_sensitive() for button in dialog.copy_buttons.values()))
-        for text in ("Your profiles and settings are saved.", "cannot be recovered after closing.",
+        for text in ("Your connections and settings are saved.", "cannot be recovered after closing.",
                      "Copy a report first", "prompts, generated text, metadata, and keys."):
             self.assertIn(text, dialog.warning.get_text())
         self.assertFalse(win._base_entry.get_sensitive())
@@ -4706,7 +4759,7 @@ class ReplacementReviewTests(UITestCase):
         self.assertNotIn("Full prompt", self.preview_text(dialog))
         self.assertFalse(dialog.prompts_expander.get_expanded())
         self.assertEqual(dialog.cancel_button.get_parent().get_halign(), Gtk.Align.END)
-        for value in ("Profile: Profile [redacted]", "Endpoint: https://first.test/v1", "Protocol: Responses",
+        for value in ("Connection: Profile [redacted]", "Endpoint: https://first.test/v1", "Protocol: Responses",
                       "Models: model-a, hidden-[redacted]", "Full prompt\nSecond line [redacted]",
                       "Runs per model: 3", "Max reply length (tokens): 512",
                       "Stop if no data arrives (s): 25.0", "Maximum time per run (s): 90.0",
@@ -5000,7 +5053,7 @@ class RemainingCritiqueRegressionTests(UITestCase):
                     win._refresh_connection_summary()
                     text = win._connection_summary.get_text()
                     self.assertIn("https://first.test/v1", text)
-                    self.assertIn("Chat Completions", text)
+                    self.assertNotIn("Chat Completions", text)
                     if expanded:
                         self.assertNotIn(win._key_status.get_text(), text)
                         self.assertFalse(win._connection_summary.get_visible())
@@ -5013,6 +5066,10 @@ class RemainingCritiqueRegressionTests(UITestCase):
                     for secret in ("private-key", "user:pass", "token=secret", "#fragment"):
                         self.assertNotIn(secret, text)
         win._key_warning = None
+        win._protocol_dropdown.set_selected(1)
+        win._refresh_connection_summary()
+        self.assertIn("Responses", win._connection_summary.get_text())
+        win._protocol_dropdown.set_selected(0)
         win._test_type.set_selected(0)
         win._keys.clear()
         win._show_key_status()
@@ -5172,20 +5229,29 @@ class SetupOverhaulRegressionTests(UITestCase):
             ("models", win._models_expander),
             ("start", win._start_expander),
         )
-        for step_key, expander in steps:
-            if not expander.get_expanded():
-                expander.set_expanded(True)
+        for index, (step_key, expander) in enumerate(steps):
+            win._show_setup_step(step_key)
             self.assertEqual(win._setup_step, step_key)
             self.assertEqual(
                 [key for key, widget in steps if widget.get_expanded()],
                 [step_key],
             )
             expander.set_expanded(False)
-            self.assertTrue(expander.get_expanded())
+            self.assertFalse(expander.get_expanded())
             self.assertEqual(
                 [key for key, widget in steps if widget.get_expanded()],
-                [step_key],
+                [],
             )
+            self.assertTrue(win._connection_summary.get_visible())
+            self.assertTrue(win._models_summary.get_visible())
+            self.assertTrue(win._start_step_summary.get_visible())
+            other_key, other = steps[(index + 1) % len(steps)]
+            other.set_expanded(True)
+            self.assertEqual(
+                [key for key, widget in steps if widget.get_expanded()],
+                [other_key],
+            )
+            self.assertEqual(win._setup_step, other_key)
         win.destroy()
 
     def test_test_settings_summary_tracks_library_rounds_prompt_and_stays_visible(self):
@@ -5293,14 +5359,22 @@ class SetupOverhaulRegressionTests(UITestCase):
         win._keys[profile.id] = "stored-key"
         win._show_key_status()
         self.assertEqual(win._key_status.get_text(), "Key stored securely.")
+        self.assertEqual(win._key_entry.get_property("placeholder-text"), "Saved key set")
         self.assertTrue(win._forget_button.get_visible())
         win._show_setup_step("models")
         self.assertFalse(win._connection_expander.get_expanded())
-        with mock.patch.object(win._key_mutations, "clear") as clear:
+        dialog_mock = mock.MagicMock()
+        with mock.patch.object(window.Gtk, "AlertDialog", return_value=dialog_mock), \
+                mock.patch.object(win._key_mutations, "clear") as clear:
             win._on_forget_key(win._forget_button)
+            dialog_mock.set_message.assert_called_once_with("Forget API key?")
+            choice = mock.Mock()
+            choice.choose_finish.return_value = 1
+            win._on_forget_key_choice(choice, None)
         clear.assert_called_once_with(profile.id)
         self.assertNotIn(profile.id, win._keys)
         self.assertTrue(win._connection_expander.get_expanded())
+        self.assertEqual(win._key_entry.get_property("placeholder-text"), "")
         self.assertEqual(
             win._key_status.get_text(),
             "No saved key. Required for fingerprint detection.",
@@ -5512,8 +5586,11 @@ class SetupOverhaulRegressionTests(UITestCase):
         single.destroy()
 
     def test_review_dialog_geometry_and_preview_spacing(self):
-        win = self.ready_window()
+        win = self.ready_window(prompt="Original prompt")
         win._records = [RunRecord("model-a", 1, stream_result())]
+        win._capture_snapshot("latency", "https://first.test/v1", win._checked_models(),
+                              win._current_test_settings("latency"))
+        win._prompt_view.get_buffer().set_text("Changed prompt")
         win._rebuild_results()
         dialog = self.open_replacement(win)
         self.assertIsNotNone(dialog)
@@ -5525,14 +5602,19 @@ class SetupOverhaulRegressionTests(UITestCase):
             self.assertEqual(getattr(outer, f"get_margin_{side}")(), 16)
         fields = dialog.current_expander.get_parent()
         self.assertEqual(fields.get_orientation(), Gtk.Orientation.VERTICAL)
-        self.assertEqual(fields.get_spacing(), 12)
+        self.assertEqual(fields.get_spacing(), 16)
         self.assertEqual(fields.get_margin_top(), 4)
         self.assertEqual(fields.get_margin_bottom(), 4)
         grid = dialog.current_preview
         self.assertEqual(grid.get_column_spacing(), 16)
-        self.assertEqual(grid.get_row_spacing(), 10)
+        self.assertEqual(grid.get_row_spacing(), 12)
         self.assertEqual(grid.get_margin_top(), 4)
         self.assertEqual(grid.get_margin_bottom(), 4)
+        rows = list(self.review_rows(dialog))
+        self.assertIn("Prompt", rows)
+        prompt_row = 1 + rows.index("Prompt")
+        for column in range(3):
+            self.assertFalse(grid.get_child_at(column, prompt_row).get_selectable())
         dialog.cancel_button.emit("clicked")
         win.destroy()
 
@@ -5550,7 +5632,7 @@ class BankUpdateUITests(UITestCase):
 
     def updating_window(self, results=False):
         win = self.ready_window(mode="fingerprints")
-        self.start_check(win)
+        win._cancel_bank_timer()
         win._bank_update_button.emit("clicked")
         if results:
             win._detection_results = [parsed()]
@@ -5576,7 +5658,7 @@ class BankUpdateUITests(UITestCase):
         self.assertTrue(win._bank_update_active)
         self.assertFalse(win._bank_update_button.get_sensitive())
 
-    def test_startup_timer_loading_accessibility_and_iso_date(self):
+    def test_startup_timer_loading_accessibility_and_human_date(self):
         with self.accessible_calls() as calls, mock.patch.object(window.GLib, "timeout_add", return_value=0) as timer:
             win = self.ready_window()
         self.assertTrue(any(call.args[:2] == (1500, win._bank_startup_check) for call in timer.call_args_list))
@@ -5588,12 +5670,21 @@ class BankUpdateUITests(UITestCase):
         self.assertEqual(self.accessible_value(calls, win._bank_progress, Gtk.AccessibleProperty.LABEL),
                          "Fingerprint library update progress")
         self.start_check(win)
-        self.assertIn(self.OLD, win._bank_status_label.get_text())
-        self.assertIn("2026-12-03", win._bank_status_label.get_text())
-        self.assertIn("42 models", win._bank_status_label.get_text())
+        status = win._bank_status_label.get_text()
+        self.assertIn("Dec 3, 2026", status)
+        self.assertIn("42 models", status)
+        self.assertNotIn(self.OLD, status)
+        self.assertNotIn("2026-12-03", status)
+        self.assertEqual(
+            win._bank_status_label.get_tooltip_text(),
+            f"Fingerprint library version: {self.OLD}",
+        )
+        self.assertIn(self.OLD, win._bank_technical_label.get_text())
+        self.assertIn("pnpm install", win._bank_technical_label.get_text())
         win._bank_installed = InstalledBank(self.OLD, "not a timestamp", 7)
         win._refresh_bank_status()
         self.assertIn("Built unknown", win._bank_status_label.get_text())
+        self.assertIn(self.OLD, win._bank_technical_label.get_text())
 
     def test_unavailable_detector_reads_bank_without_client(self):
         from llm_model_tester import fingerprint
@@ -5612,9 +5703,11 @@ class BankUpdateUITests(UITestCase):
                 factory.assert_not_called()
                 text = win._bank_status_label.get_text()
                 self.assertIn(reason, text)
-                self.assertIn(self.OLD, text)
                 self.assertIn("42 models", text)
+                self.assertNotIn(self.OLD, text)
                 self.assertNotIn("is current", text)
+                self.assertIn(self.OLD, win._bank_status_label.get_tooltip_text())
+                self.assertIn(self.OLD, win._bank_technical_label.get_text())
 
     def test_check_only_does_not_block_detection_and_update_refuses_queue(self):
         win = self.ready_window(mode="fingerprints")
@@ -5628,8 +5721,10 @@ class BankUpdateUITests(UITestCase):
         self.assertTrue(win._queue_active)
         check = win._bank_update_session
         self.emit(win, check, "available", installed_version=self.OLD, latest_version=self.NEW)
-        self.assertIn(self.NEW, win._bank_status_label.get_text())
-        self.assertIn("Choose Update library to install it", win._bank_status_label.get_text())
+        text = win._bank_status_label.get_text()
+        self.assertNotIn(self.NEW, text)
+        self.assertIn("Choose Update library to install it", text)
+        self.assertIn("Close other app windows first", text)
         self.assertFalse(win._bank_update_button.get_sensitive())
         with mock.patch.object(window, "FingerprintBankUpdateSession") as session:
             win._on_bank_update(win._bank_update_button)
@@ -5638,7 +5733,7 @@ class BankUpdateUITests(UITestCase):
 
     def test_update_guarded_during_replacement_close_review_and_fetch(self):
         win = self.ready_window()
-        self.start_check(win)
+        win._cancel_bank_timer()
         for state in ("_replacement_pending", "_fetching"):
             with self.subTest(state=state):
                 setattr(win, state, True)
@@ -5707,16 +5802,19 @@ class BankUpdateUITests(UITestCase):
         self.assertTrue(win._bank_update_button.get_sensitive())
         self.assertFalse(win._bank_progress.get_visible())
 
-    def test_success_shows_new_bank_and_lockfile_guidance(self):
+    def test_success_shows_new_bank_and_secondary_lockfile_guidance(self):
         win, session = self.updating_window()
         self.emit(win, session, "done", installed_version=self.NEW,
                   built_at="2026-12-14T00:00:00Z", models=44)
         text = win._bank_status_label.get_text()
-        self.assertIn(self.NEW, text)
+        self.assertIn("Fingerprint library updated. The app is using the new library.", text)
         self.assertIn("44 models", text)
-        self.assertIn("Run pnpm install in llm-model-tester/ once", text)
+        self.assertNotIn(self.NEW, text)
+        self.assertNotIn("pnpm install", text)
+        self.assertIn("pnpm install", win._bank_technical_label.get_text())
+        self.assertIn(self.NEW, win._bank_status_label.get_tooltip_text())
         self.assertTrue(win._start_button.get_sensitive())
-        self.assertTrue(win._bank_update_button.get_sensitive())
+        self.assertFalse(win._bank_update_button.get_visible())
 
     def test_accepted_close_waits_for_cleanup_and_actually_closes(self):
         for results in (False, True):
@@ -5843,7 +5941,7 @@ class BankUpdateUITests(UITestCase):
                 self.assertEqual(worker_threads[0], worker_threads[1])
                 self.assertNotEqual(worker_threads[0], threading.get_ident())
 
-    def test_available_and_current_update_status_without_gating_button(self):
+    def test_available_and_current_update_status_and_button_visibility(self):
         win = self.ready_window()
         win._cancel_bank_timer()
         with mock.patch.object(FakeBankUpdateSession, "check_only"):
@@ -5852,13 +5950,15 @@ class BankUpdateUITests(UITestCase):
         self.emit(win, session, "available", installed_version=self.OLD, latest_version=self.NEW,
                   built_at="2026-12-03T19:16:16.149Z", models=42)
         self.assertFalse(win._bank_update_active)
+        self.assertTrue(win._bank_update_button.get_visible())
         self.assertTrue(win._bank_update_button.get_sensitive())
-        self.assertIn(self.NEW, win._bank_status_label.get_text())
-        self.assertIn("Choose Update library to install it", win._bank_status_label.get_text())
+        status = win._bank_status_label.get_text()
+        self.assertNotIn(self.NEW, status)
+        self.assertIn("Choose Update library to install it", status)
         win._on_bank_update(win._bank_update_button)
         self.emit(win, win._bank_update_session, "current", installed_version=self.OLD, models=42)
         self.assertIn("The installed fingerprint library is current.", win._bank_status_label.get_text())
-        self.assertTrue(win._bank_update_button.get_sensitive())
+        self.assertFalse(win._bank_update_button.get_visible())
 
     def test_destroy_cancels_timer_stops_worker_and_ignores_stale_events(self):
         win = self.ready_window()

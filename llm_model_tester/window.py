@@ -114,8 +114,19 @@ def _selected_scope_text(models: list[str]) -> str:
 
 
 def _scope_count_text(shown: int, selected: int, hidden: int) -> str:
+    if shown == 0 and selected == 0:
+        return ""
     text = f"{shown} shown · {selected} selected"
     return text + (f" · {hidden} selected hidden by filter" if hidden else "")
+
+def _bank_built_date(built_at: str) -> str:
+    try:
+        parsed = datetime.fromisoformat(
+            built_at.removesuffix("Z") + ("+00:00" if built_at.endswith("Z") else "")
+        )
+    except ValueError:
+        return "unknown"
+    return f"{parsed.strftime('%b')} {parsed.day}, {parsed.year}"
 
 
 def _full_scope_text(models: list[str]) -> str:
@@ -186,6 +197,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._bank_close_pending = False
         self._bank_disposed = False
         self._bank_status_message = ""
+        self._bank_current = False
         self._close_committed = False
         self._models_fetched_count = 0
         self._fetch_focus_hint = False
@@ -497,7 +509,6 @@ class MainWindow(Gtk.ApplicationWindow):
         base_label = Gtk.Label(label="API address", xalign=0)
         self._base_entry = Gtk.Entry()
         self._base_entry.set_hexpand(True)
-        self._base_entry.set_placeholder_text("https://api.example.com/v1")
         base_label.set_mnemonic_widget(self._base_entry)
         base_label.set_text_with_mnemonic("_API address")
         connection_grid.attach(base_label, 0, 0, 1, 1)
@@ -515,7 +526,6 @@ class MainWindow(Gtk.ApplicationWindow):
         key_label = Gtk.Label(label="API key", xalign=0)
         self._key_entry = Gtk.PasswordEntry()
         self._key_entry.set_hexpand(True)
-        self._key_entry.set_property("placeholder-text", "Optional for local servers")
         key_label.set_mnemonic_widget(self._key_entry)
         key_label.set_text_with_mnemonic("API _key")
         connection_grid.attach(key_label, 0, 3, 1, 1)
@@ -619,6 +629,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._models_placeholder_label = self._caption("No models loaded yet. Fetch models to begin.")
         self._clear_filter_button = Gtk.Button(label="_Clear filter", use_underline=True)
         self._clear_filter_button.set_visible(False)
+        self._clear_filter_button.set_halign(Gtk.Align.START)
         self._clear_filter_button.connect("clicked", self._on_clear_filter)
         placeholder_box.append(self._models_placeholder_label)
         placeholder_box.append(self._clear_filter_button)
@@ -796,6 +807,12 @@ class MainWindow(Gtk.ApplicationWindow):
         self._bank_progress.set_visible(False)
         self._bank_progress.update_property([Gtk.AccessibleProperty.LABEL], ["Fingerprint library update progress"])
         fingerprints.append(self._bank_progress)
+        self._bank_technical = Gtk.Expander(label="Technical details")
+        self._bank_technical.set_expanded(False)
+        self._bank_technical_label = self._reading_label("Fingerprint library technical details")
+        self._bank_technical_label.set_text("Fingerprint library version: unknown.")
+        self._bank_technical.set_child(self._bank_technical_label)
+        fingerprints.append(self._bank_technical)
         self._test_stack.add_named(fingerprints, "fingerprints")
 
         settings_content.append(self._test_stack)
@@ -931,8 +948,6 @@ class MainWindow(Gtk.ApplicationWindow):
             "latency": "Measures how quickly each model starts answering and how long its answer takes. "
                        "It does not judge answer quality.",
         }[mode])
-        self._key_entry.set_property("placeholder-text",
-            "Required for fingerprint detection" if mode == "fingerprints" else "Optional for local servers")
         self._show_key_status()
         self._sync_connection_readiness()
         self._update_controls()
@@ -1306,7 +1321,7 @@ class MainWindow(Gtk.ApplicationWindow):
         summary, disclosure, detail = self._provenance[mode]
         summary.set_text(safe("Original test: " + " · ".join(part for part in (snapshot.profile_name, snapshot.endpoint, protocol) if part)))
         summary.set_tooltip_text(summary.get_text())
-        detail.set_text(safe("\n".join((f"Profile: {snapshot.profile_name}", f"Endpoint: {snapshot.endpoint}",
+        detail.set_text(safe("\n".join((f"Connection: {snapshot.profile_name}", f"Endpoint: {snapshot.endpoint}",
                                        "Models: " + ", ".join(snapshot.models),
                                        *(f"{name}: {_format_setting_value(value)}" for name, value in snapshot.settings)))))
         summary.set_visible(True)
@@ -1318,7 +1333,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if snapshot is None:
             return ""
         lines = [f"LLM Model Tester — {dict(TEST_OPTIONS)[mode]}", f"Session started: {snapshot.started_at or DASH}",
-                 f"Profile: {snapshot.profile_name}", f"Endpoint: {_safe_endpoint(snapshot.endpoint)}",
+                 f"Connection: {snapshot.profile_name}", f"Endpoint: {_safe_endpoint(snapshot.endpoint)}",
                  "Models: " + ", ".join(snapshot.models), "", "Original test settings"]
         allowed = {"Protocol", "Runs per model", "Max reply length (tokens)",
                    "Stop if no data arrives (s)", "Maximum time per run (s)",
@@ -1616,7 +1631,8 @@ class MainWindow(Gtk.ApplicationWindow):
         candidates = tuple(color for name in ("theme_text_color", "theme_base_color")
                            if (color := self._theme_color(name)) is not None)
         chosen = _selection_foreground(background, foreground, candidates) if background is not None and foreground is not None else None
-        parts = [COMPACT_TABS_CSS]
+        parts = [COMPACT_TABS_CSS,
+                 f".{self._window_css_class} entry > text > placeholder {{ opacity: 0.55; font-style: italic; }}"]
         if chosen is not None:
             red, green, blue = (round(value * 255) for value in chosen)
             parts.append(f".{self._selection_class} row:selected label {{ color: rgb({red}, {green}, {blue}); }}")
@@ -2066,14 +2082,14 @@ class MainWindow(Gtk.ApplicationWindow):
         except OSError as exc:
             profiles = []
             warning = None
-            messages.append(f"Could not load profiles: {exc}")
+            messages.append(f"Could not load saved connections: {exc}")
 
         if not profiles:
             profiles = [new_profile()]
             try:
                 save_profiles(profiles)
             except OSError as exc:
-                messages.append(f"Could not save profile: {exc}")
+                messages.append(f"Could not save connection: {exc}")
         if warning:
             messages.append(warning)
 
@@ -2084,7 +2100,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if selected is None:
             selected = profiles[0]
             self._restored_note = (
-                "Last configuration restored; the saved profile no longer exists."
+                "Last configuration restored; the saved connection no longer exists."
                 if config.profile_id else ""
             )
         else:
@@ -2223,11 +2239,6 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._updating_setup_steps:
             return
         if not expander.get_expanded():
-            self._updating_setup_steps = True
-            try:
-                expander.set_expanded(True)
-            finally:
-                self._updating_setup_steps = False
             self._refresh_setup_step_summaries()
             return
         if step_key != self._setup_step:
@@ -2267,7 +2278,10 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _refresh_connection_summary(self) -> None:
         key = self._effective_key()
-        parts = [_safe_endpoint(self._base_entry.get_text()), self._protocol_label()]
+        endpoint = _safe_endpoint(self._base_entry.get_text())
+        parts = [endpoint] if endpoint else []
+        if self._protocol_value() != CHAT_COMPLETIONS:
+            parts.append(self._protocol_label())
         profile = self._current_profile
         if profile is not None and len(self._profiles) > 1:
             parts.insert(0, profile.name)
@@ -2361,6 +2375,11 @@ class MainWindow(Gtk.ApplicationWindow):
     def _show_key_status(self) -> None:
         typed = self._key_entry.get_text().strip()
         profile = self._current_profile
+        stored = profile is not None and bool(self._keys.get(profile.id))
+        self._key_entry.set_property("placeholder-text", "Saved key set" if stored else "")
+        self._key_entry.set_tooltip_text(
+            "Saved key set. Enter a new key to replace it." if stored else None
+        )
         if self._key_warning:
             status = "Keyring unavailable; keys are kept for this session only."
         elif typed:
@@ -2418,7 +2437,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if not name:
             name = (
                 urllib.parse.urlparse(self._base_entry.get_text()).hostname
-                or "Untitled profile"
+                or "Untitled connection"
             )
             self._name_entry.set_text(name)
         profile.name = name
@@ -2429,7 +2448,7 @@ class MainWindow(Gtk.ApplicationWindow):
         try:
             save_profiles(self._profiles)
         except OSError as exc:
-            self._set_connection_status(f"Could not save profile: {exc}")
+            self._set_connection_status(f"Could not save connection: {exc}")
             return False
         self._set_connection_status("")
         if self._restored_note:
@@ -2480,7 +2499,7 @@ class MainWindow(Gtk.ApplicationWindow):
         try:
             save_profiles(candidate)
         except OSError as exc:
-            self._set_connection_status(f"Could not save profile: {exc}")
+            self._set_connection_status(f"Could not save connection: {exc}")
             return
         self._profiles = candidate
         self._current_profile_index = self._repopulate_profiles(profile.id)
@@ -2520,7 +2539,7 @@ class MainWindow(Gtk.ApplicationWindow):
         try:
             save_profiles(candidate)
         except OSError as exc:
-            self._set_connection_status(f"Could not save profile: {exc}")
+            self._set_connection_status(f"Could not save connection: {exc}")
             return
         self._profiles = candidate
         self._keys.pop(profile.id, None)
@@ -2532,7 +2551,7 @@ class MainWindow(Gtk.ApplicationWindow):
             try:
                 save_profiles([fallback])
             except OSError as exc:
-                fallback_error = f"Could not save profile: {exc}"
+                fallback_error = f"Could not save connection: {exc}"
             self._profiles = [fallback]
         next_index = min(index, len(self._profiles) - 1)
         self._current_profile_index = self._repopulate_profiles(
@@ -2544,6 +2563,27 @@ class MainWindow(Gtk.ApplicationWindow):
             self._set_connection_status(fallback_error)
 
     def _on_forget_key(self, _button: Gtk.Button) -> None:
+        profile = self._current_profile
+        if profile is None:
+            return
+        dialog = Gtk.AlertDialog()
+        dialog.set_message("Forget API key?")
+        dialog.set_detail(
+            "The key will be removed from this connection. "
+            "You will need to enter it again to use it."
+        )
+        dialog.set_buttons(["Cancel", "Forget key"])
+        dialog.set_cancel_button(0)
+        dialog.set_default_button(0)
+        dialog.choose(self, None, self._on_forget_key_choice)
+
+    def _on_forget_key_choice(self, dialog: Gtk.AlertDialog, result: Any) -> None:
+        try:
+            choice = dialog.choose_finish(result)
+        except GLib.Error:
+            return
+        if choice != 1:
+            return
         profile = self._current_profile
         if profile is None:
             return
@@ -2685,6 +2725,7 @@ class MainWindow(Gtk.ApplicationWindow):
         )
         self._update_models_scroll_height()
         self._update_model_count()
+        self._update_controls()
 
     def _update_models_scroll_height(self) -> None:
         visible_rows = [row for row in self._model_rows if row.get_visible()]
@@ -2875,16 +2916,16 @@ class MainWindow(Gtk.ApplicationWindow):
         outer.append(dialog.warning)
         scroll = Gtk.ScrolledWindow(vexpand=True)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        fields = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        fields = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         fields.set_margin_top(4)
         fields.set_margin_bottom(4)
         scroll.set_child(fields)
         outer.append(scroll)
         settings = self._current_test_settings(mode)
         snapshot = self._snapshots[mode]
-        current = {"Profile": self._name_entry.get_text(), "Endpoint": _safe_endpoint(self._base_entry.get_text()),
+        current = {"Connection": self._name_entry.get_text(), "Endpoint": _safe_endpoint(self._base_entry.get_text()),
                    "Models": ", ".join(self._checked_models()), **dict(settings)}
-        original = ({"Profile": snapshot.profile_name, "Endpoint": _safe_endpoint(snapshot.endpoint),
+        original = ({"Connection": snapshot.profile_name, "Endpoint": _safe_endpoint(snapshot.endpoint),
                      "Models": ", ".join(snapshot.models), **dict(snapshot.settings)} if snapshot else None)
         prompts = tuple((name, value) for name, value in settings if name == "Prompt")
         hidden = {name for name, _ in prompts}
@@ -2901,7 +2942,7 @@ class MainWindow(Gtk.ApplicationWindow):
                                 "Changed — see complete current and original settings below." if long_value else _format_setting_value(after)))
             review = "" if changes else "Settings are identical to the original test."
         fields.append(self._section_label("Changes from the original test"))
-        dialog.current_preview = Gtk.Grid(column_spacing=16, row_spacing=10)
+        dialog.current_preview = Gtk.Grid(column_spacing=16, row_spacing=12)
         dialog.current_preview.set_margin_top(4)
         dialog.current_preview.set_margin_bottom(4)
         for row_index, values in enumerate((("Setting", "Original", "Current"), *changes)):
@@ -2910,7 +2951,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
                 label.set_width_chars(1)
                 label.set_hexpand(True)
-                label.set_selectable(row_index > 0)
+                label.set_selectable(row_index > 0 and values[0] not in hidden)
                 if row_index == 0:
                     label.add_css_class("heading")
                 dialog.current_preview.attach(label, column, row_index, 1, 1)
@@ -3445,7 +3486,8 @@ class MainWindow(Gtk.ApplicationWindow):
     def _on_bank_update(self, _button: Gtk.Button) -> None:
         if (self._bank_disposed or self._bank_update_active or self._bank_check_active
                 or self._bank_close_pending or self._queue_active or self._fetching
-                or self._replacement_pending or self._close_review_dialog is not None):
+                or self._replacement_pending or self._close_review_dialog is not None
+                or self._bank_current):
             return
         self._show_setup_step("start")
         self._test_settings_expander.set_expanded(True)
@@ -3453,6 +3495,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._bank_update_generation += 1
         generation = self._bank_update_generation
         self._bank_update_active = True
+        self._bank_current = False
         self._bank_status_message = "Checking the latest fingerprint library…"
         self._bank_progress.set_visible(True)
         self._bank_progress.set_fraction(0)
@@ -3466,14 +3509,24 @@ class MainWindow(Gtk.ApplicationWindow):
     def _refresh_bank_status(self) -> None:
         bank = self._bank_installed
         summary = "Fingerprint library: loading…"
+        version = "unknown"
+        tooltip = None
         if bank is not None:
-            try:
-                date = datetime.fromisoformat(bank.built_at.removesuffix("Z") +
-                    ("+00:00" if bank.built_at.endswith("Z") else "")).date().isoformat()
-            except ValueError:
-                date = "unknown"
-            summary = f"Fingerprint library {bank.version or 'unknown'} · Built {date} · {_count_text(bank.models, 'model')}"
-        self._bank_status_label.set_text(summary + ("\n" + self._bank_status_message if self._bank_status_message else ""))
+            version = bank.version or "unknown"
+            summary = (
+                f"Fingerprint library · Built {_bank_built_date(bank.built_at)} · "
+                f"{_count_text(bank.models, 'model')}"
+            )
+            tooltip = f"Fingerprint library version: {version}"
+        self._bank_status_label.set_text(
+            summary + ("\n" + self._bank_status_message if self._bank_status_message else "")
+        )
+        self._bank_status_label.set_tooltip_text(tooltip)
+        self._bank_technical_label.set_text(
+            f"Fingerprint library version: {version}.\n"
+            "After an in-app update, run pnpm install in llm-model-tester/ once to refresh the lockfile.\n"
+            "Close other app instances and do not run a package manager during an update."
+        )
         self._refresh_setup_step_summaries()
 
     def _handle_bank_progress(self, generation: int, progress: UpdateProgress) -> None:
@@ -3489,18 +3542,21 @@ class MainWindow(Gtk.ApplicationWindow):
                   "verifying": "Verifying fingerprint library…",
                   "installing": "Installing fingerprint library…"}
         if progress.kind == "available":
+            self._bank_current = False
             self._bank_status_message = (
-                f"Fingerprint library {progress.latest_version} is available. "
-                "Choose Update library to install it; close other app instances and package managers first."
+                "A newer fingerprint library is available. "
+                "Choose Update library to install it. Close other app windows first."
             )
         elif progress.kind == "current":
+            self._bank_current = True
             self._bank_status_message = "The installed fingerprint library is current."
         elif progress.kind == "done":
+            self._bank_current = True
             self._bank_status_message = progress.message or (
-                f"Updated the fingerprint library to {progress.installed_version}. "
-                "Run pnpm install in llm-model-tester/ once to refresh the lockfile; "
-                "until then the app uses the updated library directly.")
+                "Fingerprint library updated. The app is using the new library."
+            )
         elif progress.kind in ("failed", "cleanup_failed"):
+            self._bank_current = False
             self._bank_status_message = progress.message or "Fingerprint library update unavailable."
         else:
             self._bank_status_message = progress.message or phases.get(progress.kind, "")
@@ -3638,7 +3694,7 @@ class MainWindow(Gtk.ApplicationWindow):
                    "Stop the running test and discard these results?" if modes and active else
                    "Stop the running test and close?" if active else "Close and discard these results?")
         dialog.heading.set_text(heading)
-        paragraphs = ["Your profiles and settings are saved."]
+        paragraphs = ["Your connections and settings are saved."]
         if modes:
             paragraphs.append("Results last only in this window and cannot be recovered after closing.")
         if updating:
@@ -3718,6 +3774,7 @@ class MainWindow(Gtk.ApplicationWindow):
     def _update_controls(self) -> None:
         busy = (self._bank_update_active or self._bank_close_pending or self._queue_active
                 or self._replacement_pending or self._close_review_dialog is not None)
+        self._bank_update_button.set_visible(not self._bank_current)
         self._bank_update_button.set_sensitive(not busy and not self._bank_check_active
                                                and not self._fetching)
         self._refresh_close_review()
@@ -3747,8 +3804,10 @@ class MainWindow(Gtk.ApplicationWindow):
         for checkbox in self._model_checkboxes:
             checkbox.set_sensitive(not busy)
         models_ready = self._models_fetched and bool(self._model_rows) and not busy
-        for widget in (self._search, self._select_all_button, self._clear_models_button):
-            widget.set_sensitive(models_ready)
+        self._search.set_sensitive(models_ready)
+        bulk_ready = models_ready and bool(self._visible_checkboxes())
+        for widget in (self._select_all_button, self._clear_models_button):
+            widget.set_sensitive(bulk_ready)
         self._fetch_button.set_sensitive(
             self._keys_loaded and not self._fetching and not busy
         )

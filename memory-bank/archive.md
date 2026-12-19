@@ -3,6 +3,9 @@
 Rotated history from `activeContext.md`. NOT read at session start — open only when
 investigating a specific past decision.
 
+## 2026-12-19
+- Kept 401/403 failures local to each model/run while preserving Stop/cancellation and all speed repetitions.
+
 ## 2026-12-18
 - Retained canonical fingerprint reports and library-relative evidence limits.
 

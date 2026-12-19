@@ -904,9 +904,7 @@ class UpdateSessionTests(unittest.TestCase):
                 self.assertEqual(terminal.installed_version, NEW)
                 if terminal_kind == "done":
                     self.assertEqual(terminal.message,
-                        "Updated the fingerprint library to 0.0.1797262339407. Run pnpm install "
-                        "in llm-model-tester/ once to refresh the lockfile; until then the app uses "
-                        "the updated library directly.")
+                        "Fingerprint library updated. The app is using the new library.")
                 else:
                     self.assertEqual(terminal.message, warning)
                 self.assertEqual(sum(event.kind in ("done", "cleanup_failed", "failed", "current")
