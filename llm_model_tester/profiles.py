@@ -22,7 +22,9 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 
 _SCHEMA_NAME = "com.devbulk.LlmModelTester.Profile"
 _CORRUPT_SUFFIX_FORMAT = "%Y%m%d-%H%M%S"
-_URL_ERROR = "Base URL must start with http:// or https:// and include a host."
+DEFAULT_PROMPT = "Explain what a GPU is in 3 sentences."
+URL_REQUIRED_ERROR = "Enter the API address you were given."
+URL_INVALID_ERROR = "Enter a full address starting with http:// or https://."
 
 
 @dataclass
@@ -36,7 +38,7 @@ class Profile:
 @dataclass(frozen=True)
 class LastConfig:
     profile_id: str = ""
-    prompt: str = "Explain what a GPU is in 3 sentences."
+    prompt: str = DEFAULT_PROMPT
     runs: int = 5
     max_tokens: int = 256
     stall_timeout_s: int = 60
@@ -204,10 +206,10 @@ def save_config(config: LastConfig, path: Path | None = None) -> None:
 def validate_base_url(text: str) -> str | None:
     candidate = text.strip()
     if not candidate:
-        return "Base URL is required."
+        return URL_REQUIRED_ERROR
     parsed = urlparse(candidate)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return _URL_ERROR
+        return URL_INVALID_ERROR
     return None
 
 

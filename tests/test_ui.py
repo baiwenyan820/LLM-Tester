@@ -30,7 +30,7 @@ if Gtk is not None and Gdk.Display.get_default() is not None:
     from llm_model_tester import window
     from llm_model_tester.api import CHAT_COMPLETIONS, RESPONSES, DiscoveredModel, StreamResult
     from llm_model_tester.fingerprint import DetectionProgress, FingerprintBankUpdateSession, InstalledBank, UpdateCheck, UpdateProgress
-    from llm_model_tester.profiles import LastConfig, Profile, SessionKeyStore
+    from llm_model_tester.profiles import DEFAULT_PROMPT, LastConfig, Profile, SessionKeyStore
     from llm_model_tester.runner import Progress, RunRecord
     from tests.mock_server import start_server
     from tests.test_fingerprint import ModelDetection
@@ -45,23 +45,24 @@ else:
 
 _ids = itertools.count()
 
-URL_ERROR = "Base URL must start with http:// or https:// and include a host."
+URL_ERROR = "Enter a full address starting with http:// or https://."
+URL_REQUIRED = "Enter the API address you were given."
 KEY_REQUIRED = "Enter an API key for fingerprint detection."
 NO_MODELS = "Select at least one model in Models."
 FETCH_MODELS = "Fetch models, then select at least one."
-NO_PROMPT = "Enter a prompt."
+NO_PROMPT = "Enter a prompt in Test settings."
 CHECKING_KEYS = "Checking saved API keys…"
 FETCHING_MODELS = "Fetching models…"
 ACTIVE_QUEUE = "A test is running. Stop it or wait for it to finish."
 FINGERPRINT_HINT = (
-    "Compares number sequences from each selected model with the installed fingerprint library. "
-    "It suggests candidates, not a verified identity."
+    "Compares each model's number answers with a library of known models. "
+    "Results are likely matches, not verified identity."
 )
 SPEED_HINT = (
-    "Repeats one prompt to measure how quickly responses start and stream. "
+    "Measures how quickly each model starts answering and how long its answer takes. "
     "It does not judge answer quality."
 )
-NO_MATCH = "No models match this filter. Clear the filter to see all models."
+NO_MATCH = "No models match this filter."
 
 
 def make_profiles() -> list[Profile]:
@@ -281,15 +282,26 @@ class UITestCase(unittest.TestCase):
                         value = item_value
         return value
 
+    @staticmethod
+    def child_widgets(widget):
+        children = []
+        child = widget.get_first_child()
+        while child is not None:
+            children.append(child)
+            child = child.get_next_sibling()
+        if isinstance(widget, Gtk.Expander):
+            content = widget.get_child()
+            if content is not None and all(item is not content for item in children):
+                children.append(content)
+        return children
+
     def find_widget(self, root, predicate):
         if predicate(root):
             return root
-        child = root.get_first_child()
-        while child is not None:
+        for child in self.child_widgets(root):
             found = self.find_widget(child, predicate)
             if found is not None:
                 return found
-            child = child.get_next_sibling()
         return None
 
     def find_label(self, root, text: str):
@@ -300,10 +312,8 @@ class UITestCase(unittest.TestCase):
 
     def descendants(self, root):
         result = [root]
-        child = root.get_first_child()
-        while child is not None:
+        for child in self.child_widgets(root):
             result.extend(self.descendants(child))
-            child = child.get_next_sibling()
         return result
 
     @staticmethod
@@ -522,7 +532,7 @@ class WindowConfigTests(UITestCase):
         self.assertEqual(state.profiles[0].protocol, "openai-responses")
         self.assertFalse(win._usage_check.get_sensitive())
         self.assertEqual(
-            win._usage_caption.get_text(), "Responses always reports token usage."
+            win._usage_caption.get_text(), "Responses always reports token counts."
         )
         win._protocol_dropdown.set_selected(0)
         self.assertEqual(state.profiles[0].protocol, "chat-completions")
@@ -604,7 +614,8 @@ class ModeTests(UITestCase):
     def test_fingerprint_mode_controls_copy(self) -> None:
         win = self.ready_window(mode="fingerprints")
         self.assertEqual(win._test_stack.get_visible_child_name(), "fingerprints")
-        self.assertEqual(win._start_button.get_label(), "Start fingerprint detection")
+        self.assertEqual(win._start_label_text, "Start fingerprint detection")
+        self.assertEqual(win._start_button.get_label(), "_Start fingerprint detection")
         self.assertEqual(win._mode_hint.get_text(), FINGERPRINT_HINT)
         self.assertEqual(win._key_status.get_text(), "Key stored securely.")
         self.assertNotIn("Required for fingerprint detection", win._key_status.get_text())
@@ -620,7 +631,8 @@ class ModeTests(UITestCase):
     def test_speed_mode_controls_copy(self) -> None:
         win = self.ready_window(mode="latency")
         self.assertEqual(win._test_stack.get_visible_child_name(), "latency")
-        self.assertEqual(win._start_button.get_label(), "Start speed comparison")
+        self.assertEqual(win._start_label_text, "Start speed comparison")
+        self.assertEqual(win._start_button.get_label(), "_Start speed comparison")
         self.assertEqual(win._mode_hint.get_text(), SPEED_HINT)
         self.assertEqual(win._key_status.get_text(), "Key stored securely.")
         self.assertNotIn("Required for fingerprint detection", win._key_status.get_text())
@@ -636,20 +648,20 @@ class ModeTests(UITestCase):
         win = self.ready_window(mode="fingerprints", key=None)
         self.assertEqual(
             win._key_status.get_text(),
-            "No stored key. Required for fingerprint detection.",
+            "No saved key. Required for fingerprint detection.",
         )
 
         win._key_entry.set_text("typed-key")
-        self.assertEqual(win._key_status.get_text(), "No stored key.")
+        self.assertEqual(win._key_status.get_text(), "Key entered. It will be saved when you leave this field.")
         win._test_type.set_selected(1)
-        self.assertEqual(win._key_status.get_text(), "No stored key.")
+        self.assertEqual(win._key_status.get_text(), "Key entered. It will be saved when you leave this field.")
         win._test_type.set_selected(0)
-        self.assertEqual(win._key_status.get_text(), "No stored key.")
+        self.assertEqual(win._key_status.get_text(), "Key entered. It will be saved when you leave this field.")
 
         win._key_entry.set_text("")
         self.assertEqual(
             win._key_status.get_text(),
-            "No stored key. Required for fingerprint detection.",
+            "No saved key. Required for fingerprint detection.",
         )
 
         win._key_warning = "Keyring unavailable"
@@ -674,7 +686,8 @@ class ModeTests(UITestCase):
             self.assertEqual(win._test_type.get_selected(), 1)
             self.assertEqual(win._test_type_value(), "latency")
             self.assertEqual(win._test_stack.get_visible_child_name(), "latency")
-            self.assertEqual(win._start_button.get_label(), "Start speed comparison")
+            self.assertEqual(win._start_label_text, "Start speed comparison")
+            self.assertEqual(win._start_button.get_label(), "_Start speed comparison")
             win.destroy()
 
 
@@ -693,13 +706,17 @@ class ReadinessTests(UITestCase):
 
     def test_successful_fetch_keeps_missing_fingerprint_key_recoverable(self) -> None:
         win = self.ready_window(mode="fingerprints", key=None)
-        with mock.patch.object(window.GLib, "idle_add") as idle:
+        with mock.patch.object(window.GLib, "idle_add") as idle, \
+                mock.patch.object(win, "_announce_status") as announce:
             win._handle_models_ok([DiscoveredModel("available")], win._discovery_scope())
         self.assertTrue(win._connection_expander.get_expanded())
         self.assertFalse(win._fetch_focus_hint)
         self.assertEqual(win._checked_models(), ["available"])
         self.assertEqual(win._start_requirement(), KEY_REQUIRED)
         self.assertNotIn("Focus moved", win._models_status.get_text())
+        announce.assert_called_once_with(
+            "1 model found. Focus moved to the first model; press Space to toggle it."
+        )
         idle.assert_not_called()
 
     def test_missing_fingerprint_key_expands_only_after_loading(self) -> None:
@@ -808,7 +825,7 @@ class ReadinessTests(UITestCase):
             self.assertFalse(win._models_placeholder.get_activatable())
             self.assertTrue(win._models_placeholder.get_visible())
             self.assertEqual(
-                win._models_placeholder.get_child().get_text(),
+                win._models_placeholder_label.get_text(),
                 "No models loaded yet. Fetch models to begin.",
             )
             win._search.set_text("zzz")
@@ -835,7 +852,7 @@ class ReadinessTests(UITestCase):
                 self.assertFalse(widget.get_sensitive())
             self.assertTrue(win._models_placeholder.get_visible())
             self.assertEqual(
-                win._models_placeholder.get_child().get_text(),
+                win._models_placeholder_label.get_text(),
                 "No models are available to select. Check the message above, then fetch again.",
             )
             self.assertEqual(win._models_count.get_text(), "0 shown · 0 selected")
@@ -946,10 +963,11 @@ class ReadinessTests(UITestCase):
             _app, win = self.make_window()
             win._handle_keys_loaded(({}, None))
             win._test_type.set_selected(1)
-            win._handle_models_ok([DiscoveredModel(model) for model in ["only-model"]], win._discovery_scope())
-            self.assertEqual(
-                win._models_status.get_text(),
-                "1 model found. Focus moved to the first model; press Space to toggle it.",
+            with mock.patch.object(win, "_announce_status") as announce:
+                win._handle_models_ok([DiscoveredModel(model) for model in ["only-model"]], win._discovery_scope())
+            self.assertEqual(win._models_status.get_text(), "1 model found.")
+            announce.assert_called_once_with(
+                "1 model found. Focus moved to the first model; press Space to toggle it."
             )
             self.assertTrue(win._fetch_focus_hint)
             self.assertEqual(win._checked_models(), ["only-model"])
@@ -958,14 +976,15 @@ class ReadinessTests(UITestCase):
             self.assertEqual(win._models_status.get_text(), "1 model found.")
             self.assertFalse(win._fetch_focus_hint)
 
-            win._handle_models_ok([DiscoveredModel(model) for model in ["alpha", "beta"]], win._discovery_scope())
-            self.assertEqual(
-                win._models_status.get_text(),
-                "2 models found. Focus moved to the first model; press Space to toggle it.",
+            with mock.patch.object(win, "_announce_status") as announce:
+                win._handle_models_ok([DiscoveredModel(model) for model in ["alpha", "beta"]], win._discovery_scope())
+            self.assertEqual(win._models_status.get_text(), "2 models found.")
+            announce.assert_called_once_with(
+                "2 models found. Focus moved to the first model; press Space to toggle it."
             )
             win._search.set_text("alpha")
             self.pump_until(
-                lambda: win._models_status.get_text() == "2 models found.",
+                lambda: win._models_status.get_text() == "2 models found." and not win._fetch_focus_hint,
                 "filter change clears the fetch hint",
             )
             self.assertFalse(win._fetch_focus_hint)
@@ -991,10 +1010,9 @@ class ReadinessTests(UITestCase):
             )
 
             win._handle_models_ok([DiscoveredModel(model) for model in ["alpha", "beta"]], win._discovery_scope())
-            hint = "2 models found. Focus moved to the first model; press Space to toggle it."
-            self.assertEqual(win._models_status.get_text(), hint)
+            self.assertEqual(win._models_status.get_text(), "2 models found.")
             win._on_search_changed(win._search)
-            self.assertEqual(win._models_status.get_text(), hint)
+            self.assertEqual(win._models_status.get_text(), "2 models found.")
             self.assertTrue(win._fetch_focus_hint)
 
             win._search.set_text("beta")
@@ -1010,7 +1028,7 @@ class ReadinessTests(UITestCase):
         self.assertFalse(win._start_button.get_sensitive())
         self.assertEqual(
             win._key_status.get_text(),
-            "No stored key. Required for fingerprint detection.",
+            "No saved key. Required for fingerprint detection.",
         )
         focus = mock.patch.object(win._key_entry, "grab_focus")
         focused = focus.start()
@@ -1021,7 +1039,7 @@ class ReadinessTests(UITestCase):
         focused.assert_called_once()
         self.assertEqual(
             win._key_status.get_text(),
-            "No stored key. Required for fingerprint detection.",
+            "No saved key. Required for fingerprint detection.",
         )
 
     def test_speed_without_prompt_is_blocked(self) -> None:
@@ -1107,52 +1125,92 @@ class ReadinessTests(UITestCase):
 
     def test_first_use_sequences_key_fetch_selection_and_settings(self) -> None:
         _app, win = self.patched_window(FakeState(make_profiles()))
-        self.assertEqual(win._next_step.get_text(), "")
-        self.assertFalse(win._next_step.get_visible())
         self.assertFalse(win._selected_expander.get_visible())
         self.assertEqual(win._selected_list.get_text(), "")
+        self.assertEqual(win._setup_step, "models")
+        self.assertFalse(win._connection_expander.get_expanded())
+        self.assertTrue(win._models_expander.get_expanded())
+        self.assertFalse(win._start_expander.get_expanded())
+        self.assertFalse(win._test_settings_expander.get_expanded())
+
+        win._models_expander.set_expanded(False)
+        self.assertTrue(win._models_expander.get_expanded())
+        self.assertFalse(win._connection_expander.get_expanded())
+        win._connection_expander.set_expanded(True)
+        self.assertEqual(win._setup_step, "connection")
+        self.assertTrue(win._connection_expander.get_expanded())
+        self.assertFalse(win._models_expander.get_expanded())
+        win._models_expander.set_expanded(True)
+        self.assertEqual(win._setup_step, "models")
+        self.assertFalse(win._connection_expander.get_expanded())
+
         win._handle_keys_loaded(({}, None))
         win._test_type.set_selected(0)
-        self.assertEqual(win._next_step.get_text(), "1 of 4 · Enter the API key you were given for fingerprint detection.")
         self.assertEqual(win._start_requirement(), KEY_REQUIRED)
         with mock.patch.object(win._key_entry, "grab_focus") as focus:
             win._focus_requirement()
         focus.assert_called_once()
         self.assertTrue(win._connection_expander.get_expanded())
+        self.assertFalse(win._models_expander.get_expanded())
+        self.assertFalse(win._start_expander.get_expanded())
         self.assertFalse(win._advanced_connection.get_expanded())
         win._advanced_connection.set_expanded(True)
+        advanced_content = self.descendants(win._advanced_connection.get_child())
+        for widget in (win._name_entry, win._protocol_dropdown, win._protocol_help):
+            self.assertIn(widget, advanced_content)
         for widget in (win._profile_dropdown, win._new_button, win._delete_button,
-                       win._name_entry, win._protocol_dropdown, win._protocol_help):
-            self.assertIn(win._advanced_connection, self.ancestors(widget))
-        for widget in (win._base_entry, win._base_url_hint, win._key_entry,
+                       win._base_entry, win._base_url_hint, win._key_entry,
                        win._forget_button, win._profile_caption):
-            self.assertNotIn(win._advanced_connection, self.ancestors(widget))
+            self.assertNotIn(widget, advanced_content)
         win._advanced_connection.set_expanded(False)
-        win._key_entry.set_text("typed-key")
-        self.assertEqual(win._next_step.get_text(), "2 of 4 · Choose Fetch models to load this endpoint's models.")
-        win._rebuild_models(["model-a"])
-        win._model_checkboxes[0].set_active(False)
-        self.assertEqual(win._next_step.get_text(), "3 of 4 · Select at least one model.")
-        with mock.patch.object(window, "detector_problem", return_value=None):
-            win._model_checkboxes[0].set_active(True)
-            self.assertEqual(win._next_step.get_text(), f"4 of 4 · Check the test settings, then choose {win._start_button.get_label()}.")
-            self.assertIsNone(win._start_requirement())
-        self.assertTrue(win._next_step.get_visible())
-        self.assertFalse(win._next_step.has_css_class("dim-label"))
-        self.assertFalse(win._advanced_connection.get_expanded())
-        self.assertNotIn(win._advanced_connection, self.ancestors(win._profile_caption))
+        page = self.scroll_child(win._setup_scroller)
+        self.assertIs(win._profile_caption.get_parent(), page)
+        self.assertIs(win._profile_caption.get_next_sibling(), win._connection_expander)
         self.assertTrue(win._profile_caption.get_visible())
+        self.assertFalse(win._connection_summary.get_visible())
+        self.assertTrue(win._models_summary.get_visible())
 
-    def test_next_step_prioritizes_url_and_hides_during_work(self) -> None:
-        win = self.ready_window(mode="fingerprints", key=None)
+        win._key_entry.set_text("typed-key")
+        self.assertNotEqual(win._start_requirement(), KEY_REQUIRED)
+        win._models_expander.set_expanded(True)
+        self.assertEqual(win._models_summary.get_text(), "Not loaded")
+        self.assertFalse(win._models_summary.get_visible())
+        self.assertTrue(win._connection_summary.get_visible())
+
+    def test_validation_clears_live_and_announces_once_when_focused(self) -> None:
+        win = self.ready_window(mode="latency")
         win._base_entry.set_text("bad")
-        self.assertEqual(win._next_step.get_text(), "1 of 4 · Enter the endpoint address and API key you were given.")
+        self.assertTrue(win._connection_expander.get_expanded())
+        focus = mock.patch.object(win._base_entry, "grab_focus")
+        focused = focus.start()
+        try:
+            with mock.patch.object(win, "_announce_status") as announce:
+                win._focus_requirement()
+        finally:
+            focus.stop()
+        focused.assert_called_once()
+        announce.assert_called_once_with(URL_ERROR)
+        self.assertEqual(win._connection_status.get_text(), URL_ERROR)
+        self.assertTrue(win._connection_status.get_visible())
+        win._base_entry.set_text("https://first.test/v1")
+        self.assertEqual(win._connection_status.get_text(), "")
+        self.assertFalse(win._connection_status.get_visible())
+        win._base_entry.set_text(" ")
+        with mock.patch.object(win._base_entry, "grab_focus"), \
+                mock.patch.object(win, "_announce_status") as announce:
+            win._focus_requirement()
+        announce.assert_called_once_with(URL_REQUIRED)
+        self.assertEqual(win._connection_status.get_text(), URL_REQUIRED)
+        self.assertTrue(win._connection_status.get_visible())
+        win._base_entry.set_text("bad")
+        self.assertEqual(win._connection_status.get_text(), URL_ERROR)
+        win._base_entry.set_text("https://first.test/v1")
+        self.assertEqual(win._connection_status.get_text(), "")
         for field in ("_fetching", "_queue_active"):
             with self.subTest(field=field):
                 setattr(win, field, True)
                 win._update_controls()
-                self.assertEqual(win._next_step.get_text(), "")
-                self.assertFalse(win._next_step.get_visible())
+                self.assertFalse(win._start_button.get_sensitive())
                 setattr(win, field, False)
 
     def test_single_profile_summary_omits_redundant_profile_name(self) -> None:
@@ -1178,17 +1236,14 @@ class ReadinessTests(UITestCase):
             win._handle_models_ok([DiscoveredModel(model) for model in []], win._discovery_scope())
             self.assertTrue(win._models_fetched)
             self.assertEqual(win._models_status.get_text(),
-                "No models returned. Check the Base URL and API key, then try Fetch models again.")
+                "No models returned. Check the API address and API key, then try Fetch models again.")
             self.assertTrue(win._fetch_button.get_sensitive())
             self.assertEqual(win._start_requirement(), FETCH_MODELS)
             with mock.patch.object(win._fetch_button, "grab_focus") as focus:
                 win._focus_requirement()
             focus.assert_called_once()
             win._handle_models_ok([DiscoveredModel(model) for model in ["only-model"]], win._discovery_scope())
-            self.assertEqual(
-                win._models_status.get_text(),
-                "1 model found. Focus moved to the first model; press Space to toggle it.",
-            )
+            self.assertEqual(win._models_status.get_text(), "1 model found.")
             self.assertEqual(win._checked_models(), ["only-model"])
 
     def test_hidden_model_rows_focus_filter_instead_of_an_invisible_checkbox(self) -> None:
@@ -1273,10 +1328,10 @@ class ScopeAndFooterTests(UITestCase):
         self.assertFalse(win._models_count.has_css_class("dim-label"))
         win._search.set_text("model-f")
         win._apply_model_filter()
-        self.assertEqual(win._models_count.get_text(), "1 shown · 6 selected · 5 hidden by filter")
+        self.assertEqual(win._models_count.get_text(), "1 shown · 6 selected · 5 selected hidden by filter")
         self.assertTrue(win._selected_expander.get_visible())
         self.assertFalse(win._selected_expander.get_expanded())
-        self.assertEqual(win._selected_expander.get_label(), "Review selected models (6)")
+        self.assertEqual(win._selected_expander.get_label(), "Revie_w selected models (6)")
         self.assertFalse(win._selected_list.get_mapped())
         self.assertEqual(win._selected_list.get_text().splitlines(), names)
         self.assertTrue(win._selected_list.get_selectable())
@@ -1306,11 +1361,12 @@ class ScopeAndFooterTests(UITestCase):
 
     def test_scope_count_formatter_covers_hidden_and_empty_selection(self) -> None:
         self.assertEqual(window._scope_count_text(0, 0, 0), "0 shown · 0 selected")
-        self.assertEqual(window._scope_count_text(1, 6, 5), "1 shown · 6 selected · 5 hidden by filter")
+        self.assertEqual(window._scope_count_text(1, 6, 5), "1 shown · 6 selected · 5 selected hidden by filter")
         self.assertEqual(window._scope_count_text(6, 6, 0), "6 shown · 6 selected")
 
     def test_selected_review_keyboard_traversal_skips_collapsed_text(self) -> None:
         win = self.ready_window(mode="latency")
+        win._show_setup_step("models")
         review = win._selected_expander
         selected = win._selected_list
         win.present()
@@ -1377,8 +1433,8 @@ class BulkFilterTests(UITestCase):
             win._test_type.set_selected(1)
             win._rebuild_models(["alpha", "beta", "alphabet", "gamma"])
             self.assertEqual(win._models_count.get_text(), "4 shown · 0 selected")
-            self.assertEqual(win._select_all_button.get_label(), "Select all shown")
-            self.assertEqual(win._clear_models_button.get_label(), "Clear shown")
+            self.assertEqual(win._select_all_button.get_label(), "Select a_ll visible")
+            self.assertEqual(win._clear_models_button.get_label(), "Clear _visible")
             self.assertEqual(
                 win._select_all_button.get_tooltip_text(),
                 "Applies only to models matching the current filter.",
@@ -1401,16 +1457,16 @@ class BulkFilterTests(UITestCase):
                 [box.get_label() for box in win._visible_checkboxes()],
                 ["alpha", "alphabet"],
             )
-            self.assertEqual(win._models_count.get_text(), "2 shown · 1 selected · 1 hidden by filter")
+            self.assertEqual(win._models_count.get_text(), "2 shown · 1 selected · 1 selected hidden by filter")
 
             win._select_all_button.emit("clicked")
             self.assertEqual(win._checked_models(), ["alpha", "beta", "alphabet"])
-            self.assertEqual(win._models_count.get_text(), "2 shown · 3 selected · 1 hidden by filter")
+            self.assertEqual(win._models_count.get_text(), "2 shown · 3 selected · 1 selected hidden by filter")
             self.assertEqual(win._start_hint.get_text(), "Selected: alpha, beta +1")
 
             win._clear_models_button.emit("clicked")
             self.assertEqual(win._checked_models(), ["beta"])
-            self.assertEqual(win._models_count.get_text(), "2 shown · 1 selected · 1 hidden by filter")
+            self.assertEqual(win._models_count.get_text(), "2 shown · 1 selected · 1 selected hidden by filter")
             self.assertEqual(win._start_hint.get_text(), "Selected: beta")
             self.assertEqual(win._search.get_text(), "alpha")
             self.assertFalse(win._models_placeholder.get_visible())
@@ -1436,10 +1492,11 @@ class BulkFilterTests(UITestCase):
             self.assertFalse(win._models_placeholder.get_selectable())
             self.assertFalse(win._models_placeholder.get_activatable())
             self.assertTrue(win._models_placeholder.get_visible())
-            self.assertEqual(win._models_placeholder.get_child().get_text(), NO_MATCH)
-            self.assertTrue(win._models_placeholder.get_child().get_wrap())
+            self.assertEqual(win._models_placeholder_label.get_text(), NO_MATCH)
+            self.assertTrue(win._models_placeholder_label.get_wrap())
+            self.assertTrue(win._clear_filter_button.get_visible())
             self.assertEqual(win._checked_models(), ["beta"])
-            self.assertEqual(win._models_count.get_text(), "0 shown · 1 selected · 1 hidden by filter")
+            self.assertEqual(win._models_count.get_text(), "0 shown · 1 selected · 1 selected hidden by filter")
             self.assertEqual(win._start_hint.get_text(), "Selected: beta")
             self.assertIsNone(win._start_requirement())
             self.assertEqual(win._selected_list.get_text(), "beta")
@@ -1449,11 +1506,13 @@ class BulkFilterTests(UITestCase):
             self.assertEqual(win._checked_models(), ["beta"])
             self.assertEqual(win._search.get_text(), "zzz")
 
-            win._search.set_text("")
+            win._clear_filter_button.emit("clicked")
             self.pump_until(
                 lambda: len(win._visible_checkboxes()) == 2, "cleared model filter"
             )
+            self.assertEqual(win._search.get_text(), "")
             self.assertFalse(win._models_placeholder.get_visible())
+            self.assertFalse(win._clear_filter_button.get_visible())
             self.assertEqual(len(win._visible_checkboxes()), 2)
             win.destroy()
 
@@ -1473,7 +1532,7 @@ class ForgetKeyTests(UITestCase):
             win._forget_button.emit("clicked")
             self.assertEqual(win._key_entry.get_text(), "")
             self.assertFalse(win._forget_button.get_sensitive())
-            self.assertEqual(win._key_status.get_text(), "No stored key. Required for fingerprint detection.")
+            self.assertEqual(win._key_status.get_text(), "No saved key. Required for fingerprint detection.")
 
             win._keys[profile.id] = "stored"
             win._show_key_status()
@@ -1521,10 +1580,10 @@ class EmptyStateTests(UITestCase):
         state = FakeState(make_profiles())
         with self.patches(state):
             _app, win = self.make_window()
-            self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("results")).get_title(), "Speed comparison")
+            self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("results")).get_title(), "Speed results")
             self.assertEqual(
                 win._stack.get_page(win._stack.get_child_by_name("fingerprints")).get_title(),
-                "Fingerprint detection",
+                "Fingerprint results",
             )
 
             speed_empty = win._results_content_stack.get_child_by_name("empty")
@@ -1619,7 +1678,7 @@ class EmptyStateTests(UITestCase):
         win._rebuild_results()
         win._rebuild_fingerprints()
         self.assertEqual(win._results_content_stack.get_visible_child_name(), "waiting")
-        self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("results")).get_title(), "Speed comparison")
+        self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("results")).get_title(), "Speed results")
         self.assertIsNotNone(self.find_label(
             win._results_content_stack.get_child_by_name("waiting"),
             "Waiting for the first run to finish. Completed runs and partial responses are kept if you stop."))
@@ -1649,12 +1708,12 @@ class EmptyStateTests(UITestCase):
         win._detection_results = [parsed()]
         win._rebuild_fingerprints()
         self.assertEqual(win._fp_content_stack.get_visible_child_name(), "content")
-        self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("fingerprints")).get_title(), "Fingerprint detection")
+        self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("fingerprints")).get_title(), "Fingerprint results")
 
         win._detection_results = []
         win._rebuild_fingerprints()
         self.assertEqual(win._fp_content_stack.get_visible_child_name(), "empty")
-        self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("fingerprints")).get_title(), "Fingerprint detection")
+        self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("fingerprints")).get_title(), "Fingerprint results")
 
     def test_status_widgets_live_outside_the_empty_content_stack(self) -> None:
         state = FakeState(make_profiles())
@@ -1997,7 +2056,7 @@ class InterpretationTests(UITestCase):
         self.assertIsNone(self.find_label(content, "Rounds scored"))
         self.assertIsNone(self.find_label(content, "Evidence status"))
         win._capture_snapshot("fingerprints", "https://first.test/v1", ["selected-model"],
-                              (("Rounds requested", 2),))
+                              (("Rounds", 2),))
         win._detection_results = [parsed()]
         report = win._result_report("fingerprints")
         self.assertIn("Rounds scored: 1/2", report)
@@ -2123,8 +2182,8 @@ class InterpretationTests(UITestCase):
         result = parsed([no_score_round(1, "Response stalled: no new data for 60s (chunk stall limit).")])
         self.assertEqual(
             win._detection_reading(result)[2],
-            "Next: the endpoint stalled before the response finished. Check the endpoint or raise "
-            "Chunk stall limit in Setup, then run current setup again.",
+            "Next: the endpoint stalled before the reply finished. Check the endpoint or raise "
+            "Stop if no data arrives (s) in Setup, then run current setup again.",
         )
 
     def test_not_a_model_reply_interpretation(self) -> None:
@@ -3048,22 +3107,32 @@ class LayoutAndAccessibilityTests(UITestCase):
             first = page.get_first_child()
             self.assertIs(first, win._test_type.get_parent())
             self.assertIs(first.get_next_sibling(), win._mode_hint)
-            sections = []
-            child = page.get_first_child()
-            while child is not None:
-                sections.append(child)
-                child = child.get_next_sibling()
-            self.assertIs(win._mode_hint.get_next_sibling(), win._next_step)
-            self.assertNotIn(win._profile_dropdown, self.descendants(first))
+            self.assertIs(win._mode_hint.get_next_sibling(), win._profile_caption)
+            self.assertIs(win._profile_caption.get_next_sibling(), win._connection_expander)
+            self.assertIs(win._connection_expander.get_next_sibling(), win._models_expander)
+            self.assertIs(win._models_expander.get_next_sibling(), win._start_expander)
+            self.assertIsNone(win._start_expander.get_next_sibling())
+            self.assertNotIn(win._profile_dropdown, self.descendants(win._advanced_connection.get_child()))
+            self.assertIsNotNone(self.find_label(win._connection_expander, "1. Connection"))
+            self.assertIsNotNone(self.find_label(win._models_expander, "2. Models"))
+            self.assertIsNotNone(self.find_label(win._start_expander, "3. Start"))
+            self.assertIsNotNone(self.find_label(win._start_expander, "Test settings"))
             self.assertFalse(win._advanced_connection.get_expanded())
-            win._connection_expander.set_expanded(True)
+            connection_content = self.descendants(win._connection_expander.get_child())
+            self.assertIn(win._profile_dropdown, connection_content)
+            self.assertIn(win._new_button, connection_content)
+            self.assertIn(win._delete_button, connection_content)
+            self.assertIn(win._base_entry, connection_content)
+            self.assertIn(win._key_entry, connection_content)
             win._advanced_connection.set_expanded(True)
-            self.assertIsNotNone(self.find_label(win._advanced_connection, "Profile"))
-            self.assertIn(win._advanced_connection, self.ancestors(win._profile_dropdown))
+            advanced_content = self.descendants(win._advanced_connection.get_child())
+            self.assertIsNotNone(self.find_label(win._advanced_connection, "Connection name"))
+            self.assertIsNotNone(self.find_label(win._advanced_connection, "Protocol"))
+            self.assertIn(win._name_entry, advanced_content)
+            self.assertIn(win._protocol_dropdown, advanced_content)
+            self.assertIn(win._protocol_help, advanced_content)
+            self.assertNotIn(win._profile_dropdown, advanced_content)
             win._advanced_connection.set_expanded(False)
-            self.assertIsNotNone(self.find_label(sections[3], "Connection"))
-            self.assertIsNotNone(self.find_label(sections[4], "Models"))
-            self.assertIsNotNone(self.find_label(sections[5], "Test settings"))
             self.assertFalse(win._test_stack.get_vhomogeneous())
             pages = win._stack.get_pages()
             self.assertEqual([pages.get_item(index).get_name() for index in range(pages.get_n_items())],
@@ -3071,7 +3140,7 @@ class LayoutAndAccessibilityTests(UITestCase):
             self.assertNotIn(win._setup_scroller, list(self.ancestors(win._start_button)))
             self.assertNotIn(win._setup_scroller, list(self.ancestors(win._start_hint)))
             self.assertIs(
-                win._start_button.get_parent().get_parent().get_parent(),
+                win._start_button.get_parent().get_parent(),
                 win._setup_scroller.get_parent(),
             )
             self.assertIs(win._start_hint.get_parent(), win._start_button.get_parent())
@@ -3080,7 +3149,9 @@ class LayoutAndAccessibilityTests(UITestCase):
     def test_models_list_grows_and_start_footer_is_inline(self) -> None:
         win = self.ready_window()
         self.assertEqual(win._models_scroll.get_min_content_height(), 96)
-        self.assertEqual(win._models_scroll.get_max_content_height(), 200)
+        self.assertEqual(win._models_scroll.get_max_content_height(), 280)
+        self.assertEqual(win._models_scroll.get_policy(), (Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC))
+        self.assertFalse(win._models_scroll.get_overlay_scrolling())
         self.assertFalse(win._models_scroll.get_vexpand())
         self.assertTrue(win._models_scroll.get_propagate_natural_height())
         self.assertTrue(win._start_hint.get_wrap())
@@ -3093,9 +3164,7 @@ class LayoutAndAccessibilityTests(UITestCase):
         while child is not None:
             sections.append(child)
             child = child.get_next_sibling()
-        models = next(section for section in sections if self.find_label(section, "Models") is not None)
-        settings = next(section for section in sections if self.find_label(section, "Test settings") is not None)
-        self.assertLess(sections.index(models), sections.index(settings))
+        self.assertLess(sections.index(win._models_expander), sections.index(win._start_expander))
         self.assertNotIn(win._setup_scroller, list(self.ancestors(win._start_button)))
 
     def test_first_model_and_start_fit_the_default_viewport(self) -> None:
@@ -3124,11 +3193,11 @@ class LayoutAndAccessibilityTests(UITestCase):
         win = self.ready_window()
         self.assertEqual(
             win._base_url_hint.get_text(),
-            "Enter the API root, usually ending in /v1.",
+            "Paste the address you were given, for example https://api.example.com/v1.",
         )
         self.assertEqual(
             win._protocol_help.get_text(),
-            "Most endpoints use Chat Completions; choose Responses only when the endpoint requires it.",
+            "Most connections use Chat Completions. Change this only if you were told the endpoint needs Responses.",
         )
 
     def test_result_panes_fit_row_counts(self) -> None:
@@ -3318,28 +3387,31 @@ class LayoutAndAccessibilityTests(UITestCase):
         state = FakeState(make_profiles())
         with self.patches(state):
             _app, win = self.make_window()
-            associations = {
-                "Task": win._test_type,
-                "Profile": win._profile_dropdown,
-                "Name": win._name_entry,
-                "Base URL": win._base_entry,
-                "API key": win._key_entry,
-                "Prompt": win._prompt_view,
-                "Runs per model": win._runs_spin,
-                "Max tokens": win._max_tokens_spin,
-                "Stall timeout (s)": win._stall_spin,
-                "Max duration (s)": win._duration_spin,
-                "Rounds requested": win._rounds_spin,
-                "Timeout (s)": win._detection_timeout_spin,
-                "Chunk stall limit (s)": win._detection_stall_spin,
-            }
-            for text, widget in associations.items():
+            speed_page = win._test_stack.get_child_by_name("latency")
+            fingerprints_page = win._test_stack.get_child_by_name("fingerprints")
+            associations = [
+                ("Test type", win._test_type, win),
+                ("Saved connection", win._profile_dropdown, win),
+                ("Connection name", win._name_entry, win),
+                ("API address", win._base_entry, win),
+                ("API key", win._key_entry, win),
+                ("Prompt", win._prompt_view, win),
+                ("Runs per model", win._runs_spin, win),
+                ("Max reply length (tokens)", win._max_tokens_spin, win),
+                ("Stop if no data arrives (s)", win._stall_spin, speed_page),
+                ("Maximum time per run (s)", win._duration_spin, win),
+                ("Rounds", win._rounds_spin, fingerprints_page),
+                ("Response wait limit (s)", win._detection_timeout_spin, fingerprints_page),
+                ("Stop if no data arrives (s)", win._detection_stall_spin, fingerprints_page),
+            ]
+            for text, widget, root in associations:
                 win._test_type.set_selected(0 if widget in (win._rounds_spin, win._detection_timeout_spin,
                                                             win._detection_stall_spin) else 1)
                 win._connection_expander.set_expanded(True)
                 win._advanced_connection.set_expanded(True)
                 win._advanced.set_expanded(True)
-                label = self.find_label(win, text)
+                win._test_settings_expander.set_expanded(True)
+                label = self.find_label(root, text)
                 self.assertIsNotNone(label, text)
                 self.assertIs(label.get_mnemonic_widget(), widget, text)
                 self.assertTrue(label.get_use_underline(), text)
@@ -3350,21 +3422,20 @@ class LayoutAndAccessibilityTests(UITestCase):
                 finally:
                     widget.disconnect(handler)
                 self.assertEqual(activated, [True], text)
-            fingerprints_page = win._test_stack.get_child_by_name("fingerprints")
             self.assertIn(win._rounds_spin, self.descendants(fingerprints_page))
             self.assertIn(win._detection_timeout_spin, self.descendants(fingerprints_page))
             self.assertIn(win._detection_stall_spin, self.descendants(fingerprints_page))
             self.assertEqual(
                 win._detection_timeout_spin.get_tooltip_text(),
-                "Time allowed for a response to start; in streaming mode this waits for the first byte.",
+                "Time allowed for each reply to start; in streaming mode this waits for the first byte.",
             )
             self.assertEqual(
                 win._detection_stall_spin.get_tooltip_text(),
-                "Maximum time between response chunks before detection stops that response.",
+                "Maximum time between response chunks before detection stops that reply.",
             )
             self.assertIn(
-                "Each round sends three sequential number-generation prompts. Timeout applies to each response. "
-                "Chunk stall limit stops a response when no new data arrives for that long. More rounds add "
+                "Each round sends three sequential number prompts. The response wait limit applies to each reply. "
+                "Stop if no data arrives stops a reply when no new data arrives for that long. More rounds add "
                 "another attempt at usable evidence; they do not confirm identity or combine into a stronger result.",
                 [widget.get_text() for widget in self.descendants(fingerprints_page) if isinstance(widget, Gtk.Label)],
             )
@@ -3376,8 +3447,6 @@ class LayoutAndAccessibilityTests(UITestCase):
             _app, win = self.make_window()
             for widget in (
                 win._start_hint,
-                win._mode_hint,
-                win._next_step,
                 win._models_count,
                 win._key_status,
                 win._profile_caption,
@@ -3389,9 +3458,20 @@ class LayoutAndAccessibilityTests(UITestCase):
                 win._fp_found,
                 win._fp_limits,
                 win._fp_next,
-                win._models_placeholder.get_child(),
+                win._models_placeholder_label,
             ):
                 self.assertFalse(widget.has_css_class("dim-label"))
+            for widget in (
+                win._mode_hint,
+                win._base_url_hint,
+                win._protocol_help,
+                win._usage_caption,
+                win._connection_summary,
+                win._models_summary,
+                win._test_settings_summary,
+                win._start_step_summary,
+            ):
+                self.assertTrue(widget.has_css_class("dim-label"))
             win.destroy()
 
     def test_fingerprint_header_tooltips_and_long_value_tooltips(self) -> None:
@@ -3590,9 +3670,9 @@ class ProvenanceAndActionTests(UITestCase):
         self.assertEqual(snapshot.models, tuple(models))
         self.assertEqual(snapshot.settings, (
             ("Protocol", "Chat Completions"),
-            ("Prompt", config.prompt), ("Runs per model", config.runs), ("Max tokens", config.max_tokens),
-            ("Stall timeout (s)", config.stall_timeout_s), ("Max duration (s)", config.max_duration_s),
-            ("Request token usage", config.request_usage),
+            ("Prompt", config.prompt), ("Runs per model", config.runs), ("Max reply length (tokens)", config.max_tokens),
+            ("Stop if no data arrives (s)", config.stall_timeout_s), ("Maximum time per run (s)", config.max_duration_s),
+            ("Ask for reported token counts", config.request_usage),
         ))
         self.assertEqual((config.prompt, config.runs, config.max_tokens, config.stall_timeout_s,
                           config.max_duration_s, config.request_usage),
@@ -3646,18 +3726,18 @@ class ProvenanceAndActionTests(UITestCase):
         self.assertEqual(config.protocol, "chat-completions")
         self.assertEqual(snapshot.settings, (
             ("Protocol", "Chat Completions"),
-            ("Rounds requested", 2), ("Per-response timeout (s)", 45),
-            ("Chunk stall limit (s)", 75), ("Samples per round", 3),
+            ("Rounds", 2), ("Response wait limit (s)", 45),
+            ("Stop if no data arrives (s)", 75), ("Samples per round", 3),
             ("Parallel responses", 1), ("Update check", False),
         ))
         self.assertNotIn(key, repr(snapshot) + win._provenance["fingerprints"][2].get_text())
         self.assertIn(
-            "Rounds requested: 2", win._provenance["fingerprints"][2].get_text()
+            "Rounds: 2", win._provenance["fingerprints"][2].get_text()
         )
         win._queue_active = False
         win._rounds_spin.set_value(7)
         win._selected_models.append("later-model")
-        self.assertEqual(dict(snapshot.settings)["Rounds requested"], 2)
+        self.assertEqual(dict(snapshot.settings)["Rounds"], 2)
         self.assertEqual(snapshot.models, ("model-a", "model-b"))
 
     def test_result_actions_validate_current_setup_and_use_replacement_path(self) -> None:
@@ -3771,7 +3851,7 @@ class ProvenanceAndActionTests(UITestCase):
                 config = observed[0][3]
                 self.assertEqual(config.request_usage, expected)
                 self.assertEqual(
-                    dict(win._snapshots["latency"].settings)["Request token usage"],
+                    dict(win._snapshots["latency"].settings)["Ask for reported token counts"],
                     expected,
                 )
                 win._queue_active = False
@@ -3822,7 +3902,7 @@ class ProvenanceAndActionTests(UITestCase):
         )
         not_run = report.split("not-run\n", 1)[1].split("\n\n", 1)[0]
         self.assertNotIn("Cross-round consistency:", not_run)
-        self.assertIn("Chunk stall limit (s): 60", report)
+        self.assertIn("Stop if no data arrives (s): 60", report)
         self.assertIn("not-run\nEvidence: no result returned", report)
 
     def test_copy_report_failure_preserves_evidence_and_announces_recovery(self) -> None:
@@ -4101,7 +4181,7 @@ class ConnectionRefinementTests(UITestCase):
         self.assertEqual(win._models_adjust_handler, 0)
         self.assertFalse(win._cancel_fetch_button.get_visible())
         self.assertTrue(win._fetch_button.get_sensitive())
-        self.assertEqual(win._fetch_button.get_label(), "Fetch models")
+        self.assertEqual(win._fetch_button.get_label(), "_Fetch models")
         self.assertEqual([row.model_name for row in win._model_rows], models)
         self.assertEqual(win._checked_models(), selected)
         self.assertFalse(win._stop_event.is_set())
@@ -4164,7 +4244,7 @@ class ConnectionRefinementTests(UITestCase):
                 win._base_entry.set_text("https://changed.test/v1")
                 win._events.put((kind, (win._fetch_generation, scope, value)))
                 win._drain_events()
-                self.assertEqual(win._models_status.get_text(), "Connection changed; fetch models again")
+                self.assertEqual(win._models_status.get_text(), "The connection changed. Fetch models again.")
                 self.assertEqual(win._connection_status.get_text(), "")
                 self.assertTrue(win._connection_expander.get_expanded())
                 self.assertFalse(win._fetching)
@@ -4254,15 +4334,21 @@ class ConnectionRefinementTests(UITestCase):
         win._base_entry.set_text("https://user:pass@edited.test/v2?token=secret#fragment")
         with mock.patch.object(win, "_commit_current_profile") as commit:
             win._connection_expander.set_expanded(False)
+            self.assertTrue(win._connection_expander.get_expanded())
+            win._show_setup_step("models")
         commit.assert_not_called()
         self.assertIs(win._current_profile, profile)
+        self.assertFalse(win._connection_expander.get_expanded())
+        self.assertTrue(win._models_expander.get_expanded())
         text = win._connection_summary.get_text()
         for value in ("https://edited.test/v2", "Chat Completions", win._key_status.get_text()):
             self.assertIn(value, text)
-        for value in ("private-key", "user:pass", "token=secret", "#fragment"):
+        for value in ("private-key", "user:pass", "token:secret", "token=secret", "#fragment"):
             self.assertNotIn(value, text)
         self.assertNotIn("Edited", text)
         self.assertEqual(win._connection_summary.get_tooltip_text(), text)
+        self.assertTrue(win._connection_summary.get_visible())
+        self.assertFalse(win._models_summary.get_visible())
         win._queue_active = True
         win._update_controls()
         self.assertTrue(win._connection_expander.get_sensitive())
@@ -4280,7 +4366,8 @@ class ConnectionRefinementTests(UITestCase):
             lambda: win._protocol_dropdown.set_selected(1),
         ):
             with self.subTest(recover=recover):
-                win._connection_expander.set_expanded(False)
+                win._show_setup_step("models")
+                self.assertFalse(win._connection_expander.get_expanded())
                 win._fetch_focus_hint = True
                 win._watch_models_adjustment()
                 recover()
@@ -4296,7 +4383,8 @@ class ConnectionRefinementTests(UITestCase):
 
     def test_requirement_expands_before_focusing_hidden_key(self):
         win = self.ready_window(mode="fingerprints", key=None)
-        win._connection_expander.set_expanded(False)
+        win._show_setup_step("models")
+        self.assertFalse(win._connection_expander.get_expanded())
         expanded = []
         with mock.patch.object(win._key_entry, "grab_focus", side_effect=lambda: expanded.append(win._connection_expander.get_expanded())):
             win._focus_requirement()
@@ -4304,7 +4392,8 @@ class ConnectionRefinementTests(UITestCase):
 
     def test_compact_scroll_preserves_fitting_first_row_but_aligns_clipped_rows(self):
         win = self.ready_window()
-        win._connection_expander.set_expanded(False)
+        win._show_setup_step("models")
+        self.assertFalse(win._connection_expander.get_expanded())
         adjustment = mock.Mock()
         adjustment.get_lower.return_value = 0
         adjustment.get_value.return_value = 40
@@ -4619,8 +4708,9 @@ class ReplacementReviewTests(UITestCase):
         self.assertEqual(dialog.cancel_button.get_parent().get_halign(), Gtk.Align.END)
         for value in ("Profile: Profile [redacted]", "Endpoint: https://first.test/v1", "Protocol: Responses",
                       "Models: model-a, hidden-[redacted]", "Full prompt\nSecond line [redacted]",
-                      "Runs per model: 3", "Max tokens: 512", "Stall timeout (s): 25.0",
-                      "Max duration (s): 90.0", "Request token usage: Enabled"):
+                      "Runs per model: 3", "Max reply length (tokens): 512",
+                      "Stop if no data arrives (s): 25.0", "Maximum time per run (s): 90.0",
+                      "Ask for reported token counts: Enabled"):
             self.assertIn(value, text)
         for value in (key, "user:pass", "token=private", "#fragment"):
             self.assertNotIn(value, text + dialog.original_preview.get_text())
@@ -4640,8 +4730,8 @@ class ReplacementReviewTests(UITestCase):
         win._detection_stall_spin.set_value(75)
         dialog = self.open_replacement(win)
         text = dialog.current_settings.get_text()
-        for value in ("Rounds requested: 4", "Per-response timeout (s): 45",
-                      "Chunk stall limit (s): 75", "Samples per round: 3",
+        for value in ("Rounds: 4", "Response wait limit (s): 45",
+                      "Stop if no data arrives (s): 75", "Samples per round: 3",
                       "Parallel responses: 1", "Update check: Disabled"):
             self.assertIn(value, text)
         self.assertNotIn("Prompt:", text)
@@ -4783,7 +4873,6 @@ class RemainingCritiqueRegressionTests(UITestCase):
             with self.subTest(count=count, expanded=expanded, mode=mode):
                 win = self.ready_window(mode=mode, key=key)
                 win._rebuild_models(["long-model-" + "x" * 120 + str(index) for index in range(count)])
-                win._connection_expander.set_expanded(expanded)
                 win.set_default_size(820, 600)
                 win.present()
                 self.pump_until(lambda: win.get_width() == 820 and win.get_height() == 600
@@ -4794,42 +4883,53 @@ class RemainingCritiqueRegressionTests(UITestCase):
                 self.assertTrue(win._start_hint.get_wrap())
                 horizontal = win._setup_scroller.get_hadjustment()
                 self.assertLessEqual(horizontal.get_upper(), horizontal.get_page_size())
+                if key is None:
+                    self.assertTrue(win._connection_expander.get_expanded())
+                    self.assertEqual(win._start_requirement(), KEY_REQUIRED)
                 content = self.scroll_child(win._setup_scroller)
+                if count:
+                    win._show_setup_step("models")
+                    self.assertTrue(win._models_expander.get_expanded())
+                    win._model_checkboxes[0].set_active(True)
+                    self.assertIn(win._model_checkboxes[0].get_label(), win._checked_models())
+                    models_adjustment = win._models_scroll.get_vadjustment()
+                    if count == 40:
+                        self.pump_until(
+                            lambda: models_adjustment.get_upper() > models_adjustment.get_page_size(),
+                            "model list overflow",
+                        )
+                        models_adjustment.set_value(models_adjustment.get_upper() - models_adjustment.get_page_size())
+                        self.pump_until(lambda: self.is_reachable(win._model_rows[-1], win._models_scroll),
+                                        "last model recovery")
+                        self.assert_reachable(win._model_rows[-1], win._models_scroll)
+                win._show_setup_step("start")
+                self.assertTrue(win._start_expander.get_expanded())
+                if expanded:
+                    win._test_settings_expander.set_expanded(True)
+                self.pump_until(lambda: win._test_settings_expander.get_mapped(),
+                                "setup settings allocated")
                 settings = self.find_label(content, "Test settings")
+                self.assertIsNotNone(settings)
                 adjustment = win._setup_scroller.get_vadjustment()
                 adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
                 self.pump_until(lambda: self.is_reachable(settings, win._setup_scroller),
                                 "Setup settings scroll recovery")
                 self.assert_reachable(settings, win._setup_scroller)
                 adjustment.set_value(0)
-                if count:
-                    win._model_checkboxes[0].set_active(True)
-                    self.assertIn(win._model_checkboxes[0].get_label(), win._checked_models())
-                    models_adjustment = win._models_scroll.get_vadjustment()
-                    if count == 40:
-                        self.assertGreater(models_adjustment.get_upper(), models_adjustment.get_page_size())
-                        models_adjustment.set_value(models_adjustment.get_upper() - models_adjustment.get_page_size())
-                        self.pump_until(lambda: self.is_reachable(win._model_rows[-1], win._models_scroll),
-                                        "last model recovery")
-                        self.assert_reachable(win._model_rows[-1], win._models_scroll)
-                if key is None:
-                    self.assertTrue(win._connection_expander.get_expanded())
-                    self.assertEqual(win._start_requirement(), KEY_REQUIRED)
                 win.destroy()
 
     def test_setup_overflow_hint_disappears_at_scroll_end(self):
         win = self.ready_window()
-        win._connection_expander.set_expanded(True)
+        self.assertEqual(win._setup_scroller.get_policy(), (Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC))
+        self.assertFalse(win._setup_scroller.get_overlay_scrolling())
+        self.assertFalse(hasattr(win, "_setup_more_hint"))
+        win._show_setup_step("connection")
         win.set_default_size(820, 600)
         win.present()
-        self.pump_until(lambda: win.get_width() == 820 and win.get_height() == 600
-                        and win._setup_more_hint.get_visible(), "Setup overflow hint")
-        self.assertEqual(win._setup_more_hint.get_text(), "More settings below; scroll to see them.")
+        self.pump_until(lambda: win.get_width() == 820 and win.get_height() == 600,
+                        "Setup viewport size")
         adjustment = win._setup_scroller.get_vadjustment()
-        adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
-        self.pump_until(lambda: not win._setup_more_hint.get_visible(), "Setup scroll end")
-        adjustment.set_value(0)
-        self.pump_until(lambda: win._setup_more_hint.get_visible(), "Setup overflow hint restored")
+        self.assertGreaterEqual(adjustment.get_upper(), adjustment.get_page_size())
 
     def test_speed_recovery_uses_http_status_and_preserves_protocol_hint(self):
         win = self.ready_window()
@@ -4881,7 +4981,7 @@ class RemainingCritiqueRegressionTests(UITestCase):
                     win._show_result_state(mode, True, False)
                 pages = win._stack.get_pages()
                 self.assertEqual([pages.get_item(index).get_title() for index in range(pages.get_n_items())],
-                                 ["Setup", "Fingerprint detection", "Speed comparison"])
+                                 ["Setup", "Fingerprint results", "Speed results"])
         win._fetching = win._replacement_pending = win._queue_active = False
 
     def test_collapsed_and_expanded_connection_summary_share_safe_accessibility(self):
@@ -4892,15 +4992,21 @@ class RemainingCritiqueRegressionTests(UITestCase):
             win._show_key_status()
             for expanded in (False, True):
                 with self.subTest(warning=warning, expanded=expanded), self.accessible_calls() as calls:
-                    win._connection_expander.set_expanded(expanded)
+                    if expanded:
+                        win._show_setup_step("connection")
+                    else:
+                        win._show_setup_step("models")
+                    self.assertEqual(win._connection_expander.get_expanded(), expanded)
                     win._refresh_connection_summary()
                     text = win._connection_summary.get_text()
                     self.assertIn("https://first.test/v1", text)
                     self.assertIn("Chat Completions", text)
                     if expanded:
                         self.assertNotIn(win._key_status.get_text(), text)
+                        self.assertFalse(win._connection_summary.get_visible())
                     else:
                         self.assertIn(win._key_status.get_text(), text)
+                        self.assertTrue(win._connection_summary.get_visible())
                     self.assertEqual(win._connection_summary.get_tooltip_text(), text)
                     for widget in (win._connection_summary, win._connection_expander):
                         self.assertEqual(self.accessible_value(calls, widget, Gtk.AccessibleProperty.DESCRIPTION), text)
@@ -4910,11 +5016,9 @@ class RemainingCritiqueRegressionTests(UITestCase):
         win._test_type.set_selected(0)
         win._keys.clear()
         win._show_key_status()
-        win._connection_expander.set_expanded(False)
-        win._refresh_connection_summary()
+        win._show_setup_step("models")
         self.assertIn("Required for fingerprint detection", win._connection_summary.get_text())
-        win._connection_expander.set_expanded(True)
-        win._refresh_connection_summary()
+        win._show_setup_step("connection")
         self.assertNotIn("Required for fingerprint detection", win._connection_summary.get_text())
 
     def test_speed_runs_complete_partial_zero_failed_cancelled_and_frozen(self):
@@ -5047,6 +5151,392 @@ class RemainingCritiqueRegressionTests(UITestCase):
 
 
 @unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
+class SetupOverhaulRegressionTests(UITestCase):
+    def test_setup_accordion_keeps_one_step_expanded_and_chooses_default(self):
+        profiles = make_profiles()
+        state = FakeState(profiles, LastConfig(profile_id=profiles[0].id, test_type="fingerprints"))
+        _app, win = self.patched_window(state)
+        self.assertEqual(win._setup_step, "models")
+        self.assertTrue(win._models_expander.get_expanded())
+        win._handle_keys_loaded(({}, None))
+        self.assertEqual(win._setup_step, "connection")
+        self.assertTrue(win._connection_expander.get_expanded())
+        self.assertEqual(win._default_setup_step(), "connection")
+        win._test_type.set_selected(1)
+        self.assertEqual(win._default_setup_step(), "models")
+        win._rebuild_models(["model-a"])
+        win._model_checkboxes[0].set_active(True)
+        self.assertEqual(win._default_setup_step(), "start")
+        steps = (
+            ("connection", win._connection_expander),
+            ("models", win._models_expander),
+            ("start", win._start_expander),
+        )
+        for step_key, expander in steps:
+            if not expander.get_expanded():
+                expander.set_expanded(True)
+            self.assertEqual(win._setup_step, step_key)
+            self.assertEqual(
+                [key for key, widget in steps if widget.get_expanded()],
+                [step_key],
+            )
+            expander.set_expanded(False)
+            self.assertTrue(expander.get_expanded())
+            self.assertEqual(
+                [key for key, widget in steps if widget.get_expanded()],
+                [step_key],
+            )
+        win.destroy()
+
+    def test_test_settings_summary_tracks_library_rounds_prompt_and_stays_visible(self):
+        win = self.ready_window(mode="fingerprints")
+        self.assertFalse(win._test_settings_expander.get_expanded())
+        self.assertTrue(win._test_settings_summary.get_visible())
+        win._bank_installed = InstalledBank("1.2.3", "2026-12-03T19:16:16.149Z", 42)
+        win._refresh_bank_status()
+        self.assertEqual(
+            win._test_settings_summary.get_text(),
+            "1 round · 120s timeout · library 42 models",
+        )
+        win._rounds_spin.set_value(3)
+        win._detection_timeout_spin.set_value(45)
+        self.assertEqual(
+            win._test_settings_summary.get_text(),
+            "3 rounds · 45s timeout · library 42 models",
+        )
+        win._show_setup_step("start")
+        win._test_settings_expander.set_expanded(True)
+        self.assertTrue(win._test_settings_summary.get_visible())
+        self.assertEqual(
+            win._test_settings_summary.get_text(),
+            "3 rounds · 45s timeout · library 42 models",
+        )
+        win._test_settings_expander.set_expanded(False)
+        self.assertTrue(win._test_settings_summary.get_visible())
+
+        speed = self.ready_window(mode="latency", prompt="Custom prompt")
+        self.assertFalse(speed._test_settings_expander.get_expanded())
+        self.assertTrue(speed._test_settings_summary.get_visible())
+        self.assertEqual(speed._test_settings_summary.get_text(), "5 runs · custom prompt")
+        speed._prompt_view.get_buffer().set_text(DEFAULT_PROMPT)
+        self.assertEqual(speed._test_settings_summary.get_text(), "5 runs · default prompt")
+        speed._prompt_view.get_buffer().set_text("")
+        self.assertEqual(speed._test_settings_summary.get_text(), "5 runs · no prompt yet")
+        win.destroy()
+        speed.destroy()
+
+    def test_focus_requirement_opens_steps_and_announces_validation_once(self):
+        win = self.ready_window(mode="fingerprints", key=None)
+        win._show_setup_step("start")
+        self.assertFalse(win._connection_expander.get_expanded())
+        with mock.patch.object(win._key_entry, "grab_focus") as focus, \
+                mock.patch.object(win, "_announce_status") as announce:
+            win._focus_requirement()
+        focus.assert_called_once()
+        announce.assert_called_once_with(KEY_REQUIRED)
+        self.assertTrue(win._connection_expander.get_expanded())
+        self.assertFalse(win._start_expander.get_expanded())
+
+        models = self.ready_window(mode="latency")
+        for box in models._model_checkboxes:
+            box.set_active(False)
+        models._show_setup_step("start")
+        with mock.patch.object(models._model_checkboxes[0], "grab_focus") as focus, \
+                mock.patch.object(models, "_announce_status") as announce:
+            models._focus_requirement()
+        focus.assert_called_once()
+        announce.assert_called_once_with(NO_MODELS)
+        self.assertTrue(models._models_expander.get_expanded())
+        self.assertFalse(models._start_expander.get_expanded())
+
+        prompt = self.ready_window(mode="latency", prompt="")
+        with mock.patch.object(prompt._prompt_view, "grab_focus") as focus, \
+                mock.patch.object(prompt, "_announce_status") as announce:
+            prompt._focus_requirement()
+        focus.assert_called_once()
+        announce.assert_called_once_with(NO_PROMPT)
+        self.assertTrue(prompt._start_expander.get_expanded())
+        self.assertTrue(prompt._test_settings_expander.get_expanded())
+        win.destroy()
+        models.destroy()
+        prompt.destroy()
+
+    def test_key_status_priority_forget_visibility_and_connection_recovery(self):
+        win = self.ready_window(mode="fingerprints", key=None)
+        profile = win._current_profile
+        self.assertEqual(
+            win._key_status.get_text(),
+            "No saved key. Required for fingerprint detection.",
+        )
+        self.assertFalse(win._forget_button.get_visible())
+        win._key_entry.set_text("typed-key")
+        self.assertEqual(
+            win._key_status.get_text(),
+            "Key entered. It will be saved when you leave this field.",
+        )
+        self.assertTrue(win._forget_button.get_visible())
+        win._key_warning = "Keyring unavailable"
+        win._show_key_status()
+        self.assertEqual(
+            win._key_status.get_text(),
+            "Keyring unavailable; keys are kept for this session only.",
+        )
+        win._key_entry.set_text("")
+        win._show_key_status()
+        self.assertEqual(
+            win._key_status.get_text(),
+            "Keyring unavailable; keys are kept for this session only. "
+            "Required for fingerprint detection.",
+        )
+        self.assertFalse(win._forget_button.get_visible())
+        win._key_warning = None
+        win._keys[profile.id] = "stored-key"
+        win._show_key_status()
+        self.assertEqual(win._key_status.get_text(), "Key stored securely.")
+        self.assertTrue(win._forget_button.get_visible())
+        win._show_setup_step("models")
+        self.assertFalse(win._connection_expander.get_expanded())
+        with mock.patch.object(win._key_mutations, "clear") as clear:
+            win._on_forget_key(win._forget_button)
+        clear.assert_called_once_with(profile.id)
+        self.assertNotIn(profile.id, win._keys)
+        self.assertTrue(win._connection_expander.get_expanded())
+        self.assertEqual(
+            win._key_status.get_text(),
+            "No saved key. Required for fingerprint detection.",
+        )
+        self.assertFalse(win._forget_button.get_visible())
+        win.destroy()
+
+    def test_fetch_spinner_cancel_filter_reset_and_models_height_clamp(self):
+        win = self.ready_window()
+        win.present()
+        self.pump_until(win.get_mapped, "fetch test window mapped")
+        scope = win._discovery_scope()
+        win._handle_models_ok([DiscoveredModel("alpha"), DiscoveredModel("beta")], scope)
+        win._model_checkboxes[0].set_active(True)
+        selected = win._checked_models()
+        with mock.patch.object(window.threading, "Thread"):
+            win._on_fetch(win._fetch_button)
+        self.pump_until(
+            lambda: win._fetch_spinner.get_mapped()
+            and win._fetch_spinner.get_width() > 0
+            and win._fetch_spinner.get_height() > 0,
+            "fetch spinner allocated",
+        )
+        self.assertGreater(win._fetch_spinner.get_width(), 0)
+        self.assertGreater(win._fetch_spinner.get_height(), 0)
+        self.assertTrue(win._fetch_spinner.get_visible())
+        self.assertTrue(win._fetch_spinner.get_spinning())
+        self.assertEqual(win._fetch_button.get_label(), "Fetching…")
+        self.assertEqual(win._models_status.get_text(), "Fetching models…")
+        self.assertTrue(win._cancel_fetch_button.get_visible())
+        with mock.patch.object(win, "_announce_status") as announce, \
+                mock.patch.object(win._fetch_button, "grab_focus"):
+            win._cancel_fetch(win._cancel_fetch_button)
+        announce.assert_called_once_with("Model fetch cancelled. Existing models are unchanged.")
+        self.assertFalse(win._fetch_spinner.get_visible())
+        self.assertFalse(win._fetch_spinner.get_spinning())
+        self.assertEqual(win._fetch_button.get_label(), "_Fetch models")
+        self.assertFalse(win._cancel_fetch_button.get_visible())
+        self.assertEqual(win._checked_models(), selected)
+        self.assertEqual([row.model_name for row in win._model_rows], ["alpha", "beta"])
+
+        self.assertFalse(win._clear_filter_button.get_visible())
+        win._search.set_text("zzz")
+        win._apply_model_filter()
+        self.assertEqual(win._models_placeholder_label.get_text(), NO_MATCH)
+        self.assertTrue(win._clear_filter_button.get_visible())
+        win._clear_filter_button.emit("clicked")
+        self.assertEqual(win._search.get_text(), "")
+        self.assertFalse(win._models_placeholder.get_visible())
+        self.assertFalse(win._clear_filter_button.get_visible())
+        self.assertEqual(win._checked_models(), selected)
+
+        win._rebuild_models([])
+        self.assertEqual(win._models_scroll.get_min_content_height(), 96)
+        win._rebuild_models([f"model-{index}" for index in range(5)])
+        with mock.patch.object(win._model_rows[0], "measure", return_value=(0, 30)):
+            win._update_models_scroll_height()
+        self.assertEqual(win._models_scroll.get_min_content_height(), 154)
+        win._rebuild_models([f"model-{index}" for index in range(20)])
+        with mock.patch.object(win._model_rows[0], "measure", return_value=(0, 30)):
+            win._update_models_scroll_height()
+        self.assertEqual(win._models_scroll.get_min_content_height(), 280)
+        win.destroy()
+
+    def test_setup_shortcuts_are_registered_guarded_and_in_tooltips(self):
+        win = self.ready_window()
+        app = win.get_application()
+        self.assertEqual(app.get_accels_for_action("win.start-test"), ["<Control>Return"])
+        self.assertEqual(app.get_accels_for_action("win.fetch-models"), ["<Shift><Control>f"])
+        self.assertEqual(app.get_accels_for_action("win.focus-filter"), ["<Control>f"])
+        start_shortcut = win._shortcut_label("start-test", "Ctrl+Enter")
+        fetch_shortcut = win._shortcut_label("fetch-models", "Ctrl+Shift+F")
+        filter_shortcut = win._shortcut_label("focus-filter", "Ctrl+F")
+        self.assertIn(f"({start_shortcut})", win._start_button.get_tooltip_text())
+        self.assertIn(f"({fetch_shortcut})", win._fetch_button.get_tooltip_text())
+        self.assertIn(f"({filter_shortcut})", win._search.get_tooltip_text())
+
+        with mock.patch.object(win, "_on_start") as start, \
+                mock.patch.object(win, "_on_fetch") as fetch, \
+                mock.patch.object(win._search, "grab_focus") as focus_search, \
+                mock.patch.object(win, "_focus_models") as focus_models:
+            win._activate_start_shortcut()
+            win._activate_fetch_shortcut()
+            win._activate_filter_shortcut()
+        start.assert_called_once_with(win._start_button)
+        fetch.assert_called_once_with(win._fetch_button)
+        focus_search.assert_called_once()
+        focus_models.assert_not_called()
+
+        win._rebuild_models([])
+        win._fetching = True
+        win._update_controls()
+        self.assertFalse(win._search.get_sensitive())
+        with mock.patch.object(win, "_on_start") as start, \
+                mock.patch.object(win, "_on_fetch") as fetch, \
+                mock.patch.object(win._search, "grab_focus") as focus_search, \
+                mock.patch.object(win, "_focus_models") as focus_models:
+            win._activate_fetch_shortcut()
+            win._activate_filter_shortcut()
+        fetch.assert_not_called()
+        focus_search.assert_not_called()
+        focus_models.assert_called_once()
+        win._fetching = False
+        win._update_controls()
+
+        win._stack.set_visible_child_name("results")
+        with mock.patch.object(win, "_on_start") as start, \
+                mock.patch.object(win, "_on_fetch") as fetch, \
+                mock.patch.object(win._search, "grab_focus") as focus_search, \
+                mock.patch.object(win, "_focus_models") as focus_models:
+            win._activate_start_shortcut()
+            win._activate_fetch_shortcut()
+            win._activate_filter_shortcut()
+        start.assert_not_called()
+        fetch.assert_not_called()
+        focus_search.assert_not_called()
+        focus_models.assert_not_called()
+        win.destroy()
+
+    def test_manual_step_change_clears_delayed_fetch_focus(self) -> None:
+        win = self.ready_window()
+        win._show_setup_step("models")
+        win._fetch_focus_hint = True
+        win._watch_models_adjustment()
+        win._start_expander.set_expanded(True)
+        self.assertTrue(win._start_expander.get_expanded())
+        self.assertEqual(win._setup_step, "start")
+        self.assertFalse(win._fetch_focus_hint)
+        self.assertEqual(win._models_adjust_handler, 0)
+        with mock.patch.object(win._model_checkboxes[0], "grab_focus") as focus, \
+                mock.patch.object(win, "_ensure_models_visible") as scroll:
+            win._reveal_models()
+            win._ensure_fetched_models_visible()
+        focus.assert_not_called()
+        scroll.assert_not_called()
+
+        win._show_setup_step("models")
+        win._fetch_focus_hint = True
+        win._watch_models_adjustment()
+        for box in win._model_checkboxes:
+            box.set_active(False)
+        win._focus_requirement()
+        self.assertTrue(win._models_expander.get_expanded())
+        self.assertFalse(win._fetch_focus_hint)
+        self.assertEqual(win._models_adjust_handler, 0)
+        win.destroy()
+
+    def test_result_titles_stay_stable_across_work_states(self):
+        win = self.ready_window()
+
+        def titles():
+            pages = win._stack.get_pages()
+            return [pages.get_item(index).get_title() for index in range(pages.get_n_items())]
+
+        expected = ["Setup", "Fingerprint results", "Speed results"]
+        self.assertEqual(titles(), expected)
+        for mode in ("latency", "fingerprints"):
+            for active, content in ((False, False), (True, False), (False, True)):
+                win._queue_active = active
+                if mode == "latency":
+                    win._records = [RunRecord("model-a", 1, stream_result())] if content else []
+                    win._rebuild_results()
+                else:
+                    win._detection_results = [parsed()] if content else []
+                    win._rebuild_fingerprints()
+                self.assertEqual(titles(), expected)
+                win._stack.set_visible_child_name("results" if mode == "latency" else "fingerprints")
+                self.assertEqual(titles(), expected)
+                win._stack.set_visible_child_name("setup")
+        win._queue_active = False
+        win.destroy()
+
+    def test_delete_connection_dialog_copy_buttons_and_confirmation(self):
+        dialog = mock.MagicMock()
+        with mock.patch.object(window.Gtk, "AlertDialog", return_value=dialog):
+            win = self.ready_window()
+            win._on_delete(win._delete_button)
+        dialog.set_message.assert_called_once_with('Delete saved connection "First"?')
+        dialog.set_detail.assert_called_once_with(
+            "This removes the saved connection and its stored API key."
+        )
+        dialog.set_buttons.assert_called_once_with(["Cancel", "Delete connection"])
+        dialog.set_cancel_button.assert_called_once_with(0)
+        dialog.set_default_button.assert_called_once_with(0)
+        dialog.choose.assert_called_once_with(win, None, win._on_delete_choice)
+
+        profiles = make_profiles()
+        single_dialog = mock.MagicMock()
+        with mock.patch.object(window.Gtk, "AlertDialog", return_value=single_dialog):
+            _app, single = self.patched_window(
+                FakeState(profiles[:1], LastConfig(profile_id=profiles[0].id, test_type="latency"))
+            )
+            single._on_delete(single._delete_button)
+        single_dialog.set_message.assert_called_once_with('Delete saved connection "First"?')
+        single_dialog.set_detail.assert_called_once_with(
+            "This removes the saved connection and its stored API key. "
+            "A new empty connection will replace it."
+        )
+        single_dialog.set_buttons.assert_called_once_with(["Cancel", "Delete connection"])
+        single_dialog.set_cancel_button.assert_called_once_with(0)
+        single_dialog.set_default_button.assert_called_once_with(0)
+        choice = mock.Mock()
+        choice.choose_finish.return_value = 1
+        single._on_delete_choice(choice, None)
+        self.assertEqual(len(single._profiles), 1)
+        self.assertNotEqual(single._profiles[0].id, "a" * 32)
+        self.assertEqual(single._current_profile.id, single._profiles[0].id)
+        win.destroy()
+        single.destroy()
+
+    def test_review_dialog_geometry_and_preview_spacing(self):
+        win = self.ready_window()
+        win._records = [RunRecord("model-a", 1, stream_result())]
+        win._rebuild_results()
+        dialog = self.open_replacement(win)
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.get_default_size(), (680, 600))
+        outer = dialog.get_child()
+        self.assertEqual(outer.get_orientation(), Gtk.Orientation.VERTICAL)
+        self.assertEqual(outer.get_spacing(), 12)
+        for side in ("top", "bottom", "start", "end"):
+            self.assertEqual(getattr(outer, f"get_margin_{side}")(), 16)
+        fields = dialog.current_expander.get_parent()
+        self.assertEqual(fields.get_orientation(), Gtk.Orientation.VERTICAL)
+        self.assertEqual(fields.get_spacing(), 12)
+        self.assertEqual(fields.get_margin_top(), 4)
+        self.assertEqual(fields.get_margin_bottom(), 4)
+        grid = dialog.current_preview
+        self.assertEqual(grid.get_column_spacing(), 16)
+        self.assertEqual(grid.get_row_spacing(), 10)
+        self.assertEqual(grid.get_margin_top(), 4)
+        self.assertEqual(grid.get_margin_bottom(), 4)
+        dialog.cancel_button.emit("clicked")
+        win.destroy()
+
+@unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
 class BankUpdateUITests(UITestCase):
     OLD = "0.0.1796327400986"
     NEW = "0.0.1797262339407"
@@ -5076,7 +5566,7 @@ class BankUpdateUITests(UITestCase):
     def test_button_sensitive_at_idle_and_starts_fresh_check_without_available(self):
         win = self.ready_window()
         win._cancel_bank_timer()
-        self.assertEqual(win._bank_update_button.get_label(), "Check for updates")
+        self.assertEqual(win._bank_update_button.get_label(), "_Update library")
         self.assertTrue(win._bank_update_button.get_sensitive())
         self.assertIsNone(win._bank_update_session)
         win._bank_update_button.emit("clicked")
@@ -5103,7 +5593,7 @@ class BankUpdateUITests(UITestCase):
         self.assertIn("42 models", win._bank_status_label.get_text())
         win._bank_installed = InstalledBank(self.OLD, "not a timestamp", 7)
         win._refresh_bank_status()
-        self.assertIn("Built: unknown", win._bank_status_label.get_text())
+        self.assertIn("Built unknown", win._bank_status_label.get_text())
 
     def test_unavailable_detector_reads_bank_without_client(self):
         from llm_model_tester import fingerprint
@@ -5139,7 +5629,7 @@ class BankUpdateUITests(UITestCase):
         check = win._bank_update_session
         self.emit(win, check, "available", installed_version=self.OLD, latest_version=self.NEW)
         self.assertIn(self.NEW, win._bank_status_label.get_text())
-        self.assertIn("Choose Check for updates to install it", win._bank_status_label.get_text())
+        self.assertIn("Choose Update library to install it", win._bank_status_label.get_text())
         self.assertFalse(win._bank_update_button.get_sensitive())
         with mock.patch.object(window, "FingerprintBankUpdateSession") as session:
             win._on_bank_update(win._bank_update_button)
@@ -5169,7 +5659,7 @@ class BankUpdateUITests(UITestCase):
         win, session = self.updating_window(results=True)
         self.assertFalse(win._start_button.get_sensitive())
         self.assertFalse(win._fetch_button.get_sensitive())
-        self.assertEqual(win._next_step_text(), "")
+        self.assertEqual(win._start_hint.get_text(), "Updating the fingerprint library. Wait for it to finish, then start detection.")
         win._base_entry.set_text("invalid")
         self.assertEqual(win._start_requirement(), "Updating the fingerprint library. Wait for it to finish, then start detection.")
         with mock.patch.object(win, "_commit_current_profile") as commit, \
@@ -5364,7 +5854,7 @@ class BankUpdateUITests(UITestCase):
         self.assertFalse(win._bank_update_active)
         self.assertTrue(win._bank_update_button.get_sensitive())
         self.assertIn(self.NEW, win._bank_status_label.get_text())
-        self.assertIn("Choose Check for updates to install it", win._bank_status_label.get_text())
+        self.assertIn("Choose Update library to install it", win._bank_status_label.get_text())
         win._on_bank_update(win._bank_update_button)
         self.emit(win, win._bank_update_session, "current", installed_version=self.OLD, models=42)
         self.assertIn("The installed fingerprint library is current.", win._bank_status_label.get_text())

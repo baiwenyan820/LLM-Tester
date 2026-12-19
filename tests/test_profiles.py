@@ -425,11 +425,11 @@ class ValidateBaseUrlTests(unittest.TestCase):
         self.assertIsNone(validate_base_url("  https://api.example.com/v1  "))
 
     def test_rejects_empty(self) -> None:
-        self.assertEqual(validate_base_url(""), "Base URL is required.")
-        self.assertEqual(validate_base_url("   "), "Base URL is required.")
+        self.assertEqual(validate_base_url(""), "Enter the API address you were given.")
+        self.assertEqual(validate_base_url("   "), "Enter the API address you were given.")
 
     def test_rejects_unsupported_or_hostless_urls(self) -> None:
-        expected = "Base URL must start with http:// or https:// and include a host."
+        expected = "Enter a full address starting with http:// or https://."
         for value in ("ftp://example.com/v1", "http://", "example.com/v1", "://host"):
             with self.subTest(value):
                 self.assertEqual(validate_base_url(value), expected)

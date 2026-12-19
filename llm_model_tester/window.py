@@ -30,6 +30,9 @@ from .fingerprint import (
     detector_problem,
 )
 from .profiles import (
+    DEFAULT_PROMPT,
+    URL_INVALID_ERROR,
+    URL_REQUIRED_ERROR,
     LastConfig,
     Profile,
     SessionKeyStore,
@@ -45,6 +48,7 @@ from .profiles import (
 from .runner import ModelSummary, Progress, RunConfig, RunRecord, run_queue, summarize
 
 TEST_OPTIONS = (("fingerprints", "Fingerprint detection"), ("latency", "Speed comparison"))
+RESULT_TITLES = {"fingerprints": "Fingerprint results", "latency": "Speed results"}
 DASH = "—"
 COMPACT_TABS_CSS = ".compact-tabs button { padding-left: 4px; padding-right: 4px; }"
 
@@ -111,7 +115,7 @@ def _selected_scope_text(models: list[str]) -> str:
 
 def _scope_count_text(shown: int, selected: int, hidden: int) -> str:
     text = f"{shown} shown · {selected} selected"
-    return text + (f" · {hidden} hidden by filter" if hidden else "")
+    return text + (f" · {hidden} selected hidden by filter" if hidden else "")
 
 
 def _full_scope_text(models: list[str]) -> str:
@@ -232,7 +236,12 @@ class MainWindow(Gtk.ApplicationWindow):
         self._copy_feedback: dict[str, Gtk.Label] = {}
         self._session_notes: dict[str, Gtk.Label] = {}
         self._copy_feedback_sources: dict[str, int] = {}
+        self._setup_step = "connection"
+        self._updating_setup_steps = False
+        self._updating_test_settings = False
+        self._start_label_text = ""
         self._install_result_actions()
+        self._install_setup_actions()
         self._build_ui()
         # Tab can probe the collapsed Advanced grid's unrooted spin buttons.
         self._advanced_visibility_binding = self._advanced.bind_property(
@@ -289,9 +298,11 @@ class MainWindow(Gtk.ApplicationWindow):
         label.add_css_class("title-4")
         return label
 
-    def _caption(self, text: str) -> Gtk.Label:
+    def _caption(self, text: str, *, secondary: bool = False) -> Gtk.Label:
         label = Gtk.Label(label=text, xalign=0)
         label.set_wrap(True)
+        if secondary:
+            label.add_css_class("dim-label")
         return label
 
     def _reading_label(self, description: str) -> Gtk.Label:
@@ -325,7 +336,7 @@ class MainWindow(Gtk.ApplicationWindow):
     def _sync_usage_availability(self) -> None:
         if self._protocol_value() == RESPONSES:
             self._usage_check.set_sensitive(False)
-            self._usage_caption.set_text("Responses always reports token usage.")
+            self._usage_caption.set_text("Responses always reports token counts.")
         else:
             self._usage_check.set_sensitive(True)
             self._usage_caption.set_text("Needed for reported token counts and tokens/s.")
@@ -336,88 +347,203 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         self._expand_connection()
         self._refresh_connection_summary()
+        self._refresh_setup_step_summaries()
         self._commit_current_profile()
+
+    def _step_expander(self, number: int, title: str, step_key: str) -> tuple[Gtk.Expander, Gtk.Label, Gtk.Box]:
+        expander = Gtk.Expander()
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.set_hexpand(True)
+        header.append(self._section_label(f"{number}. {title}"))
+        summary = Gtk.Label(xalign=1, hexpand=True)
+        summary.set_ellipsize(Pango.EllipsizeMode.END)
+        summary.set_width_chars(1)
+        summary.add_css_class("dim-label")
+        header.append(summary)
+        expander.set_label_widget(header)
+        expander.update_property([Gtk.AccessibleProperty.LABEL], [title])
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        content.set_margin_start(12)
+        content.set_margin_end(12)
+        content.set_margin_top(8)
+        content.set_margin_bottom(8)
+        expander.set_child(content)
+        expander.connect(
+            "notify::expanded",
+            lambda widget, pspec, key=step_key: self._on_setup_step_expanded(key, widget, pspec),
+        )
+        return expander, summary, content
 
     def _build_setup_page(self) -> None:
         scroller = Gtk.ScrolledWindow()
         scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_overlay_scrolling(False)
         scroller.set_vexpand(True)
         self._setup_scroller = scroller
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.append(scroller)
 
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         page.set_margin_top(12)
-        page.set_margin_bottom(12)
+        page.set_margin_bottom(24)
         page.set_margin_start(12)
         page.set_margin_end(12)
         scroller.set_child(page)
         scroller.get_child().set_scroll_to_focus(True)
+
         type_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        type_label = Gtk.Label(label="Task", xalign=0)
+        type_label = Gtk.Label(label="Test type", xalign=0)
         self._test_type = Gtk.DropDown(
             model=Gtk.StringList.new([label for _, label in TEST_OPTIONS])
         )
         type_label.set_mnemonic_widget(self._test_type)
-        type_label.set_text_with_mnemonic("_Task")
+        type_label.set_text_with_mnemonic("_Test type")
         type_row.append(type_label)
         type_row.append(self._test_type)
-        profile_label = Gtk.Label(label="Profile", xalign=0)
+        page.append(type_row)
+        self._mode_hint = self._caption("", secondary=True)
+        page.append(self._mode_hint)
+        self._profile_caption = self._caption("")
+        self._refresh_profile_caption()
+        page.append(self._profile_caption)
+
+        self._connection_expander, self._connection_summary, connection_content = self._step_expander(
+            1, "Connection", "connection"
+        )
+        connection_content.append(self._build_connection_step())
+        page.append(self._connection_expander)
+
+        self._models_expander, self._models_summary, models_content = self._step_expander(
+            2, "Models", "models"
+        )
+        self._models_section = self._build_models_step()
+        models_content.append(self._models_section)
+        page.append(self._models_expander)
+
+        self._start_expander, self._start_step_summary, start_content = self._step_expander(
+            3, "Start", "start"
+        )
+        self._build_start_step(start_content)
+        page.append(self._start_expander)
+
+        action_section = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        # Keep Start and its scope visible even when the setup list needs to scroll.
+        self._start_button = Gtk.Button()
+        self._start_button.add_css_class("suggested-action")
+        self._start_button.set_valign(Gtk.Align.CENTER)
+        self._start_button.set_use_underline(True)
+        self._start_button.connect("clicked", self._on_start)
+        self._start_hint = self._caption("")
+        self._start_hint.set_wrap(True)
+        self._start_hint.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self._start_hint.set_hexpand(True)
+        action_section.append(self._start_button)
+        action_section.append(self._start_hint)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(action_section, f"set_margin_{side}")(10)
+        outer.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        outer.append(action_section)
+
+        self._test_type.connect("notify::selected", self._on_test_type_selected)
+        self._test_type.connect("notify::selected", lambda *_: self._schedule_config_save())
+        self._usage_check.connect("toggled", lambda *_: self._setting_changed())
+        self._protocol_dropdown.connect("notify::selected", self._on_protocol_selected)
+        for spin in (
+            self._runs_spin,
+            self._max_tokens_spin,
+            self._stall_spin,
+            self._duration_spin,
+            self._rounds_spin,
+            self._detection_timeout_spin,
+            self._detection_stall_spin,
+        ):
+            spin.connect("value-changed", lambda *_: self._setting_changed())
+        self._prompt_view.get_buffer().connect(
+            "changed", lambda *_: self._setting_changed()
+        )
+
+        self._stack.add_titled(outer, "setup", "Setup")
+
+    def _setting_changed(self) -> None:
+        self._schedule_config_save()
+        self._refresh_setup_step_summaries()
+
+    def _build_connection_step(self) -> Gtk.Box:
+        connection_form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        connection_form.set_hexpand(True)
+
+        saved_grid = Gtk.Grid(column_spacing=12, row_spacing=6)
+        saved_grid.set_hexpand(True)
+        saved_label = Gtk.Label(label="Saved connection", xalign=0)
         self._profile_dropdown = Gtk.DropDown()
         self._profile_dropdown.set_hexpand(True)
         self._profile_dropdown.connect("notify::selected", self._on_profile_selected)
-        profile_label.set_mnemonic_widget(self._profile_dropdown)
-        profile_label.set_text_with_mnemonic("_Profile")
-        self._new_button = Gtk.Button(label="New")
-        self._new_button.connect("clicked", self._on_new)
-        self._delete_button = Gtk.Button(label="Delete")
-        self._delete_button.connect("clicked", self._on_delete)
-        page.append(type_row)
-        self._mode_hint = self._caption("")
-        page.append(self._mode_hint)
-        self._next_step = self._caption("")
-        page.append(self._next_step)
-        self._profile_caption = self._caption("")
-        self._refresh_profile_caption()
-
-        connection_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        connection_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        connection_header.set_hexpand(True)
-        connection_header.append(self._section_label("Connection"))
-        self._connection_summary = Gtk.Label(xalign=0, hexpand=True)
-        self._connection_summary.set_ellipsize(Pango.EllipsizeMode.END)
-        self._connection_summary.set_width_chars(1)
-        connection_header.append(self._connection_summary)
-        connection_grid = Gtk.Grid(column_spacing=12, row_spacing=6)
-        connection_grid.set_hexpand(True)
-        advanced_grid = Gtk.Grid(column_spacing=12, row_spacing=6)
-        advanced_grid.attach(profile_label, 0, 0, 1, 1)
-        advanced_grid.attach(self._profile_dropdown, 1, 0, 1, 1)
+        saved_label.set_mnemonic_widget(self._profile_dropdown)
+        saved_label.set_text_with_mnemonic("Saved connecti_on")
+        saved_grid.attach(saved_label, 0, 0, 1, 1)
+        saved_grid.attach(self._profile_dropdown, 1, 0, 1, 1)
         profile_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._new_button = Gtk.Button(label="_New connection", use_underline=True)
+        self._new_button.connect("clicked", self._on_new)
+        self._delete_button = Gtk.Button(label="_Delete connection", use_underline=True)
+        self._delete_button.connect("clicked", self._on_delete)
         profile_actions.append(self._new_button)
         profile_actions.append(self._delete_button)
-        advanced_grid.attach(profile_actions, 1, 1, 1, 1)
+        saved_grid.attach(profile_actions, 1, 1, 1, 1)
+        connection_form.append(saved_grid)
 
-        name_label = Gtk.Label(label="Name", xalign=0)
-        self._name_entry = Gtk.Entry()
-        self._name_entry.set_hexpand(True)
-        name_label.set_mnemonic_widget(self._name_entry)
-        name_label.set_text_with_mnemonic("_Name")
-        advanced_grid.attach(name_label, 0, 2, 1, 1)
-        advanced_grid.attach(self._name_entry, 1, 2, 1, 1)
-
-        base_label = Gtk.Label(label="Base URL", xalign=0)
+        connection_grid = Gtk.Grid(column_spacing=12, row_spacing=6)
+        connection_grid.set_hexpand(True)
+        base_label = Gtk.Label(label="API address", xalign=0)
         self._base_entry = Gtk.Entry()
         self._base_entry.set_hexpand(True)
         self._base_entry.set_placeholder_text("https://api.example.com/v1")
         base_label.set_mnemonic_widget(self._base_entry)
-        base_label.set_text_with_mnemonic("_Base URL")
+        base_label.set_text_with_mnemonic("_API address")
         connection_grid.attach(base_label, 0, 0, 1, 1)
         connection_grid.attach(self._base_entry, 1, 0, 1, 1)
-
-        self._base_url_hint = self._caption("Enter the API root, usually ending in /v1.")
+        self._base_url_hint = self._caption(
+            "Paste the address you were given, for example https://api.example.com/v1.",
+            secondary=True,
+        )
         connection_grid.attach(self._base_url_hint, 1, 1, 1, 1)
+        self._connection_status = Gtk.Label(xalign=0)
+        self._connection_status.set_wrap(True)
+        self._connection_status.set_visible(False)
+        connection_grid.attach(self._connection_status, 1, 2, 1, 1)
 
+        key_label = Gtk.Label(label="API key", xalign=0)
+        self._key_entry = Gtk.PasswordEntry()
+        self._key_entry.set_hexpand(True)
+        self._key_entry.set_property("placeholder-text", "Optional for local servers")
+        key_label.set_mnemonic_widget(self._key_entry)
+        key_label.set_text_with_mnemonic("API _key")
+        connection_grid.attach(key_label, 0, 3, 1, 1)
+        connection_grid.attach(self._key_entry, 1, 3, 1, 1)
+
+        key_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._key_status = Gtk.Label(xalign=0)
+        self._key_status.set_hexpand(True)
+        self._key_status.set_wrap(True)
+        self._forget_button = Gtk.Button(label="_For_get key", use_underline=True)
+        self._forget_button.set_visible(False)
+        self._forget_button.connect("clicked", self._on_forget_key)
+        key_row.append(self._key_status)
+        key_row.append(self._forget_button)
+        connection_grid.attach(key_row, 1, 4, 1, 1)
+        connection_form.append(connection_grid)
+
+        self._advanced_connection = Gtk.Expander(label="Advanced connection settings")
+        self._advanced_connection.set_expanded(False)
+        advanced_grid = Gtk.Grid(column_spacing=12, row_spacing=6)
+        advanced_grid.set_hexpand(True)
+        name_label = Gtk.Label(label="Connection name", xalign=0)
+        self._name_entry = Gtk.Entry()
+        self._name_entry.set_hexpand(True)
+        name_label.set_mnemonic_widget(self._name_entry)
+        name_label.set_text_with_mnemonic("_Connection name")
+        advanced_grid.attach(name_label, 0, 0, 1, 1)
+        advanced_grid.attach(self._name_entry, 1, 0, 1, 1)
         protocol_label = Gtk.Label(label="Protocol", xalign=0)
         self._protocol_dropdown = Gtk.DropDown(
             model=Gtk.StringList.new([label for _value, label in PROTOCOL_OPTIONS])
@@ -425,67 +551,38 @@ class MainWindow(Gtk.ApplicationWindow):
         self._protocol_dropdown.set_selected(0)
         self._protocol_dropdown.set_hexpand(True)
         protocol_label.set_mnemonic_widget(self._protocol_dropdown)
-        protocol_label.set_text_with_mnemonic("Proto_col")
-        advanced_grid.attach(protocol_label, 0, 3, 1, 1)
-        advanced_grid.attach(self._protocol_dropdown, 1, 3, 1, 1)
-
+        protocol_label.set_text_with_mnemonic("_Protocol")
+        advanced_grid.attach(protocol_label, 0, 1, 1, 1)
+        advanced_grid.attach(self._protocol_dropdown, 1, 1, 1, 1)
         self._protocol_help = self._caption(
-            "Most endpoints use Chat Completions; choose Responses only when the endpoint requires it."
+            "Most connections use Chat Completions. Change this only if you were told the endpoint needs Responses.",
+            secondary=True,
         )
-        advanced_grid.attach(self._protocol_help, 1, 4, 1, 1)
-
-        key_label = Gtk.Label(label="API key", xalign=0)
-        self._key_entry = Gtk.PasswordEntry()
-        self._key_entry.set_hexpand(True)
-        self._key_entry.set_property(
-            "placeholder-text", "Optional for local servers"
-        )
-        key_label.set_mnemonic_widget(self._key_entry)
-        key_label.set_text_with_mnemonic("API _key")
-        connection_grid.attach(key_label, 0, 2, 1, 1)
-        connection_grid.attach(self._key_entry, 1, 2, 1, 1)
-
-        key_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self._key_status = Gtk.Label(xalign=0)
-        self._key_status.set_hexpand(True)
-        self._key_status.set_wrap(True)
-        self._forget_button = Gtk.Button(label="Forget key")
-        self._forget_button.connect("clicked", self._on_forget_key)
-        key_row.append(self._key_status)
-        key_row.append(self._forget_button)
-        connection_grid.attach(key_row, 1, 3, 1, 1)
-
-        self._connection_status = Gtk.Label(xalign=0)
-        self._connection_status.set_wrap(True)
-        self._connection_status.set_visible(False)
-        self._connection_expander = Gtk.Expander()
-        self._connection_expander.set_label_widget(connection_header)
-        self._connection_expander.update_property([Gtk.AccessibleProperty.LABEL], ["Connection"])
-        connection_form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        connection_form.append(connection_grid)
-        self._advanced_connection = Gtk.Expander(label="Advanced connection settings")
-        self._advanced_connection.set_expanded(False)
+        advanced_grid.attach(self._protocol_help, 1, 2, 1, 1)
         self._advanced_connection.set_child(advanced_grid)
         connection_form.append(self._advanced_connection)
-        connection_form.append(self._profile_caption)
-        self._connection_expander.set_child(connection_form)
-        self._connection_expander.connect("notify::expanded", self._on_connection_expanded)
-        connection_section.append(self._connection_expander)
-        connection_section.append(self._connection_status)
+
         for entry in (self._name_entry, self._base_entry, self._key_entry):
             entry.connect("changed", self._on_connection_field_changed)
-        page.append(connection_section)
+        return connection_form
 
+    def _build_models_step(self) -> Gtk.Box:
         models_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         models_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        models_heading = self._section_label("Models")
-        models_heading.set_hexpand(True)
-        self._fetch_button = Gtk.Button(label="Fetch models")
+        models_header.set_halign(Gtk.Align.END)
+        self._fetch_spinner = Gtk.Spinner()
+        self._fetch_spinner.set_visible(False)
+        self._fetch_spinner.update_property([Gtk.AccessibleProperty.LABEL], ["Fetching models"])
+        self._fetch_spinner.set_tooltip_text("Fetching models…")
+        self._fetch_button = Gtk.Button(label="_Fetch models", use_underline=True)
+        self._fetch_button.set_tooltip_text(
+            f"Fetch models ({self._shortcut_label('fetch-models', 'Ctrl+Shift+F')})"
+        )
         self._fetch_button.connect("clicked", self._on_fetch)
-        self._cancel_fetch_button = Gtk.Button(label="Cancel fetch")
+        self._cancel_fetch_button = Gtk.Button(label="Cancel _fetch", use_underline=True)
         self._cancel_fetch_button.set_visible(False)
         self._cancel_fetch_button.connect("clicked", self._cancel_fetch)
-        models_header.append(models_heading)
+        models_header.append(self._fetch_spinner)
         models_header.append(self._fetch_button)
         models_header.append(self._cancel_fetch_button)
         models_section.append(models_header)
@@ -497,14 +594,18 @@ class MainWindow(Gtk.ApplicationWindow):
         self._search = Gtk.SearchEntry()
         self._search.set_placeholder_text("Filter models")
         self._search.update_property([Gtk.AccessibleProperty.LABEL], ["Filter models"])
+        self._search.set_tooltip_text(
+            f"Filter models ({self._shortcut_label('focus-filter', 'Ctrl+F')})"
+        )
         self._search.connect("search-changed", self._on_search_changed)
         models_section.append(self._search)
 
         models_scroll = Gtk.ScrolledWindow()
         self._models_scroll = models_scroll
         models_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        models_scroll.set_overlay_scrolling(False)
         models_scroll.set_min_content_height(96)
-        models_scroll.set_max_content_height(200)
+        models_scroll.set_max_content_height(280)
         models_scroll.set_propagate_natural_height(True)
         models_scroll.set_has_frame(True)
         self._models_list = Gtk.ListBox()
@@ -512,18 +613,24 @@ class MainWindow(Gtk.ApplicationWindow):
         self._models_placeholder = Gtk.ListBoxRow()
         self._models_placeholder.set_selectable(False)
         self._models_placeholder.set_activatable(False)
-        placeholder_label = self._caption("No models loaded yet. Fetch models to begin.")
+        placeholder_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         for side in ("top", "bottom", "start", "end"):
-            getattr(placeholder_label, f"set_margin_{side}")(8)
-        self._models_placeholder.set_child(placeholder_label)
+            getattr(placeholder_box, f"set_margin_{side}")(8)
+        self._models_placeholder_label = self._caption("No models loaded yet. Fetch models to begin.")
+        self._clear_filter_button = Gtk.Button(label="_Clear filter", use_underline=True)
+        self._clear_filter_button.set_visible(False)
+        self._clear_filter_button.connect("clicked", self._on_clear_filter)
+        placeholder_box.append(self._models_placeholder_label)
+        placeholder_box.append(self._clear_filter_button)
+        self._models_placeholder.set_child(placeholder_box)
         self._models_list.append(self._models_placeholder)
         models_scroll.set_child(self._models_list)
         models_section.append(models_scroll)
 
         models_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self._select_all_button = Gtk.Button(label="Select all shown")
+        self._select_all_button = Gtk.Button(label="Select a_ll visible", use_underline=True)
         self._select_all_button.connect("clicked", self._on_select_all)
-        self._clear_models_button = Gtk.Button(label="Clear shown")
+        self._clear_models_button = Gtk.Button(label="Clear _visible", use_underline=True)
         self._clear_models_button.connect("clicked", self._on_clear_models)
         for button in (self._select_all_button, self._clear_models_button):
             button.set_tooltip_text("Applies only to models matching the current filter.")
@@ -533,7 +640,10 @@ class MainWindow(Gtk.ApplicationWindow):
         models_actions.append(self._clear_models_button)
         models_actions.append(self._models_count)
         models_section.append(models_actions)
-        self._selected_expander = Gtk.Expander(label="Review selected models")
+
+        self._selected_expander = Gtk.Expander()
+        self._selected_expander.set_use_underline(True)
+        self._selected_expander.set_label("Review selected models")
         self._selected_expander.set_expanded(False)
         self._selected_expander.set_visible(False)
         self._selected_expander.update_property([Gtk.AccessibleProperty.LABEL], ["Review selected models"])
@@ -547,12 +657,27 @@ class MainWindow(Gtk.ApplicationWindow):
             self._selected_list.set_visible(expander.get_expanded()))
         self._selected_expander.set_child(self._selected_list)
         models_section.append(self._selected_expander)
-        self._models_section = models_section
+        return models_section
 
-        test_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        test_section.append(self._section_label("Test settings"))
+    def _build_start_step(self, start_content: Gtk.Box) -> None:
+        self._test_settings_expander = Gtk.Expander()
+        settings_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        settings_header.set_hexpand(True)
+        settings_header.append(self._section_label("Test settings"))
+        self._test_settings_summary = Gtk.Label(xalign=1, hexpand=True)
+        self._test_settings_summary.set_ellipsize(Pango.EllipsizeMode.END)
+        self._test_settings_summary.set_width_chars(1)
+        self._test_settings_summary.add_css_class("dim-label")
+        settings_header.append(self._test_settings_summary)
+        self._test_settings_expander.set_label_widget(settings_header)
+        self._test_settings_expander.update_property([Gtk.AccessibleProperty.LABEL], ["Test settings"])
+        self._test_settings_expander.set_expanded(False)
+        self._test_settings_expander.connect("notify::expanded", self._on_test_settings_expanded)
+        settings_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        settings_content.set_margin_start(12)
         self._test_stack = Gtk.Stack()
         self._test_stack.set_vhomogeneous(False)
+
         latency = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         prompt_label = Gtk.Label(label="Prompt", xalign=0)
         self._prompt_view = Gtk.TextView()
@@ -565,9 +690,7 @@ class MainWindow(Gtk.ApplicationWindow):
         prompt_scroll.set_min_content_height(64)
         prompt_scroll.set_has_frame(True)
         prompt_scroll.set_child(self._prompt_view)
-        self._prompt_view.get_buffer().set_text(
-            "Explain what a GPU is in 3 sentences."
-        )
+        self._prompt_view.get_buffer().set_text(DEFAULT_PROMPT)
         latency.append(prompt_label)
         latency.append(prompt_scroll)
 
@@ -581,45 +704,46 @@ class MainWindow(Gtk.ApplicationWindow):
         runs_row.append(self._runs_spin)
         latency.append(runs_row)
 
-        self._advanced = Gtk.Expander(label="Advanced")
+        self._advanced = Gtk.Expander(label="Advanced speed settings")
         self._advanced.set_expanded(False)
         advanced_grid = Gtk.Grid(column_spacing=12, row_spacing=8)
         advanced_grid.set_margin_top(8)
 
-        max_tokens_label = Gtk.Label(label="Max tokens", xalign=0)
+        max_tokens_label = Gtk.Label(label="Max reply length (tokens)", xalign=0)
         self._max_tokens_spin = Gtk.SpinButton.new_with_range(1, 32768, 1)
         self._max_tokens_spin.set_value(256)
-        max_tokens_label.set_text_with_mnemonic("Ma_x tokens")
+        max_tokens_label.set_text_with_mnemonic("Ma_x reply length (tokens)")
         max_tokens_label.set_mnemonic_widget(self._max_tokens_spin)
         advanced_grid.attach(max_tokens_label, 0, 0, 1, 1)
         advanced_grid.attach(self._max_tokens_spin, 1, 0, 1, 1)
 
-        stall_label = Gtk.Label(label="Stall timeout (s)", xalign=0)
+        stall_label = Gtk.Label(label="Stop if no data arrives (s)", xalign=0)
         self._stall_spin = Gtk.SpinButton.new_with_range(5, 600, 1)
         self._stall_spin.set_value(60)
-        stall_label.set_text_with_mnemonic("St_all timeout (s)")
+        stall_label.set_text_with_mnemonic("Stop if no data arri_ves (s)")
         stall_label.set_mnemonic_widget(self._stall_spin)
         advanced_grid.attach(stall_label, 0, 1, 1, 1)
         advanced_grid.attach(self._stall_spin, 1, 1, 1, 1)
 
-        duration_label = Gtk.Label(label="Max duration (s)", xalign=0)
+        duration_label = Gtk.Label(label="Maximum time per run (s)", xalign=0)
         self._duration_spin = Gtk.SpinButton.new_with_range(30, 1800, 1)
         self._duration_spin.set_value(300)
-        duration_label.set_text_with_mnemonic("Max _duration (s)")
+        duration_label.set_text_with_mnemonic("Maximum ti_me per run (s)")
         duration_label.set_mnemonic_widget(self._duration_spin)
         advanced_grid.attach(duration_label, 0, 2, 1, 1)
         advanced_grid.attach(self._duration_spin, 1, 2, 1, 1)
 
-        self._usage_check = Gtk.CheckButton(label="Request token usage from server")
+        self._usage_check = Gtk.CheckButton(label="Ask for reported token counts")
         self._usage_check.set_active(True)
         advanced_grid.attach(self._usage_check, 0, 3, 2, 1)
         self._usage_caption = self._caption(
-            "Needed for reported token counts and tokens/s."
+            "Needed for reported token counts and tokens/s.", secondary=True
         )
         advanced_grid.attach(self._usage_caption, 1, 4, 1, 1)
         self._advanced.set_child(advanced_grid)
         latency.append(self._advanced)
         self._test_stack.add_named(latency, "latency")
+
         fingerprints = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         detection_grid = Gtk.Grid(column_spacing=12, row_spacing=8)
         self._rounds_spin = Gtk.SpinButton.new_with_range(1, 20, 1)
@@ -629,15 +753,15 @@ class MainWindow(Gtk.ApplicationWindow):
         self._detection_stall_spin = Gtk.SpinButton.new_with_range(5, 600, 1)
         self._detection_stall_spin.set_value(60)
         self._detection_stall_spin.set_tooltip_text(
-            "Maximum time between response chunks before detection stops that response."
+            "Maximum time between response chunks before detection stops that reply."
         )
         self._detection_timeout_spin.set_tooltip_text(
-            "Time allowed for a response to start; in streaming mode this waits for the first byte."
+            "Time allowed for each reply to start; in streaming mode this waits for the first byte."
         )
         for index, (title, widget) in enumerate((
-            ("Round_s requested", self._rounds_spin),
-            ("Timeo_ut (s)", self._detection_timeout_spin),
-            ("Chunk st_all limit (s)", self._detection_stall_spin),
+            ("_Rounds", self._rounds_spin),
+            ("Response wait lim_it (s)", self._detection_timeout_spin),
+            ("Stop if no data arri_ves (s)", self._detection_stall_spin),
         )):
             label = Gtk.Label(label=title, xalign=0)
             label.set_mnemonic_widget(widget)
@@ -645,19 +769,23 @@ class MainWindow(Gtk.ApplicationWindow):
             detection_grid.attach(label, 0, index, 1, 1)
             detection_grid.attach(widget, 1, index, 1, 1)
         fingerprints.append(detection_grid)
-        fingerprints.append(self._caption(
-            "Each round sends three sequential number-generation prompts. "
-            "Timeout applies to each response. Chunk stall limit stops a response when no "
-            "new data arrives for that long. More rounds add another attempt at usable "
-            "evidence; they do not confirm identity or combine into a stronger result."
+        self._fp_settings_help = Gtk.Expander(label="What these settings mean")
+        self._fp_settings_help.set_expanded(False)
+        self._fp_settings_help.set_child(self._caption(
+            "Each round sends three sequential number prompts. The response wait limit applies to each reply. "
+            "Stop if no data arrives stops a reply when no new data arrives for that long. More rounds add "
+            "another attempt at usable evidence; they do not confirm identity or combine into a stronger result.",
+            secondary=True,
         ))
+        fingerprints.append(self._fp_settings_help)
         bank_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._bank_status_label = Gtk.Label(label="Fingerprint library: loading…", xalign=0)
         self._bank_status_label.set_wrap(True)
         self._bank_status_label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self._bank_status_label.set_selectable(True)
         self._bank_status_label.set_hexpand(True)
-        self._bank_update_button = Gtk.Button(label="Check for updates")
+        self._bank_update_button = Gtk.Button(label="_Update library", use_underline=True)
+        self._bank_update_button.set_tooltip_text("Check for and install the latest fingerprint library.")
         self._bank_update_button.set_valign(Gtk.Align.START)
         self._bank_update_button.connect("clicked", self._on_bank_update)
         bank_header.append(self._bank_status_label)
@@ -669,64 +797,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self._bank_progress.update_property([Gtk.AccessibleProperty.LABEL], ["Fingerprint library update progress"])
         fingerprints.append(self._bank_progress)
         self._test_stack.add_named(fingerprints, "fingerprints")
-        test_section.append(self._test_stack)
-        page.append(models_section)
-        page.append(test_section)
 
-        action_section = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        # Keep Start and its scope visible even when the setup list needs to scroll.
-        self._start_button = Gtk.Button(label="Start test")
-        self._start_button.add_css_class("suggested-action")
-        self._start_button.set_valign(Gtk.Align.CENTER)
-        self._start_button.connect("clicked", self._on_start)
-        self._start_hint = self._caption("")
-        self._start_hint.set_wrap(True)
-        self._start_hint.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self._start_hint.set_hexpand(True)
-        action_section.append(self._start_button)
-        action_section.append(self._start_hint)
-        for side in ("top", "bottom", "start", "end"):
-            getattr(action_section, f"set_margin_{side}")(10)
-        outer.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self._setup_more_hint = self._caption("More settings below; scroll to see them.")
-        self._setup_more_hint.set_visible(False)
-        self._setup_more_hint.set_margin_start(10)
-        self._setup_more_hint.set_margin_end(10)
-        self._setup_more_hint.set_margin_top(6)
-        footer.append(self._setup_more_hint)
-        footer.append(action_section)
-        outer.append(footer)
-        adjustment = scroller.get_vadjustment()
-        # Visibility changes during allocation can leave the fixed footer clipped.
-        adjustment.connect("changed", lambda *_: GLib.idle_add(self._sync_setup_overflow))
-        adjustment.connect("value-changed", lambda *_: GLib.idle_add(self._sync_setup_overflow))
-        self._test_type.connect("notify::selected", self._on_test_type_selected)
-        self._test_type.connect("notify::selected", lambda *_: self._schedule_config_save())
-        self._usage_check.connect("toggled", lambda *_: self._schedule_config_save())
-        self._protocol_dropdown.connect("notify::selected", self._on_protocol_selected)
-        for spin in (
-            self._runs_spin,
-            self._max_tokens_spin,
-            self._stall_spin,
-            self._duration_spin,
-            self._rounds_spin,
-            self._detection_timeout_spin,
-            self._detection_stall_spin,
-        ):
-            spin.connect("value-changed", lambda *_: self._schedule_config_save())
-        self._prompt_view.get_buffer().connect(
-            "changed", lambda *_: self._schedule_config_save()
-        )
-
-        self._stack.add_titled(outer, "setup", "Setup")
-
-    def _sync_setup_overflow(self, *_args: Any) -> None:
-        adjustment = self._setup_scroller.get_vadjustment()
-        upper, page = adjustment.get_upper(), adjustment.get_page_size()
-        self._setup_more_hint.set_visible(
-            upper > page + 1 and adjustment.get_value() + page < upper - 1
-        )
+        settings_content.append(self._test_stack)
+        self._test_settings_expander.set_child(settings_content)
+        start_content.append(self._test_settings_expander)
 
     def _discovery_scope(self) -> tuple[str, str, str]:
         profile = self._current_profile
@@ -834,7 +908,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._result_panes("latency", content, header_grid, results_scroll, self._speed_reading_scroll)
         self._result_context(page, "latency")
         self._results_content_stack.set_visible_child_name("empty")
-        self._stack.add_titled(page, "results", "Speed comparison")
+        self._stack.add_titled(page, "results", RESULT_TITLES["latency"])
 
     def _on_test_type_selected(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
         mode = self._test_type_value()
@@ -843,12 +917,18 @@ class MainWindow(Gtk.ApplicationWindow):
             "Stop the detector and keep completed models." if mode == "fingerprints"
             else "Stop after the current stream chunk."
         )
-        self._start_button.set_label({"fingerprints": "Start fingerprint detection",
-                                     "latency": "Start speed comparison"}[mode])
+        plain = {"fingerprints": "Start fingerprint detection",
+                 "latency": "Start speed comparison"}[mode]
+        self._start_label_text = plain
+        self._start_button.set_label("_" + plain)
+        self._start_button.set_use_underline(True)
+        self._start_button.set_tooltip_text(
+            f"{plain} ({self._shortcut_label('start-test', 'Ctrl+Enter')})"
+        )
         self._mode_hint.set_text({
-            "fingerprints": "Compares number sequences from each selected model with the installed fingerprint library. "
-                            "It suggests candidates, not a verified identity.",
-            "latency": "Repeats one prompt to measure how quickly responses start and stream. "
+            "fingerprints": "Compares each model's number answers with a library of known models. "
+                            "Results are likely matches, not verified identity.",
+            "latency": "Measures how quickly each model starts answering and how long its answer takes. "
                        "It does not judge answer quality.",
         }[mode])
         self._key_entry.set_property("placeholder-text",
@@ -968,7 +1048,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._result_panes("fingerprints", content, header, results_scroll, detail_scroll)
         self._result_context(page, "fingerprints")
         self._fp_content_stack.set_visible_child_name("empty")
-        self._stack.add_titled(page, "fingerprints", "Fingerprint detection")
+        self._stack.add_titled(page, "fingerprints", RESULT_TITLES["fingerprints"])
 
     def _result_empty_state(
         self, page: Gtk.Box, mode: str, title: str, body: str, action: str
@@ -1157,7 +1237,7 @@ class MainWindow(Gtk.ApplicationWindow):
             explanation.set_text("Open Queue history to review each model, or return to Setup to try again.")
         stack.set_visible_child_name("content" if has_results else "waiting" if active or has_queue else "empty")
         self._session_notes[mode].set_visible(has_results)
-        title = dict(TEST_OPTIONS)[mode]
+        title = RESULT_TITLES[mode]
         self._stack.get_page(stack.get_parent()).set_title(title)
 
     def _result_context(self, page: Gtk.Box, mode: str) -> None:
@@ -1240,10 +1320,10 @@ class MainWindow(Gtk.ApplicationWindow):
         lines = [f"LLM Model Tester — {dict(TEST_OPTIONS)[mode]}", f"Session started: {snapshot.started_at or DASH}",
                  f"Profile: {snapshot.profile_name}", f"Endpoint: {_safe_endpoint(snapshot.endpoint)}",
                  "Models: " + ", ".join(snapshot.models), "", "Original test settings"]
-        allowed = {"Protocol", "Runs per model", "Max tokens", "Stall timeout (s)", "Max duration (s)",
-                   "Request token usage", "Rounds requested", "Per-response timeout (s)", "Samples per round",
-                   "Chunk stall limit (s)",
-                   "Parallel responses", "Update check"}
+        allowed = {"Protocol", "Runs per model", "Max reply length (tokens)",
+                   "Stop if no data arrives (s)", "Maximum time per run (s)",
+                   "Ask for reported token counts", "Rounds", "Response wait limit (s)",
+                   "Samples per round", "Parallel responses", "Update check"}
         for name, value in snapshot.settings:
             if name in allowed:
                 lines.append(f"{name}: {_format_setting_value(value)}")
@@ -1343,6 +1423,35 @@ class MainWindow(Gtk.ApplicationWindow):
         return (" If this endpoint does not support Responses, change Protocol to Chat Completions "
                 "in Setup, then run current setup.")
 
+    def _install_setup_actions(self) -> None:
+        application = self.get_application()
+        for name, shortcut, handler in (
+            ("start-test", "<Control>Return", self._activate_start_shortcut),
+            ("fetch-models", "<Control><Shift>f", self._activate_fetch_shortcut),
+            ("focus-filter", "<Control>f", self._activate_filter_shortcut),
+        ):
+            simple = Gio.SimpleAction.new(name, None)
+            simple.connect("activate", lambda _action, _parameter, handler=handler: handler())
+            self.add_action(simple)
+            if application is not None:
+                application.set_accels_for_action(f"win.{name}", [shortcut])
+
+    def _activate_start_shortcut(self) -> None:
+        if self._stack.get_visible_child_name() == "setup":
+            self._on_start(self._start_button)
+
+    def _activate_fetch_shortcut(self) -> None:
+        if self._stack.get_visible_child_name() == "setup" and self._fetch_button.get_sensitive():
+            self._on_fetch(self._fetch_button)
+
+    def _activate_filter_shortcut(self) -> None:
+        if self._stack.get_visible_child_name() != "setup":
+            return
+        if self._search.get_sensitive():
+            self._search.grab_focus()
+        else:
+            self._focus_models()
+
     def _install_result_actions(self) -> None:
         application = self.get_application()
         for name, shortcut, action in (
@@ -1396,6 +1505,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 self._on_fetch(self._fetch_button)
 
     def _focus_models(self) -> None:
+        self._show_setup_step("models")
         target = next((box for row, box in zip(self._model_rows, self._model_checkboxes) if row.get_visible()),
                       self._search if self._model_rows else self._fetch_button)
         target.grab_focus()
@@ -1406,6 +1516,7 @@ class MainWindow(Gtk.ApplicationWindow):
     def _reveal_models(self) -> bool:
         if not self._fetch_focus_hint:
             return GLib.SOURCE_REMOVE
+        self._show_setup_step("models")
         if self._model_checkboxes:
             self._model_checkboxes[0].grab_focus()
         else:
@@ -1771,8 +1882,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 "fingerprints", statuses=set(statuses)
             )
         if result.stalled:
-            return ("Next: the endpoint stalled before the response finished. Check the endpoint "
-                    "or raise Chunk stall limit in Setup, then run current setup again.")
+            return ("Next: the endpoint stalled before the reply finished. Check the endpoint "
+                    "or raise Stop if no data arrives (s) in Setup, then run current setup again.")
         if result.error_texts:
             return ("Next: some detection work failed and the cause was not reported. Review the "
                     "errors below; if they name a cause, fix it before running current setup again.")
@@ -1995,6 +2106,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._detection_stall_spin.set_value(config.detection_stall_timeout_s)
         self._set_connection_status("\n".join(messages))
         self._show_key_status()
+        self._show_setup_step(self._default_setup_step())
 
         self._restoring_config = False
         threading.Thread(target=self._load_keys_worker, daemon=True).start()
@@ -2073,31 +2185,82 @@ class MainWindow(Gtk.ApplicationWindow):
         if text:
             self._expand_connection()
 
-    def _sync_connection_readiness(self, *, restoring: bool = False) -> None:
-        needs_connection = (
-            bool(validate_base_url(self._base_entry.get_text().strip()))
+    def _connection_needs_attention(self) -> bool:
+        return (
+            validate_base_url(self._base_entry.get_text().strip()) is not None
             or bool(self._connection_status.get_text())
             or (self._keys_loaded and self._test_type_value() == "fingerprints" and not self._effective_key())
         )
-        if needs_connection:
+
+    def _default_setup_step(self) -> str:
+        if self._connection_needs_attention():
+            return "connection"
+        if not self._checked_models():
+            return "models"
+        return "start"
+
+    def _sync_connection_readiness(self, *, restoring: bool = False) -> None:
+        if self._connection_needs_attention():
             self._expand_connection()
         elif restoring:
-            self._connection_expander.set_expanded(False)
+            self._show_setup_step("start" if self._checked_models() else "models")
+
+    def _show_setup_step(self, step_key: str) -> None:
+        self._updating_setup_steps = True
+        try:
+            for key, expander in (
+                ("connection", self._connection_expander),
+                ("models", self._models_expander),
+                ("start", self._start_expander),
+            ):
+                expander.set_expanded(key == step_key)
+            self._setup_step = step_key
+        finally:
+            self._updating_setup_steps = False
+        self._refresh_setup_step_summaries()
+
+    def _on_setup_step_expanded(self, step_key: str, expander: Gtk.Expander, _pspec: Any) -> None:
+        if self._updating_setup_steps:
+            return
+        if not expander.get_expanded():
+            self._updating_setup_steps = True
+            try:
+                expander.set_expanded(True)
+            finally:
+                self._updating_setup_steps = False
+            self._refresh_setup_step_summaries()
+            return
+        if step_key != self._setup_step:
+            self._fetch_focus_hint = False
+            self._stop_watching_models_adjustment()
+            self._show_setup_step(step_key)
+        else:
+            self._refresh_setup_step_summaries()
+
+    def _on_test_settings_expanded(self, expander: Gtk.Expander, _pspec: Any) -> None:
+        if self._updating_test_settings:
+            return
+        if not expander.get_expanded() and self._bank_update_active:
+            self._updating_test_settings = True
+            try:
+                expander.set_expanded(True)
+            finally:
+                self._updating_test_settings = False
 
     def _expand_connection(self) -> None:
         self._fetch_focus_hint = False
         self._stop_watching_models_adjustment()
-        self._connection_expander.set_expanded(True)
-
-    def _on_connection_expanded(self, *_: Any) -> None:
-        if self._connection_expander.get_expanded():
-            self._fetch_focus_hint = False
-            self._stop_watching_models_adjustment()
-        self._refresh_connection_summary()
+        self._show_setup_step("connection")
 
     def _on_connection_field_changed(self, entry: Gtk.Widget) -> None:
         if entry is self._base_entry and not self._loading_profile_fields:
             self._expand_connection()
+        if entry is self._base_entry:
+            current = self._connection_status.get_text()
+            if current in (URL_REQUIRED_ERROR, URL_INVALID_ERROR):
+                self._set_connection_status(
+                    validate_base_url(self._base_entry.get_text().strip()) or ""
+                )
         self._show_key_status()
         if not self._loading_profile_fields:
             self._sync_connection_readiness()
@@ -2117,6 +2280,77 @@ class MainWindow(Gtk.ApplicationWindow):
         self._connection_summary.set_tooltip_text(text)
         self._connection_summary.update_property([Gtk.AccessibleProperty.DESCRIPTION], [text])
         self._connection_expander.update_property([Gtk.AccessibleProperty.DESCRIPTION], [text])
+        self._refresh_setup_step_summaries(refresh_connection=False)
+
+    def _library_summary_text(self) -> str:
+        if self._bank_update_active:
+            return "library updating"
+        if self._bank_check_active:
+            return "library checking"
+        if "is available" in self._bank_status_message:
+            return "library update available"
+        if "is current" in self._bank_status_message:
+            return "library current"
+        if detector_problem() is not None:
+            return "library unavailable"
+        if self._bank_installed is not None:
+            return f"library {_count_text(self._bank_installed.models, 'model')}"
+        return "library loading"
+
+    def _models_summary_text(self) -> str:
+        if not self._models_fetched:
+            return "Not loaded"
+        if not self._model_rows:
+            return "No models available"
+        checked = self._checked_models()
+        if not checked:
+            return "No models selected"
+        return f"{_count_text(len(checked), 'model')} selected"
+
+    def _test_settings_summary_text(self) -> str:
+        if self._test_type_value() == "fingerprints":
+            rounds = self._rounds_spin.get_value_as_int()
+            timeout = self._detection_timeout_spin.get_value_as_int()
+            return f"{_count_text(rounds, 'round')} · {timeout}s timeout · {self._library_summary_text()}"
+        runs = self._runs_spin.get_value_as_int()
+        prompt = self._view_text(self._prompt_view).strip()
+        prompt_kind = (
+            "no prompt yet" if not prompt else
+            "default prompt" if prompt == DEFAULT_PROMPT else
+            "custom prompt"
+        )
+        return f"{_count_text(runs, 'run')} · {prompt_kind}"
+
+    def _refresh_setup_step_summaries(self, *, refresh_connection: bool = True) -> None:
+        if not hasattr(self, "_connection_summary"):
+            return
+        if refresh_connection:
+            self._refresh_connection_summary()
+        connection_text = self._connection_summary.get_text()
+        self._connection_summary.set_visible(not self._connection_expander.get_expanded())
+        self._connection_summary.set_tooltip_text(connection_text)
+        self._connection_expander.update_property([Gtk.AccessibleProperty.DESCRIPTION], [connection_text])
+
+        models_text = self._models_summary_text()
+        self._models_summary.set_text(models_text)
+        self._models_summary.set_tooltip_text(models_text)
+        self._models_summary.set_visible(not self._models_expander.get_expanded())
+        self._models_summary.update_property([Gtk.AccessibleProperty.DESCRIPTION], [models_text])
+        self._models_expander.update_property([Gtk.AccessibleProperty.DESCRIPTION], [models_text])
+
+        settings_text = self._test_settings_summary_text()
+        self._test_settings_summary.set_text(settings_text)
+        self._test_settings_summary.set_tooltip_text(settings_text)
+        self._test_settings_summary.set_visible(True)
+        self._test_settings_summary.update_property([Gtk.AccessibleProperty.DESCRIPTION], [settings_text])
+        self._test_settings_expander.update_property([Gtk.AccessibleProperty.DESCRIPTION], [settings_text])
+
+        start_text = f"{dict(TEST_OPTIONS)[self._test_type_value()]} · {settings_text}"
+        self._start_step_summary.set_text(start_text)
+        self._start_step_summary.set_tooltip_text(start_text)
+        self._start_step_summary.set_visible(not self._start_expander.get_expanded())
+        self._start_step_summary.update_property([Gtk.AccessibleProperty.DESCRIPTION], [start_text])
+        self._start_expander.update_property([Gtk.AccessibleProperty.DESCRIPTION], [start_text])
 
     def _refresh_profile_caption(self) -> None:
         text = "Settings save automatically and are restored at startup; results last only until you close the app."
@@ -2125,14 +2359,20 @@ class MainWindow(Gtk.ApplicationWindow):
         self._profile_caption.set_text(text)
 
     def _show_key_status(self) -> None:
+        typed = self._key_entry.get_text().strip()
+        profile = self._current_profile
         if self._key_warning:
             status = "Keyring unavailable; keys are kept for this session only."
+        elif typed:
+            status = "Key entered. It will be saved when you leave this field."
+        elif profile is not None and self._keys.get(profile.id):
+            status = "Key stored securely."
         else:
-            profile = self._current_profile
-            status = "Key stored securely." if profile is not None and self._keys.get(profile.id) else "No stored key."
+            status = "No saved key."
         if self._test_type_value() == "fingerprints" and not self._effective_key():
             status += " Required for fingerprint detection."
         self._key_status.set_text(status)
+        self._forget_button.set_visible(bool(self._effective_key()))
         self._refresh_connection_summary()
 
     def _sync_dropdown_name(self) -> None:
@@ -2255,8 +2495,12 @@ class MainWindow(Gtk.ApplicationWindow):
         if profile is None:
             return
         dialog = Gtk.AlertDialog()
-        dialog.set_message(f'Delete profile "{profile.name}"?')
-        dialog.set_buttons(["Cancel", "Delete"])
+        dialog.set_message(f'Delete saved connection "{profile.name}"?')
+        detail = "This removes the saved connection and its stored API key."
+        if len(self._profiles) == 1:
+            detail += " A new empty connection will replace it."
+        dialog.set_detail(detail)
+        dialog.set_buttons(["Cancel", "Delete connection"])
         dialog.set_cancel_button(0)
         dialog.set_default_button(0)
         dialog.choose(self, None, self._on_delete_choice)
@@ -2326,8 +2570,10 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         self._fetching = True
         self._fetch_generation += 1
+        self._fetch_spinner.set_visible(True)
+        self._fetch_spinner.start()
         self._fetch_button.set_label("Fetching…")
-        self._models_status.set_text("")
+        self._models_status.set_text("Fetching models…")
         self._update_controls()
         threading.Thread(
             target=self._fetch_worker,
@@ -2351,7 +2597,9 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fetching = False
         self._fetch_focus_hint = False
         self._stop_watching_models_adjustment()
-        self._fetch_button.set_label("Fetch models")
+        self._fetch_spinner.stop()
+        self._fetch_spinner.set_visible(False)
+        self._fetch_button.set_label("_Fetch models")
         message = "Model fetch cancelled. Existing models are unchanged."
         self._models_status.set_text(message)
         self._announce_status(message)
@@ -2429,10 +2677,30 @@ class MainWindow(Gtk.ApplicationWindow):
         elif not self._model_rows:
             text = "No models are available to select. Check the message above, then fetch again."
         else:
-            text = "No models match this filter. Clear the filter to see all models."
-        self._models_placeholder.get_child().set_text(text)
+            text = "No models match this filter."
+        self._models_placeholder_label.set_text(text)
         self._models_placeholder.set_visible(not visible)
+        self._clear_filter_button.set_visible(
+            not visible and bool(self._search.get_text().strip())
+        )
+        self._update_models_scroll_height()
         self._update_model_count()
+
+    def _update_models_scroll_height(self) -> None:
+        visible_rows = [row for row in self._model_rows if row.get_visible()]
+        if not visible_rows:
+            height = 96
+        else:
+            measured = visible_rows[0].measure(Gtk.Orientation.VERTICAL, -1)[1]
+            row_height = measured if measured > 0 else 28
+            height = max(96, min(280, row_height * len(visible_rows) + 4))
+        if self._models_scroll.get_min_content_height() != height:
+            self._models_scroll.set_min_content_height(height)
+
+    def _on_clear_filter(self, _button: Gtk.Button) -> None:
+        self._search.set_text("")
+        self._apply_model_filter()
+        self._search.grab_focus()
 
     def _on_model_toggled(self, _checkbox: Gtk.CheckButton) -> None:
         if not self._restoring_models:
@@ -2456,8 +2724,9 @@ class MainWindow(Gtk.ApplicationWindow):
         if not checked:
             self._selected_expander.set_expanded(False)
         self._selected_expander.set_visible(bool(checked))
-        self._selected_expander.set_label(f"Review selected models ({len(checked)})")
+        self._selected_expander.set_label(f"Revie_w selected models ({len(checked)})")
         self._selected_list.set_text("\n".join(checked))
+        self._refresh_setup_step_summaries()
 
     def _visible_checkboxes(self) -> list[Gtk.CheckButton]:
         return [
@@ -2505,51 +2774,56 @@ class MainWindow(Gtk.ApplicationWindow):
             return detector_problem()
         buffer = self._prompt_view.get_buffer()
         if not buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True).strip():
-            return "Enter a prompt."
+            return "Enter a prompt in Test settings."
         return None
 
     def _focus_requirement(self) -> None:
+        self._fetch_focus_hint = False
+        self._stop_watching_models_adjustment()
         requirement = self._start_requirement()
         if validate_base_url(self._base_entry.get_text()):
-            target = self._base_entry
             self._set_connection_status(requirement or "")
-        elif self._test_type_value() == "fingerprints" and not self._effective_key():
-            target = self._key_entry
-        elif not self._checked_models():
-            self._models_status.set_text(requirement or "")
-            self._focus_models()
+            self._base_entry.grab_focus()
+            if requirement:
+                self._announce_status(requirement)
             return
-        elif requirement and self._test_type_value() == "latency":
-            target = self._prompt_view
-        else:
-            target = self._start_button
-        if target in (self._base_entry, self._key_entry):
-            self._expand_connection()
-        target.grab_focus()
-
-    def _next_step_text(self) -> str:
-        if self._bank_update_active or self._bank_close_pending or not self._keys_loaded or self._queue_active or self._fetching:
-            return ""
-        if validate_base_url(self._base_entry.get_text().strip()):
-            return "1 of 4 · Enter the endpoint address and API key you were given."
         if self._test_type_value() == "fingerprints" and not self._effective_key():
-            return "1 of 4 · Enter the API key you were given for fingerprint detection."
-        if not self._models_fetched:
-            return "2 of 4 · Choose Fetch models to load this endpoint's models."
+            self._show_setup_step("connection")
+            self._key_entry.grab_focus()
+            if requirement:
+                self._announce_status(requirement)
+            return
         if not self._checked_models():
-            return "3 of 4 · Select at least one model."
-        return f"4 of 4 · Check the test settings, then choose {self._start_button.get_label()}."
+            self._models_status.set_text(requirement or "")
+            self._show_setup_step("models")
+            self._focus_models()
+            if requirement:
+                self._announce_status(requirement)
+            return
+        prompt = self._view_text(self._prompt_view).strip()
+        if (requirement and self._test_type_value() == "latency" and not prompt):
+            self._show_setup_step("start")
+            self._test_settings_expander.set_expanded(True)
+            self._prompt_view.grab_focus()
+            self._announce_status(requirement)
+            return
+        self._show_setup_step("start")
+        self._start_button.grab_focus()
+        if requirement:
+            self._announce_status(requirement)
 
     def _current_test_settings(self, mode: str) -> tuple[tuple[str, str | int | float | bool], ...]:
         protocol = self._protocol_value()
         if mode == "latency":
             return (("Protocol", self._protocol_label()), ("Prompt", self._view_text(self._prompt_view).strip()),
-                    ("Runs per model", self._runs_spin.get_value_as_int()), ("Max tokens", self._max_tokens_spin.get_value_as_int()),
-                    ("Stall timeout (s)", float(self._stall_spin.get_value())), ("Max duration (s)", float(self._duration_spin.get_value())),
-                    ("Request token usage", True if protocol == RESPONSES else self._usage_check.get_active()))
-        return (("Protocol", self._protocol_label()), ("Rounds requested", self._rounds_spin.get_value_as_int()),
-                ("Per-response timeout (s)", self._detection_timeout_spin.get_value_as_int()),
-                ("Chunk stall limit (s)", self._detection_stall_spin.get_value_as_int()),
+                    ("Runs per model", self._runs_spin.get_value_as_int()),
+                    ("Max reply length (tokens)", self._max_tokens_spin.get_value_as_int()),
+                    ("Stop if no data arrives (s)", float(self._stall_spin.get_value())),
+                    ("Maximum time per run (s)", float(self._duration_spin.get_value())),
+                    ("Ask for reported token counts", True if protocol == RESPONSES else self._usage_check.get_active()))
+        return (("Protocol", self._protocol_label()), ("Rounds", self._rounds_spin.get_value_as_int()),
+                ("Response wait limit (s)", self._detection_timeout_spin.get_value_as_int()),
+                ("Stop if no data arrives (s)", self._detection_stall_spin.get_value_as_int()),
                 ("Samples per round", 3), ("Parallel responses", 1), ("Update check", False))
 
     def _on_start(self, _button: Gtk.Button) -> None:
@@ -2585,7 +2859,7 @@ class MainWindow(Gtk.ApplicationWindow):
         dialog.add_css_class(self._window_css_class)
         dialog.set_transient_for(self)
         dialog.set_modal(True)
-        dialog.set_default_size(640, 560)
+        dialog.set_default_size(680, 600)
         dialog.trigger = trigger
         dialog.return_page = ({"latency": "results", "fingerprints": "fingerprints"}[mode]
                               if trigger is self._result_actions[mode][0] else "setup")
@@ -2593,7 +2867,7 @@ class MainWindow(Gtk.ApplicationWindow):
         dialog.scope = self._discovery_scope()
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         for side in ("top", "bottom", "start", "end"):
-            getattr(outer, f"set_margin_{side}")(12)
+            getattr(outer, f"set_margin_{side}")(16)
         dialog.heading = self._section_label(f"Replace the {workflow} results from this session?")
         dialog.heading.set_wrap(True)
         dialog.warning = self._caption(f"Starting another {task} clears these results. They cannot be recovered.")
@@ -2601,7 +2875,9 @@ class MainWindow(Gtk.ApplicationWindow):
         outer.append(dialog.warning)
         scroll = Gtk.ScrolledWindow(vexpand=True)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        fields = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        fields = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        fields.set_margin_top(4)
+        fields.set_margin_bottom(4)
         scroll.set_child(fields)
         outer.append(scroll)
         settings = self._current_test_settings(mode)
@@ -2625,7 +2901,9 @@ class MainWindow(Gtk.ApplicationWindow):
                                 "Changed — see complete current and original settings below." if long_value else _format_setting_value(after)))
             review = "" if changes else "Settings are identical to the original test."
         fields.append(self._section_label("Changes from the original test"))
-        dialog.current_preview = Gtk.Grid(column_spacing=12, row_spacing=8)
+        dialog.current_preview = Gtk.Grid(column_spacing=16, row_spacing=10)
+        dialog.current_preview.set_margin_top(4)
+        dialog.current_preview.set_margin_bottom(4)
         for row_index, values in enumerate((("Setting", "Original", "Current"), *changes)):
             for column, value in enumerate(values):
                 label = self._caption(safe(value))
@@ -3030,11 +3308,13 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fetching = False
         self._fetch_focus_hint = False
         self._stop_watching_models_adjustment()
-        self._fetch_button.set_label("Fetch models")
+        self._fetch_spinner.stop()
+        self._fetch_spinner.set_visible(False)
+        self._fetch_button.set_label("_Fetch models")
         self._update_controls()
         if scope != self._discovery_scope():
             self._expand_connection()
-            self._models_status.set_text("Connection changed; fetch models again")
+            self._models_status.set_text("The connection changed. Fetch models again.")
             return False
         return True
 
@@ -3045,20 +3325,30 @@ class MainWindow(Gtk.ApplicationWindow):
         self._rebuild_models([model.id for model in models])
         self._fetch_focus_hint = bool(models)
         if models:
-            self._connection_expander.set_expanded(False)
-            self._sync_connection_readiness()
+            attention = self._connection_needs_attention()
+            if attention:
+                self._show_setup_step("connection")
+            else:
+                self._show_setup_step("models")
             self._refresh_connection_summary()
-            message = f"{_count_text(len(models), 'model')} found. " + (
-                "Focus moved to the first model; press Space to toggle it." if self._fetch_focus_hint
-                else "Check the connection details before starting."
-            )
+            message = f"{_count_text(len(models), 'model')} found."
             self._models_status.set_text(message)
-            self._announce_status(message)
+            if self._fetch_focus_hint:
+                focus_message = (
+                    f"{_count_text(len(models), 'model')} found. "
+                    "Focus moved to the first model; press Space to toggle it."
+                )
+                self._announce_status(focus_message)
+                if attention:
+                    self._fetch_focus_hint = False
+                else:
+                    GLib.idle_add(self._reveal_models)
         else:
+            self._fetch_focus_hint = False
             self._expand_connection()
-            self._models_status.set_text("No models returned. Check the Base URL and API key, then try Fetch models again.")
-        if self._fetch_focus_hint:
-            GLib.idle_add(self._reveal_models)
+            self._models_status.set_text(
+                "No models returned. Check the API address and API key, then try Fetch models again."
+            )
 
     def _clear_fetch_focus_hint(self) -> None:
         if self._fetch_focus_hint:
@@ -3157,6 +3447,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 or self._bank_close_pending or self._queue_active or self._fetching
                 or self._replacement_pending or self._close_review_dialog is not None):
             return
+        self._show_setup_step("start")
+        self._test_settings_expander.set_expanded(True)
         self._cancel_bank_timer()
         self._bank_update_generation += 1
         generation = self._bank_update_generation
@@ -3180,8 +3472,9 @@ class MainWindow(Gtk.ApplicationWindow):
                     ("+00:00" if bank.built_at.endswith("Z") else "")).date().isoformat()
             except ValueError:
                 date = "unknown"
-            summary = f"Installed fingerprint library: {bank.version or 'unknown'} · Built: {date} · {_count_text(bank.models, 'model')}"
+            summary = f"Fingerprint library {bank.version or 'unknown'} · Built {date} · {_count_text(bank.models, 'model')}"
         self._bank_status_label.set_text(summary + ("\n" + self._bank_status_message if self._bank_status_message else ""))
+        self._refresh_setup_step_summaries()
 
     def _handle_bank_progress(self, generation: int, progress: UpdateProgress) -> None:
         if self._bank_disposed or generation != self._bank_update_generation:
@@ -3198,7 +3491,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if progress.kind == "available":
             self._bank_status_message = (
                 f"Fingerprint library {progress.latest_version} is available. "
-                "Choose Check for updates to install it; close other app instances and package managers first."
+                "Choose Update library to install it; close other app instances and package managers first."
             )
         elif progress.kind == "current":
             self._bank_status_message = "The installed fingerprint library is current."
@@ -3470,11 +3763,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self._start_hint.set_text(hint)
         self._start_hint.set_tooltip_text(requirement or full_scope)
         self._start_button.update_property([Gtk.AccessibleProperty.DESCRIPTION], [description])
-        next_step = self._next_step_text()
-        self._next_step.set_text(next_step)
-        self._next_step.set_visible(bool(next_step))
         self._show_key_status()
         self._forget_button.set_sensitive(not busy and bool(self._effective_key()))
+        self._update_models_scroll_height()
+        self._refresh_setup_step_summaries()
         self._results_setup_button.set_sensitive(not busy)
         self._fp_setup_button.set_sensitive(not busy)
         for mode, buttons in self._result_actions.items():

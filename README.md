@@ -3,7 +3,7 @@
 A small GTK4 desktop tool for comparing the streaming latencies of models
 exposed by OpenAI-compatible Chat Completions or Responses endpoints, with a
 separate fingerprint detection workflow that ranks model outputs against a
-fingerprint library. Profiles (name, base URL, and protocol) are saved to
+fingerprint library. Profiles (name, API address, and protocol) are saved to
 `$XDG_CONFIG_HOME/llm-model-tester/profiles.json`; API keys are stored in the
 desktop Secret Service. Test results, including detection reports, exist only
 for the current session.
@@ -45,7 +45,7 @@ installation; initial installation still requires the command above.
 Fingerprint setup shows the installed version, library build date, and model count.
 The app checks for a newer release in the background; successful checks are cached
 for six hours and a failed check does not mean the library is current. Choose
-**Check for updates** to perform a fresh check and install a newer release
+**Update library** to perform a fresh check and install a newer release
 immediately. The complete detector package is downloaded and installed, not just
 its reference data; progress reports downloading, verification, and installation.
 The updated library applies on the next detection, and the old package entry is
@@ -130,11 +130,11 @@ restored unchanged; obsolete tasks fall back to fingerprints. The secondary mode
 `Speed comparison`, measures streaming responsiveness, not answer quality.
 
 Fingerprint detection reuses the selected endpoint profile and selected models.
-`Rounds requested` controls how many detection rounds run (1–20, default 1).
-`Timeout (s)` applies to each response (5–600, default 120) and waits for
-response start; in streaming mode, that means the first byte. `Chunk stall
-limit (s)` (5–600, default 60) stops a streamed response if no new data arrives
-for that long, between chunks after the first chunk.
+`Rounds` controls how many detection rounds run (1–20, default 1).
+`Response wait limit (s)` applies to each response (5–600, default 120) and waits
+for response start; in streaming mode, that means the first byte. `Stop if no
+data arrives (s)` (5–600, default 60) stops a streamed response if no new data
+arrives for that long, between chunks after the first chunk.
 
 Each round sends three sequential number-generation prompts. One detector
 process per model runs every configured round, and results arrive per model.
@@ -142,41 +142,49 @@ The fixed detector settings are the profile's protocol (Chat Completions or
 Responses), relaxed scoring, three samples per round, no image, no tokenizer
 probe, and no update check.
 
-Start stays in a compact persistent footer beside a wrapping requirement or scope
-hint so it remains available while Setup scrolls. When ready, the hint shows the
-selected scope (`Selected: model-a, model-b +3`); its tooltip and Start's accessible
-description include every selected name. The Models actions row shows the shown,
-selected, and filter-hidden selected counts, for example
-`1 shown · 6 selected · 5 hidden by filter`. `Review selected models` opens the
-full selected-model list. Filtering does not clear hidden selections;
-`Select all shown` and `Clear shown` affect only the visible models. Empty and
-no-match guidance appears inside the model list. After a successful fetch,
-focus moves to the first model and a one-time hint explains Space to toggle it.
-
-Setup gives one next step: enter the supplied endpoint address and key, choose
-`Fetch models`, select at least one model, then check test settings and start.
-The requirement hint checks the address first, then fingerprint detection's
-required key, then model selection, the local detector, and any required prompt.
-Profile selection, New/Delete, Name, and Protocol remain available inside the
-collapsed `Advanced connection settings` disclosure; the supplied Base URL and
-API key fields remain directly available when Connection is open.
-Ready restored connections start collapsed; new or invalid addresses and connection
-errors open the fields. Fingerprint's missing-key recovery opens after saved keys
-have been checked; Speed keeps optional-key behavior. This does not automatically
-open advanced settings. The expandable `Connection` summary shows the safe endpoint,
-protocol, and key readiness while collapsed, adding the profile name only when
+Setup uses three accordion steps: `1. Connection`, `2. Models`, and `3. Start`.
+One step is open at a time, and the collapsed steps show summaries. Setup opens
+Connection when it needs attention, otherwise Models when no models are selected,
+otherwise Start. Connection keeps the saved-connection selector, New and Delete,
+the API address and API key fields, and a collapsed Advanced connection section
+for Name, Protocol, and protocol help. Ready restored connections stay collapsed
+until attention is needed; new or invalid addresses and connection errors open
+Connection. Fingerprint's missing-key recovery opens it after saved keys have been
+checked; Speed keeps optional-key behavior. The collapsed Connection summary shows
+the safe endpoint, protocol, and key readiness, adding the profile name only when
 there is more than one profile; opening it leaves detailed key status beside the
 key field. Endpoint user information, query, and fragment are omitted.
-`Models` appears before `Test settings`; its non-expanding list grows from 96 to
-200 px and scrolls when needed, keeping Setup usable at 820×600. A
-`More settings below; scroll to see them.` hint appears above Start while more
-Setup content remains below the viewport and disappears at the bottom.
-`Cancel fetch` stops waiting and discards late discovery events without changing
-existing models or selections. An already-sent request may still finish in its
-worker or reach the existing timeout; this does not cancel a remote request.
-Test `Stop` remains separate: it appears only while the test queue is active,
-and stays visible but disabled while stopping.
-All workflows require a valid base URL and at least one selected model.
+
+Models shows the chosen scope and `Fetch models`; while fetching, a spinner and
+`Cancel fetch` remain visible. `Cancel fetch` stops waiting and discards late
+discovery events without changing existing models or selections. An already-sent
+request may still finish in its worker or reach the existing timeout; this does
+not cancel a remote request. The model list grows from 96 to 280 px and scrolls
+when needed, keeping Setup usable at 820×600. `Filter models` narrows the visible
+rows; `Clear filter` appears when the filter has text and no visible rows.
+Filtering does not clear hidden selections; `Select all visible` and `Clear visible`
+affect only the visible models. The Models summary shows the shown, selected, and
+filter-hidden selected counts, for example `1 shown · 6 selected · 5 hidden by filter`.
+`Review selected models (N)` opens the full selected-model list. Empty and no-match
+guidance appears inside the model list. After a successful fetch, focus moves to
+the first model and a one-time hint explains Space to toggle it.
+
+Start shows the test summary and `Start`; `Test settings` is collapsed by default
+with a summary of rounds or runs and the selected-timeout or prompt kind. Speed's
+prompt defaults to a short example and the settings are `Prompt`, `Runs per model`,
+`Max reply length (tokens)`, `Stop if no data arrives (s)`, `Maximum time per run
+(s)`, and `Ask for reported token counts`. Fingerprint settings are `Rounds`,
+`Response wait limit (s)`, `Stop if no data arrives (s)`, `Samples per round`,
+`Parallel responses`, and `Update check`, with `What these settings mean` available
+inside the disclosure. Start stays in a compact persistent footer beside a wrapping
+requirement or scope hint so it remains available while Setup scrolls. When ready,
+the hint shows the selected scope (`Selected: model-a, model-b +3`); its tooltip
+and Start's accessible description include every selected name. Setup scrollbars
+remain visible so long content stays discoverable. Test `Stop` remains separate:
+it appears only while the test queue is active, and stays visible but disabled
+while stopping. Setup shortcuts are Ctrl+Enter for Start, Ctrl+Shift+F for Fetch
+models, and Ctrl+F for the model filter.
+All workflows require a valid API address and at least one selected model.
 Fingerprint detection also requires a nonempty API key and the installed local
 detector. `Speed comparison` requires a prompt and keeps its optional-key behavior
 for endpoints that accept requests without a key. Initial detector installation

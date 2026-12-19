@@ -117,7 +117,7 @@ One group of three sequential number-generation prompts sent by the detector and
 _Avoid_: Run, comparison repetition
 
 **Requested rounds**:
-The number of detection rounds requested for each selected model when the test starts. `Rounds requested` is an input, not a count of successful rankings.
+The number of detection rounds requested for each selected model when the test starts. `Rounds` is an input, not a count of successful rankings.
 _Avoid_: Scored rounds, completed rankings
 
 **Scored rounds**:
