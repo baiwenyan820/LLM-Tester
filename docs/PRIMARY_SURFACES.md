@@ -26,12 +26,13 @@
 
 ## Speed comparison results
 
-- **Target:** `llm_model_tester/window.py:745` (`_build_results_page`)
+- **Target:** `llm_model_tester/window.py:886` (`_build_results_page`)
 - **Mode:** Operate / Read
-- **Role:** Primary measurement surface for reviewing streaming responsiveness summaries, per-model details, and individual run outcomes.
+- **Role:** Primary measurement surface for reviewing the fastest-finisher summary, per-model comparison table, and selected-model plain outcomes.
 - **Interconnected secondary/tertiary surfaces:**
-  - Per-model queue and `Queue history` disclosure with progress and terminal states.
-  - Selected-model reading panel, per-run outcome details, `What the timings mean` disclosure, `Technical details` disclosure, and unavailable-value/measurement caveats.
+  - Summary overview (`Fastest finisher`), comparison table with a subtle leader highlight in Total time, and caption explaining units, directions, and unavailable `—` values.
+  - Selected-model divider and plain detail header, interpretation, per-run outcome list in a framed vertical scroller, collapsed `Advanced details` (raw measurements, per-run status/HTTP, errors, generated response and reasoning text), and collapsed `What the timings mean` help.
+  - Per-model queue and `Queue history` disclosure below the table/detail with compact speed terminal outcomes and counts (`1 finished · 1 with errors · 1 stopped (1 with errors) · 1 not run`).
   - Empty state with `Set up speed comparison`.
-  - Original-test context, collapsed `Original test settings`, session-only notice, and action row (`Copy results`, `Change models`, `Back to Setup`, `Replace results and run`).
+  - Original-test summary (`Original test:` plus ` · Responses` only for the Responses protocol), collapsed `Original test settings`, session-only notice, and action row (`Copy speed report`, `Change models`, `Back to Setup`, destructive-styled `Replace results and run`).
   - Replacement review dialog (`Review current setup`) and close review dialog (`Close LLM Model Tester?`).

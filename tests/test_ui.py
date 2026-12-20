@@ -1629,7 +1629,7 @@ class EmptyStateTests(UITestCase):
         state = FakeState(make_profiles())
         with self.patches(state):
             _app, win = self.make_window()
-            self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("results")).get_title(), "Speed results")
+            self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("results")).get_title(), "Speed comparison results")
             self.assertEqual(
                 win._stack.get_page(win._stack.get_child_by_name("fingerprints")).get_title(),
                 "Fingerprint results",
@@ -1727,7 +1727,7 @@ class EmptyStateTests(UITestCase):
         win._rebuild_results()
         win._rebuild_fingerprints()
         self.assertEqual(win._results_content_stack.get_visible_child_name(), "waiting")
-        self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("results")).get_title(), "Speed results")
+        self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("results")).get_title(), "Speed comparison results")
         self.assertIsNotNone(self.find_label(
             win._results_content_stack.get_child_by_name("waiting"),
             "Waiting for the first run to finish. Completed runs and partial responses are kept if you stop."))
@@ -2019,7 +2019,7 @@ class ReplacementTests(UITestCase):
         self.pump_until(lambda: worker.call_count == 1, "worker start")
         self.assertEqual(win._records, [])
         self.assertEqual(win._selected_model, "model-a")
-        self.assertEqual(win._speed_interpretation.get_text(), "No runs have finished yet. 5 planned runs remain.")
+        self.assertEqual(win._speed_interpretation.get_text(), "No runs have finished yet. 5 runs planned.")
         self.assertEqual(win._detection_results, before_detection)
         self.assertIs(win._snapshots["fingerprints"], fingerprint_snapshot)
         self.assertEqual(win._selected_models, ["model-a", "model-b"])
@@ -2425,7 +2425,7 @@ class InterpretationTests(UITestCase):
         win._render_detail("model-a")
         self.assertEqual(
             win._speed_interpretation.get_text(),
-            "No runs have finished yet. 1 planned runs remain.",
+            "No runs have finished yet. 1 run planned.",
         )
 
         win._records = [
@@ -2435,8 +2435,16 @@ class InterpretationTests(UITestCase):
         win._render_detail("model-a")
         self.assertEqual(
             win._speed_interpretation.get_text(),
-            "None of 1 attempted run succeeded out of 1 planned runs. Next: the endpoint reported a server error. Retry later; if it keeps failing, check the endpoint.",
+            "The run failed. Next: the service reported a server error. Retry later; if it keeps failing, "
+            "check the connection, then choose Replace results and run.",
         )
+        self.assertEqual(
+            win._detail_label.get_text(),
+            "Run 1: failed — the service reported a server error. Took 0.500 s.",
+        )
+        self.assertNotIn("HTTP 500", win._detail_label.get_text())
+        self.assertIn("HTTP 500", win._speed_technical_label.get_text())
+        self.assertIn("error: HTTP 500", win._speed_technical_label.get_text())
 
         win._records = [RunRecord("model-a", 1, stream_result())]
         win._rebuild_results()
@@ -2444,11 +2452,63 @@ class InterpretationTests(UITestCase):
         interpretation = win._speed_interpretation.get_text()
         self.assertEqual(
             interpretation,
-            "1 successful of 1 attempted and 1 planned runs. Median time to first text: 100.0 ms; "
-            "median total duration: 0.500 s. Speed does not measure answer quality.",
+            "The run succeeded. Typical time to start answering: 100.0 ms. "
+            "Typical total time: 0.500 s. Typical answer speed: 6.0 tokens/s. "
+            "Speed does not measure answer quality.",
         )
         self.assertNotIn(interpretation, win._detail_label.get_text())
-        self.assertIn("Model: model-a", win._detail_label.get_text())
+        self.assertEqual(
+            win._detail_label.get_text(),
+            "Run 1: worked — started answering after 100.0 ms; finished in 0.500 s.",
+        )
+        self.assertIn("response: Hello", win._speed_technical_label.get_text())
+
+    def test_speed_overview_names_fastest_tie_failure_and_empty_states(self) -> None:
+        win = self.ready_window(mode="latency")
+        win._speed_runs = 1
+        win._selected_models = ["model-a", "model-b", "model-c"]
+        win._records = [
+            RunRecord("model-a", 1, replace(stream_result(), total_ms=900.0)),
+            RunRecord("model-b", 1, replace(stream_result(), total_ms=300.0)),
+            RunRecord("model-c", 1, replace(stream_result(), total_ms=300.0)),
+        ]
+        win._rebuild_results()
+        self.assertEqual(
+            win._speed_overview.get_text(),
+            "Fastest finisher: model-b — 0.300 s typical total time.",
+        )
+        self.assertFalse(win._result_rows["model-a"].get_child().get_child_at(3, 0).has_css_class("heading"))
+        self.assertTrue(win._result_rows["model-b"].get_child().get_child_at(3, 0).has_css_class("heading"))
+        self.assertFalse(win._result_rows["model-c"].get_child().get_child_at(3, 0).has_css_class("heading"))
+
+        win._selected_models = ["model-a", "model-b"]
+        win._records = [
+            RunRecord("model-a", 1, replace(stream_result(), total_ms=500.0)),
+            RunRecord("model-b", 1, stream_result("error", error="HTTP 500", http_status=500)),
+        ]
+        win._rebuild_results()
+        self.assertEqual(
+            win._speed_overview.get_text(),
+            "Fastest finisher: model-a — 0.500 s typical total time. Failed: model-b.",
+        )
+
+        win._selected_models = ["model-a"]
+        win._records = [
+            RunRecord("model-a", 1, stream_result("error", error="HTTP 429", http_status=429)),
+        ]
+        win._rebuild_results()
+        self.assertEqual(
+            win._speed_overview.get_text(),
+            "No model finished successfully. Failed: model-a.",
+        )
+
+        win._records = []
+        win._rebuild_results()
+        self.assertEqual(win._speed_overview.get_text(), "No model finished successfully.")
+
+        win._selected_models = []
+        win._rebuild_results()
+        self.assertEqual(win._speed_overview.get_text(), "")
 
     def test_responses_speed_failure_offers_protocol_switch_and_summary_names_it(self) -> None:
         win = self.ready_window(mode="latency")
@@ -2462,20 +2522,22 @@ class InterpretationTests(UITestCase):
         ]
         win._rebuild_results()
         hint = ("If this endpoint does not support Responses, change Protocol to "
-                "Chat Completions in Setup, then run current setup.")
+                "Chat Completions in Setup, then choose Replace results and run.")
         win._capture_snapshot(
             "latency", "https://first.test/v1", ["model-a"], (("Protocol", "Responses"),)
         )
         win._render_detail("model-a")
         self.assertIn(hint, win._speed_interpretation.get_text())
         self.assertIn("Responses", win._provenance["latency"][0].get_text())
+        self.assertEqual(win._provenance["latency"][0].get_text(), "Original test: First · Responses")
 
         win._capture_snapshot(
             "latency", "https://first.test/v1", ["model-a"], (("Protocol", "Chat Completions"),)
         )
         win._render_detail("model-a")
         self.assertNotIn(hint, win._speed_interpretation.get_text())
-        self.assertIn("Chat Completions", win._provenance["latency"][0].get_text())
+        self.assertNotIn("Chat Completions", win._provenance["latency"][0].get_text())
+        self.assertEqual(win._provenance["latency"][0].get_text(), "Original test: First")
 
     def test_selection_clearing_clears_both_interpretations(self) -> None:
         win = self.ready_window(mode="latency")
@@ -2533,21 +2595,27 @@ class ProgressAndStatusTests(UITestCase):
                 )
                 self.assertEqual(
                     win._queue_disclosures["latency"].get_label_widget().get_text(),
-                    "Queue history — Finished: 1 · Finished with errors: 1",
+                    "Queue history — 1 finished · 1 with errors",
                 )
                 for index, model in enumerate(calls):
                     row = win._results_list.get_row_at_index(index)
                     self.assertEqual(row.model_name, model)
                     win._results_list.select_row(row)
                     win._on_result_selected(win._results_list, row)
-                    self.assertIn(model, win._detail_label.get_text())
+                    self.assertIn(model, win._speed_finding_heading.get_text())
                     if index == 0:
-                        self.assertIn(f"HTTP {status}: denied", win._detail_label.get_text())
+                        self.assertIn(f"HTTP {status}", win._speed_technical_label.get_text())
+                        self.assertNotIn(f"HTTP {status}", win._detail_label.get_text())
+                        self.assertIn("the service rejected the API key or its permissions",
+                                      win._detail_label.get_text())
                         self.assertIn("Check the key and access", win._speed_interpretation.get_text())
+                        self.assertIn("Replace results and run", win._speed_interpretation.get_text())
                     else:
-                        self.assertIn("1 successful of 1 attempted", win._speed_interpretation.get_text())
-                        self.assertIn("Median time to first text: 100", win._speed_interpretation.get_text())
-                        self.assertIn("response: Hello", win._detail_label.get_text())
+                        self.assertIn("The run succeeded.", win._speed_interpretation.get_text())
+                        self.assertIn("Typical time to start answering: 100.0 ms.",
+                                      win._speed_interpretation.get_text())
+                        self.assertIn("response: Hello", win._speed_technical_label.get_text())
+                        self.assertNotIn("response: Hello", win._detail_label.get_text())
 
     def test_detection_auth_failure_keeps_next_model_running(self) -> None:
         for status in (401, 403):
@@ -3003,8 +3071,10 @@ class ProgressAndStatusTests(UITestCase):
         self.assertEqual(win._results_content_stack.get_visible_child_name(), "content")
         self.assertIs(disclosure.get_child(), scroll)
         self.assertIs(disclosure.get_parent(), win._result_contents["latency"])
+        self.assertIs(disclosure.get_prev_sibling(), win._speed_queue_separator)
+        self.assertTrue(win._speed_queue_separator.get_visible())
         self.assertIsNone(disclosure.get_next_sibling())
-        self.assertIs(win._result_contents["latency"].get_first_child(), win._speed_finding_heading)
+        self.assertIs(win._result_contents["latency"].get_first_child(), win._speed_overview)
 
         win._handle_progress(
             Progress("run_started", model="model-a", run_index=2, completed=1, total=4)
@@ -3029,14 +3099,14 @@ class ProgressAndStatusTests(UITestCase):
                 Progress("queue_done", reason="stopped", completed=2, total=4)
             )
         self.assertEqual(
-            win._waiting_states["latency"]["model-a"], "Finished · Finished run 2 of 2."
+            win._waiting_states["latency"]["model-a"], "All 2 runs succeeded."
         )
         self.assertEqual(win._waiting_states["latency"]["model-b"], "Not run")
         self.assertFalse(win._progress.get_visible())
         self.assertIs(disclosure.get_child(), scroll)
         self.assertIs(disclosure.get_parent(), win._result_contents["latency"])
         self.assertFalse(disclosure.get_expanded())
-        summary = "Queue history — Finished: 1 · Not run: 1"
+        summary = "Queue history — 1 finished · 1 not run"
         self.assertEqual(disclosure.get_label_widget().get_text(), summary)
         self.assertEqual(
             self.accessible_value(calls, disclosure, Gtk.AccessibleProperty.LABEL),
@@ -3070,12 +3140,12 @@ class ProgressAndStatusTests(UITestCase):
             Progress("queue_done", reason="stopped", completed=1, total=9)
         )
         states = win._waiting_states["latency"]
-        self.assertEqual(states["model-a"], "Stopped · Finished run 1 of 3.")
-        self.assertEqual(states["model-b"], "Stopped · No result returned; see status above.")
+        self.assertEqual(states["model-a"], "Stopped after 1 of 3 runs.")
+        self.assertEqual(states["model-b"], "Stopped before a result was recorded.")
         self.assertEqual(states["model-c"], "Not run")
         self.assertEqual(
             win._queue_disclosures["latency"].get_label_widget().get_text(),
-            "Queue history — Stopped: 2 · Not run: 1",
+            "Queue history — 2 stopped · 1 not run",
         )
 
     def test_starting_a_mode_resets_only_its_queue(self) -> None:
@@ -3119,15 +3189,69 @@ class ProgressAndStatusTests(UITestCase):
             win._update_waiting_model("latency", model, "Running run 1 of 1")
         win._finish_waiting_queue("latency", "stopped")
         states = win._waiting_states["latency"]
-        self.assertEqual(states["model-a"], "Finished · Finished run 1 of 1.")
-        self.assertEqual(
-            states["model-b"], "Finished with errors · Finished run 1 of 1. 1 run failed."
-        )
-        self.assertEqual(states["model-c"], "Stopped · No result returned; see status above.")
+        self.assertEqual(states["model-a"], "The run succeeded.")
+        self.assertEqual(states["model-b"], "The run failed.")
+        self.assertEqual(states["model-c"], "Stopped before a result was recorded.")
         self.assertEqual(states["model-d"], "Not run")
         self.assertEqual(
             win._queue_disclosures["latency"].get_label_widget().get_text(),
-            "Queue history — Finished: 1 · Finished with errors: 1 · Stopped: 1 · Not run: 1",
+            "Queue history — 1 finished · 1 with errors · 1 stopped · 1 not run",
+        )
+
+    def test_speed_queue_summarizes_partial_and_error_outcomes(self) -> None:
+        win = self.ready_window(mode="latency", prompt="Ready")
+        win._speed_runs = 3
+        win._selected_models = ["model-a", "model-b", "model-c"]
+        win._queue_active = True
+        win._reset_waiting_queue("latency", ["model-a", "model-b", "model-c"])
+        win._records = [
+            RunRecord("model-a", 1, stream_result()),
+            RunRecord("model-a", 2, stream_result("error", error="HTTP 500", http_status=500)),
+            RunRecord("model-b", 1, stream_result("error", error="HTTP 503", http_status=503)),
+        ]
+        for model in ("model-a", "model-b", "model-c"):
+            win._update_waiting_model("latency", model, "Running run 1 of 3")
+        win._finish_waiting_queue("latency", "stopped")
+        states = win._waiting_states["latency"]
+        self.assertEqual(states["model-a"], "Stopped after 2 of 3 runs; 1 failed.")
+        self.assertEqual(states["model-b"], "Stopped after 1 of 3 runs; 1 failed.")
+        self.assertEqual(states["model-c"], "Stopped before a result was recorded.")
+        self.assertEqual(
+            win._queue_disclosures["latency"].get_label_widget().get_text(),
+            "Queue history — 3 stopped (2 with errors)",
+        )
+
+        win._reset_waiting_queue("latency", ["model-a", "model-b"])
+        win._speed_runs = 2
+        win._records = [
+            RunRecord("model-a", 1, stream_result()),
+            RunRecord("model-a", 2, stream_result("error", error="HTTP 500", http_status=500)),
+            RunRecord("model-b", 1, stream_result()),
+            RunRecord("model-b", 2, stream_result()),
+        ]
+        for model in ("model-a", "model-b"):
+            win._update_waiting_model("latency", model, "Finished run 2 of 2")
+        win._finish_waiting_queue("latency", "completed")
+        states = win._waiting_states["latency"]
+        self.assertEqual(states["model-a"], "1 of 2 runs succeeded; 1 failed.")
+        self.assertEqual(states["model-b"], "All 2 runs succeeded.")
+        self.assertEqual(
+            win._queue_disclosures["latency"].get_label_widget().get_text(),
+            "Queue history — 1 finished · 1 with errors",
+        )
+
+        win._reset_waiting_queue("latency", ["model-a"])
+        win._speed_runs = 1
+        win._records = []
+        win._update_waiting_model("latency", "model-a", "Running run 1 of 1")
+        win._finish_waiting_queue("latency", "error")
+        self.assertEqual(
+            win._waiting_states["latency"]["model-a"],
+            "Error before a result was recorded.",
+        )
+        self.assertEqual(
+            win._queue_disclosures["latency"].get_label_widget().get_text(),
+            "Queue history — 1 stopped (1 with errors)",
         )
 
     def test_terminal_outcomes_are_announced(self) -> None:
@@ -3318,16 +3442,53 @@ class LayoutAndAccessibilityTests(UITestCase):
         self.assertEqual(scroller.get_policy(), (Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC))
         self.assertTrue(scroller.get_vexpand())
         self.assertEqual(scroller.get_min_content_height(), 64)
-        self.assertFalse(scroller.get_has_frame())
+        self.assertTrue(scroller.get_has_frame())
+        self.assertFalse(scroller.get_overlay_scrolling())
         reading = self.scroll_child(scroller)
         content = win._results_content_stack.get_child_by_name("content")
-        self.assertIs(content.get_first_child(), win._speed_finding_heading)
+        self.assertIs(content.get_first_child(), win._speed_overview)
+        self.assertIs(win._speed_overview.get_next_sibling(), win._speed_table_note)
+        self.assertIn("heading", win._speed_overview.get_css_classes())
+        self.assertEqual(win._speed_overview.get_xalign(), 0.0)
+        self.assertTrue(win._speed_overview.get_wrap())
+        self.assertFalse(win._speed_overview.get_selectable())
+        self.assertFalse(win._speed_overview.get_focusable())
+        self.assertEqual(
+            win._speed_table_note.get_text(),
+            "Lower time is faster; higher answer speed is faster. Measured on this computer; "
+            "includes network delays. — means unavailable.",
+        )
+        paned = win._result_panes_by_mode["latency"]
+        self.assertIs(win._speed_table_note.get_next_sibling(), paned)
+        self.assertIs(paned.get_next_sibling(), win._speed_queue_separator)
+        self.assertFalse(win._speed_queue_separator.get_visible())
+        self.assertIs(win._results_content_stack.get_next_sibling(), win._context_separators["latency"])
+        self.assertFalse(win._context_separators["latency"].get_visible())
+        detail_box = paned.get_end_child().get_first_child()
+        self.assertIsInstance(detail_box.get_first_child(), Gtk.Separator)
+        self.assertIs(detail_box.get_first_child().get_next_sibling(), win._speed_finding_heading)
         self.assertIs(win._speed_finding_heading.get_next_sibling(), win._speed_interpretation)
+        self.assertIs(win._speed_interpretation.get_next_sibling(), win._speed_reading_scroll)
         self.assertIs(reading.get_first_child(), win._detail_label)
-        self.assertIs(win._detail_label.get_next_sibling(), win._speed_technical)
-        self.assertIs(win._speed_technical.get_child(), win._speed_technical_label)
+        self.assertIs(win._detail_label.get_next_sibling(), win._speed_advanced)
+        self.assertIs(win._speed_advanced.get_child(), win._speed_technical_label)
+        self.assertIs(win._speed_advanced.get_next_sibling(), win._speed_help)
+        self.assertEqual(win._speed_advanced.get_label(), "Advanced details")
+        self.assertEqual(win._speed_help.get_label(), "What the timings mean")
+        self.assertFalse(win._speed_advanced.get_expanded())
+        self.assertFalse(win._speed_help.get_expanded())
         self.assertFalse(win._detail_label.has_css_class("monospace"))
         self.assertTrue(win._speed_technical_label.has_css_class("monospace"))
+        help_text = win._speed_help.get_child().get_text()
+        for bullet in (
+            "• Starts answering: how long until the model begins its reply. Lower is faster.",
+            "• Total time: how long until the reply finishes. Lower is faster.",
+            "• Answer speed: how many tokens (pieces of text counted by the service) arrived per second. "
+            "Higher is faster; — means unavailable.",
+            "• Summaries use the middle result (median) of successful runs.",
+            "• Measured on this computer; includes network delays. Speed does not measure answer quality.",
+        ):
+            self.assertIn(bullet, help_text)
         for label in (win._detail_label, win._speed_technical_label):
             self.assertTrue(label.get_wrap())
             self.assertEqual(label.get_wrap_mode(), Pango.WrapMode.WORD_CHAR)
@@ -3339,6 +3500,34 @@ class LayoutAndAccessibilityTests(UITestCase):
         self.assertEqual(evidence_scroll.get_min_content_height(), 64)
         self.assertFalse(evidence_scroll.get_has_frame())
 
+
+    def test_speed_lower_pane_minimum_keeps_detail_header_and_scroller_visible(self) -> None:
+        win = self.ready_window(mode="latency")
+        win._selected_models = ["model-a", "model-b"]
+        win._speed_runs = 1
+        win._records = [RunRecord(model, 1, stream_result()) for model in ("model-a", "model-b")]
+        win._rebuild_results()
+        pane = win._result_panes_by_mode["latency"]
+        width = max(pane.get_width(),
+                    *(widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+                      for widget in (pane.header_widget, *tuple(win._result_rows.values())[:4])))
+        lower_minimum = max(64, pane.get_end_child().measure(Gtk.Orientation.VERTICAL, width)[0])
+        self.assertGreater(lower_minimum, 64)
+        height = pane.header_scroll.get_min_content_height() + pane.results_scroll.get_min_content_height() + lower_minimum + 20
+        with mock.patch.object(pane, "get_height", return_value=height):
+            win._fit_result_panes("latency")
+        self.assertLessEqual(pane.get_position(), height - lower_minimum)
+        self.assertGreaterEqual(height - pane.get_position(), lower_minimum)
+
+        win._detection_results = [replace(parsed(), model="model-a")]
+        win._rebuild_fingerprints()
+        fingerprint_pane = win._result_panes_by_mode["fingerprints"]
+        fingerprint_width = max(fingerprint_pane.get_width(),
+                                fingerprint_pane.header_widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0])
+        self.assertEqual(
+            max(64, fingerprint_pane.get_end_child().measure(Gtk.Orientation.VERTICAL, fingerprint_width)[0]),
+            64,
+        )
 
     def test_expanded_technical_details_rebalance_and_clamp_result_panes(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -3436,7 +3625,7 @@ class LayoutAndAccessibilityTests(UITestCase):
                     win._speed_technical_label,
                     Gtk.AccessibleProperty.DESCRIPTION,
                 ),
-                "Speed comparison technical details",
+                "Speed comparison advanced details",
             )
             win._fp_technical.set_expanded(True)
             fp_detail = self.find_widget(
@@ -3633,31 +3822,58 @@ class LayoutAndAccessibilityTests(UITestCase):
         win = self.ready_window()
         content = win._results_content_stack.get_child_by_name("content")
         self.assertEqual([column[0] for column in window.COLUMNS],
-                         ["Model", "Runs", "Time to first text (ms)", "Total duration (s)", "Tokens/s"])
+                         ["Model", "Run results", "Starts answering", "Total time", "Answer speed"])
         for title, _width, tooltip in window.COLUMNS:
             label = self.find_label(content, title)
             self.assertIsNotNone(label)
             self.assertEqual(label.get_tooltip_text(), tooltip or None)
         win._selected_models = ["model-a"]
+        win._speed_runs = 1
         win._records = [RunRecord("model-a", 1, replace(stream_result(), reasoning="Endpoint reasoning"))]
         win._rebuild_results()
         grid = win._results_list.get_row_at_index(0).get_child()
         self.assertIsNone(grid.get_child_at(5, 0))
+        self.assertEqual(grid.get_child_at(1, 0).get_text(), "Worked")
+        self.assertEqual(grid.get_child_at(2, 0).get_text(), "100.0 ms")
+        self.assertEqual(grid.get_child_at(3, 0).get_text(), "0.500 s")
+        self.assertEqual(grid.get_child_at(4, 0).get_text(), "6.0 tokens/s")
+        self.assertTrue(grid.get_child_at(3, 0).has_css_class("heading"))
+        self.assertEqual(
+            grid.get_child_at(3, 0).get_tooltip_text(),
+            "Fastest finisher: lowest typical total time among models with successful runs.",
+        )
         detail = win._detail_label.get_text()
-        self.assertIn("response: Hello", detail)
-        self.assertIn("reasoning: Endpoint reasoning", detail)
-        self.assertIn("First text: 100.0 ms · Total: 0.500 s · Tokens/s: 6.0", detail)
-        self.assertNotIn("decode tok/s", detail)
-        self.assertNotIn("First byte", detail)
-        self.assertFalse(win._speed_technical.get_expanded())
+        self.assertEqual(detail, "Run 1: worked — started answering after 100.0 ms; finished in 0.500 s.")
+        for text in ("response: Hello", "reasoning: Endpoint reasoning", "tokens/s", "decode tok/s", "First byte"):
+            self.assertNotIn(text, detail)
+        self.assertFalse(win._speed_advanced.get_expanded())
         technical = win._speed_technical_label.get_text()
         for value in ("First byte 80.0 ms", "Time to first text 100.0 ms", "Tokens 3",
                       "decode tok/s 6.0", "Stream-gaps p50 20.0 ms, p95 20.0 ms, max 20.0 ms",
-                      "finish_reason=stop"):
+                      "finish_reason=stop", "response: Hello", "reasoning: Endpoint reasoning",
+                      "Run 1: Succeeded (HTTP 200)"):
             self.assertIn(value, technical)
         win._records = [RunRecord("model-a", 1, stream_result("error", ttft_ms=None))]
         win._rebuild_results()
-        self.assertIn("First text: — ms · Total: 0.500 s · Tokens/s: —", win._detail_label.get_text())
+        detail = win._detail_label.get_text()
+        self.assertEqual(detail, "Run 1: failed — the request failed before a reply finished. Took 0.500 s.")
+        self.assertNotIn("First text", detail)
+        grid = win._results_list.get_row_at_index(0).get_child()
+        for column in (2, 3, 4):
+            self.assertEqual(grid.get_child_at(column, 0).get_text(), window.DASH)
+            self.assertEqual(
+                grid.get_child_at(column, 0).get_tooltip_text(),
+                "Not available because no runs succeeded.",
+            )
+        win._records = [RunRecord("model-a", 1, replace(stream_result(), tokens=None, tps=None))]
+        win._rebuild_results()
+        grid = win._results_list.get_row_at_index(0).get_child()
+        self.assertEqual(grid.get_child_at(4, 0).get_text(), window.DASH)
+        self.assertEqual(
+            grid.get_child_at(4, 0).get_tooltip_text(),
+            "Not available because the service did not report token counts.",
+        )
+        self.assertEqual(grid.get_child_at(2, 0).get_text(), "100.0 ms")
 
     def test_accessible_rows_keep_full_names_column_context_and_units(self) -> None:
         win = self.ready_window()
@@ -3673,8 +3889,11 @@ class LayoutAndAccessibilityTests(UITestCase):
             win._rebuild_results()
             win._rebuild_fingerprints()
         speed = self.accessible_value(calls, win._results_list.get_row_at_index(0), Gtk.AccessibleProperty.LABEL)
-        for text in (model, "Time to first text: 100.0 ms", "Total duration: 0.500 s",
-                     "Tokens/s: 6.0", "Successful runs: 1 of 1 planned", "Attempted: 1", "Failed: 0", "Not run: 0"):
+        for text in (model, "Run results: Worked", "Starts answering: 100.0 ms (lower is faster)",
+                     "Total time: 0.500 s (lower is faster)",
+                     "Answer speed: 6.0 tokens/s (higher is faster)",
+                     "Successful runs: 1 of 1 planned", "Attempted: 1", "Failed: 0",
+                     "Stopped: 0", "Not run: 0", "; Fastest finisher"):
             self.assertIn(text, speed)
         fingerprint = self.accessible_value(calls, win._fp_list.get_row_at_index(0), Gtk.AccessibleProperty.LABEL)
         for text in ("selected-model", candidate, "Rounds: 1 of 2 produced a ranking",
@@ -3709,7 +3928,7 @@ class LayoutAndAccessibilityTests(UITestCase):
                         win._selected_models = models
                         win._records = [RunRecord(model, 1, replace(stream_result(), content="long answer\n" * 100)) for model in models]
                         win._rebuild_results()
-                        win._speed_technical.set_expanded(True)
+                        win._speed_advanced.set_expanded(True)
                         rows = win._result_rows
                     win._stack.set_visible_child_name(page_name)
                     win.set_default_size(width, height)
@@ -3771,7 +3990,7 @@ class ProvenanceAndActionTests(UITestCase):
             snapshot.profile_name = "Changed"
         summary, disclosure, detail = win._provenance["latency"]
         self.assertTrue(summary.get_visible())
-        self.assertTrue(summary.get_text().startswith("Original test:"))
+        self.assertEqual(summary.get_text(), "Original test: First")
         self.assertTrue(disclosure.get_visible())
         self.assertFalse(disclosure.get_expanded())
         original = (summary.get_text(), detail.get_text())
@@ -4194,7 +4413,8 @@ class LoopbackUiTests(UITestCase):
             row = win._results_list.get_row_at_index(index)
             win._results_list.select_row(row)
             win._on_result_selected(win._results_list, row)
-            self.assertIn(row.model_name, win._detail_label.get_text())
+            self.assertIn(row.model_name, win._speed_finding_heading.get_text())
+            self.assertIn("worked — started answering", win._detail_label.get_text())
         self.assertIn("Speed does not measure answer quality", win._speed_interpretation.get_text())
 
     def test_speed_loopback_auth_errors_complete_queue(self) -> None:
@@ -4217,17 +4437,22 @@ class LoopbackUiTests(UITestCase):
         self.assertEqual(win._progress.get_fraction(), 1.0)
         self.assertEqual(
             win._queue_disclosures["latency"].get_label_widget().get_text(),
-            "Queue history — Finished with errors: 2",
+            "Queue history — 2 with errors",
         )
 
         first_row = win._results_list.get_row_at_index(0)
         win._results_list.select_row(first_row)
         win._on_result_selected(win._results_list, first_row)
-        self.assertIn("HTTP 401", win._detail_label.get_text())
+        self.assertIn("the service rejected the API key or its permissions",
+                      win._detail_label.get_text())
+        self.assertNotIn("HTTP 401", win._detail_label.get_text())
+        self.assertIn("HTTP 401", win._speed_technical_label.get_text())
         second_row = win._results_list.get_row_at_index(1)
         win._results_list.select_row(second_row)
         win._on_result_selected(win._results_list, second_row)
-        self.assertIn("HTTP 401", win._detail_label.get_text())
+        self.assertIn("the service rejected the API key or its permissions",
+                      win._detail_label.get_text())
+        self.assertIn("HTTP 401", win._speed_technical_label.get_text())
         self.assertNotIn("No runs have finished yet.", win._speed_interpretation.get_text())
 
 
@@ -4635,7 +4860,7 @@ class CloseReviewTests(UITestCase):
         self.assertEqual(dialog.copy_buttons["fingerprints"].get_label(), "Copy fingerprint report")
         self.assertTrue(all(button.get_sensitive() for button in dialog.copy_buttons.values()))
         for text in ("Your connections and settings are saved.", "cannot be recovered after closing.",
-                     "Copy a report first", "prompts, generated text, metadata, and keys."):
+                     "Copy a report first", "prompts, generated text, extra service details, and keys."):
             self.assertIn(text, dialog.warning.get_text())
         self.assertFalse(win._base_entry.get_sensitive())
         self.assertFalse(win._start_button.get_sensitive())
@@ -5121,7 +5346,10 @@ class RemainingCritiqueRegressionTests(UITestCase):
                 win._render_detail("model-a")
                 self.assertIn("Next:", win._speed_interpretation.get_text())
                 self.assertIn(expected, win._speed_interpretation.get_text())
-                self.assertIn("provider failure", win._detail_label.get_text())
+                self.assertNotIn("provider failure", win._detail_label.get_text())
+                self.assertIn(window._plain_speed_failure(win._records[0].result),
+                              win._detail_label.get_text())
+                self.assertIn("provider failure", win._speed_technical_label.get_text())
         for statuses, expected in (((429, 500, 401), "rejected the API key"),
                                    ((500, 429), "rate limiting (429)"),
                                    ((404, 500), "server error"),
@@ -5136,7 +5364,7 @@ class RemainingCritiqueRegressionTests(UITestCase):
         win._render_detail("model-a")
         interpretation = win._speed_interpretation.get_text()
         self.assertIn("rejected the request (400)", interpretation)
-        self.assertIn("If this endpoint does not support Responses, change Protocol to Chat Completions in Setup, then run current setup.", interpretation)
+        self.assertIn("If this endpoint does not support Responses, change Protocol to Chat Completions in Setup, then choose Replace results and run.", interpretation)
 
     def test_stop_visibility_and_workflow_titles_cover_every_work_state(self):
         win = self.ready_window()
@@ -5157,7 +5385,7 @@ class RemainingCritiqueRegressionTests(UITestCase):
                     win._show_result_state(mode, True, False)
                 pages = win._stack.get_pages()
                 self.assertEqual([pages.get_item(index).get_title() for index in range(pages.get_n_items())],
-                                 ["Setup", "Fingerprint results", "Speed results"])
+                                 ["Setup", "Fingerprint results", "Speed comparison results"])
         win._fetching = win._replacement_pending = win._queue_active = False
 
     def test_collapsed_and_expanded_connection_summary_share_safe_accessibility(self):
@@ -5202,11 +5430,11 @@ class RemainingCritiqueRegressionTests(UITestCase):
         self.assertNotIn("Required for fingerprint detection", win._connection_summary.get_text())
 
     def test_speed_runs_complete_partial_zero_failed_cancelled_and_frozen(self):
-        cases = (((), 0, 0, 5, "0/5 ok · 5 not run"),
-                 (("ok", "error"), 1, 1, 3, "1/5 ok · 1 failed · 3 not run"),
-                 (("error",) * 5, 0, 5, 0, "0/5 ok · 5 failed"),
-                 (("ok",) * 5, 5, 0, 0, "5/5 ok"),
-                 (("ok", "cancelled"), 1, 0, 3, "1/5 ok · 3 not run"))
+        cases = (((), 0, 0, 5, "0 of 5 worked · 5 not run"),
+                 (("ok", "error"), 1, 1, 3, "1 of 5 worked · 1 failed · 3 not run"),
+                 (("error",) * 5, 0, 5, 0, "All 5 failed"),
+                 (("ok",) * 5, 5, 0, 0, "All 5 worked"),
+                 (("ok", "cancelled"), 1, 0, 3, "1 of 5 worked · 1 stopped · 3 not run"))
         for statuses, successful, failed, unrun, expected in cases:
             with self.subTest(statuses=statuses):
                 win = self.ready_window()
@@ -5216,29 +5444,48 @@ class RemainingCritiqueRegressionTests(UITestCase):
                 snapshot = win._snapshots["latency"]
                 win._records = [RunRecord("model-a", index, stream_result(status, error="provider failure" if status == "error" else None))
                                 for index, status in enumerate(statuses, 1)]
+                stopped = max(0, len(statuses) - successful - failed)
                 with self.accessible_calls() as calls:
                     win._rebuild_results()
                 row = win._result_rows["model-a"]
                 self.assertEqual(row.get_child().get_child_at(1, 0).get_text(), expected)
                 accessible = self.accessible_value(calls, row, Gtk.AccessibleProperty.LABEL)
-                for value in (f"Successful runs: {successful} of 5 planned", f"Attempted: {len(statuses)}",
-                              f"Failed: {failed}", f"Not run: {unrun}", "Time to first text:", " ms", " s", "Tokens/s:"):
+                for value in (f"Run results: {expected}",
+                              f"Successful runs: {successful} of 5 planned",
+                              f"Attempted: {len(statuses)}", f"Failed: {failed}",
+                              f"Stopped: {stopped}", f"Not run: {unrun}",
+                              "Starts answering:", "Total time:", "Answer speed:",
+                              "(lower is faster)", "(higher is faster)"):
                     self.assertIn(value, accessible)
                 win._render_detail("model-a")
                 interpretation = win._speed_interpretation.get_text()
                 if not statuses:
-                    self.assertEqual(interpretation, "No runs have finished yet. 5 planned runs remain.")
+                    self.assertEqual(interpretation, "No runs have finished yet. 5 runs planned.")
                 elif not successful:
-                    self.assertIn("None of 5 attempted runs succeeded out of 5 planned runs", interpretation)
+                    self.assertIn("All 5 runs failed.", interpretation)
                     self.assertIn("Next: the request failed before a response arrived.", interpretation)
                 else:
-                    self.assertIn(f"{successful} successful of {len(statuses)} attempted and 5 planned runs", interpretation)
+                    expected_lead = ("All 5 runs succeeded." if successful == 5
+                                     else f"{successful} of 5 runs succeeded.")
+                    self.assertTrue(interpretation.startswith(expected_lead), interpretation)
+                    self.assertIn("Typical time to start answering: 100.0 ms.", interpretation)
+                    self.assertIn("Typical total time: 0.500 s.", interpretation)
+                    self.assertIn("Typical answer speed: 6.0 tokens/s.", interpretation)
                 detail = win._detail_label.get_text()
+                technical = win._speed_technical_label.get_text()
                 report = win._result_report("latency")
                 for index, status in enumerate(statuses, 1):
                     human = {"ok": "Succeeded", "error": "Failed", "cancelled": "Cancelled"}[status]
-                    self.assertIn(f"Run {index}: {human}", detail)
                     self.assertIn(f"Run {index}: {human}", report)
+                    self.assertIn(f"Run {index}: {human}", technical)
+                if "ok" in statuses:
+                    self.assertIn("worked — started answering after 100.0 ms; finished in 0.500 s.", detail)
+                if "error" in statuses and statuses.count("error") == 1:
+                    self.assertIn("Run 2: failed — the request failed before a reply finished. Took 0.500 s.", detail)
+                elif "error" in statuses:
+                    self.assertIn("Runs 1–5 failed — the request failed before a reply finished. Each took 0.500 s.", detail)
+                if "cancelled" in statuses:
+                    self.assertIn("Run 2: stopped before finishing. Took 0.500 s.", detail)
                 self.assertIn(f"Successful runs: {successful}/5 planned", report)
                 win._runs_spin.set_value(9)
                 win._speed_runs = 9
@@ -5258,12 +5505,16 @@ class RemainingCritiqueRegressionTests(UITestCase):
         win._rebuild_results()
         for mode, buttons in win._result_actions.items():
             run, change, back, copy = buttons
+            copy_label = "Copy speed report" if mode == "latency" else "Copy results"
             self.assertEqual([button.get_label() for button in buttons],
-                             ["Replace results and run", "Change models", "Back to Setup", "Copy results"])
-            self.assertFalse(run.has_css_class("destructive-action"))
+                             ["Replace results and run", "Change models", "Back to Setup", copy_label])
+            self.assertEqual(run.has_css_class("destructive-action"), mode == "latency")
             self.assertFalse(back.has_css_class("suggested-action"))
             self.assertFalse(change.has_css_class("suggested-action"))
             self.assertFalse(copy.has_css_class("suggested-action"))
+            self.assertIn("extra service details", win._session_notes[mode].get_text())
+            self.assertIn("extra service details", copy.get_tooltip_text())
+            self.assertNotIn("metadata", copy.get_tooltip_text())
             row = run.get_parent()
             self.assertTrue(all(button.get_parent() is row for button in buttons))
             self.assertIs(row.get_first_child(), copy)
@@ -5279,6 +5530,10 @@ class RemainingCritiqueRegressionTests(UITestCase):
             self.assertLess(children.index(stack), children.index(win._provenance[mode][0]))
             self.assertLess(children.index(win._provenance[mode][0]), children.index(row))
             self.assertIs(win._session_notes[mode].get_next_sibling(), row)
+            if mode == "latency":
+                separator = win._context_separators[mode]
+                self.assertTrue(separator.get_visible())
+                self.assertIs(separator.get_next_sibling(), win._provenance[mode][0])
         win._stack.set_visible_child_name("results")
         win.set_default_size(820, 600)
         win.present()
@@ -5661,7 +5916,7 @@ class SetupOverhaulRegressionTests(UITestCase):
             pages = win._stack.get_pages()
             return [pages.get_item(index).get_title() for index in range(pages.get_n_items())]
 
-        expected = ["Setup", "Fingerprint results", "Speed results"]
+        expected = ["Setup", "Fingerprint results", "Speed comparison results"]
         self.assertEqual(titles(), expected)
         for mode in ("latency", "fingerprints"):
             for active, content in ((False, False), (True, False), (False, True)):

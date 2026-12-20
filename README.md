@@ -109,18 +109,32 @@ Each endpoint profile chooses Chat Completions (the default) or Responses.
 Responses requests use `/responses`; Responses always reports token usage, so
 the usage option is disabled for those profiles.
 
-The speed results table has five summary columns: Model, Runs, Time to first
-text (ms), Total duration (s), and Tokens/s. Runs shows successful/planned runs
-as `1/5 ok · 1 failed · 3 not run` when evidence is incomplete.
-Planned runs come from the original test's `Runs per model`, not later Setup
-edits. Attempted runs were started; successful runs completed successfully;
-failed attempts and unrun work remain separate. Select a model for successful,
-planned, attempted, failed, and unrun counts, first-byte latency, completion token
-count, decode throughput, all stream-gap statistics, content, reasoning, errors,
-and finish reasons. Individual run outcomes read `Succeeded`, `Failed`, or
-`Cancelled`. Summary measurements are medians of successful runs; unavailable
-measurements are not zero. The timing explanation describes how these
-measurements are taken.
+The speed results surface leads with a plain-language summary and a five-column
+comparison table: Model, Run results, Starts answering, Total time, and Answer
+speed. The summary names the fastest finisher (lowest median total time among
+models with successful runs, with ties resolved by selected-model order) and
+appends a short failed-model clause. Run results uses plain outcomes such as
+`Worked`, `All 5 worked`, `All 5 failed`, and
+`1 of 5 worked · 1 failed · 3 not run` when evidence is incomplete. The leader's
+Total time cell is subtly bolded; missing values show `—` with an explanatory
+tooltip and are never zero. Caption text explains that lower times and higher
+answer speed are faster, measurements include network delays, and `—` means
+unavailable. Planned runs come from the original test's `Runs per model`, not
+later Setup edits. Attempted runs were started; successful, failed, stopped,
+and unrun work remain separate. Summary measurements are the median of
+successful runs.
+
+Selecting a model shows plain details below the table: a plain interpretation
+with typical start, total time, and answer speed (or their unavailability),
+plain per-run outcomes that group repeated failures by reason, and latency
+recovery guidance naming `Replace results and run`. The collapsed
+`Advanced details` disclosure keeps raw measurements (first byte, time to first
+text, total, tokens/s, stream-gap statistics, token counts, finish reasons,
+decode throughput), per-run status and HTTP codes, errors, and generated
+response and reasoning text. The collapsed `What the timings mean` disclosure
+explains each table column in plain language. The overview, table note, and
+collapsed disclosures are visible by default; detailed measurements and
+generated text stay behind `Advanced details`.
 
 ## Fingerprint detection
 
@@ -198,11 +212,17 @@ remains manual; library updates are explicit and separate from detection.
 
 While either test runs, a per-model queue shows waiting and running states
 alongside textual progress (`2 of 5 models` or `3 of 10 runs`). When the queue
-stops, its disclosure collapses to a summary with `Finished`, `Finished with
-errors`, `Stopped`, and `Not run` counts; opening `Queue history` keeps each
-model's terminal detail, including models not run after an interruption.
-Completed results and evidence remain available. These are execution outcomes,
-independent of evidence status and probability.
+stops, its disclosure collapses to a summary; fingerprint detection keeps
+`Finished`, `Finished with errors`, `Stopped`, and `Not run` counts, while Speed
+comparison uses compact plain counts such as
+`1 finished · 1 with errors · 1 stopped (1 with errors) · 1 not run`. Opening
+`Queue history` keeps each model's terminal detail, including models not run
+after an interruption. Speed comparison's terminal states use plain wording
+such as `The run succeeded.`, `All 2 runs failed.`,
+`1 of 2 runs succeeded; 1 failed.`, `Stopped after 1 of 3 runs.`, and
+`Error before a result was recorded.` Completed results and evidence remain
+available. These are execution outcomes, independent of evidence status and
+probability.
 
 The model row shows the latest scored round's top candidate, an `Evidence` column,
 and separate `Ranked rounds` and `Probability within library` columns. A complete
@@ -243,10 +263,13 @@ produced a calibrated ranking; it is not general accuracy or identity certainty.
 ## Results and next actions
 
 Each workflow keeps its own results and immutable original test settings for
-the current session. Its result page leads with the selected finding and evidence,
-then gives an `Original test:` summary of the originating profile and safe endpoint,
-plus a collapsed `Original test settings` disclosure with the original selected
-models and measurement or detection settings, including the full speed prompt.
+the current session. Its result page leads with the selected finding or speed
+summary and table, then gives an `Original test:` summary; Speed comparison
+shows the originating profile name (or endpoint when unnamed) and appends
+` · Responses` only when the Responses protocol was used, while fingerprint
+detection keeps its profile, safe endpoint, and protocol summary. A collapsed
+`Original test settings` disclosure holds the original selected models and
+measurement or detection settings, including the full speed prompt.
 Later Setup or profile edits do not relabel old results.
 These settings contain no API key; endpoint user information, query, and
 fragment are omitted. Results and their original settings disappear when the
@@ -263,10 +286,13 @@ warns that replaced results cannot be recovered. Cancel, Escape, or closing the
 review keeps results and original settings; acceptance clears only that workflow
 after the new test passes validation. Other workflows remain intact.
 
-Completed result pages group `Copy results`, its inline feedback, `Change models`,
-`Back to Setup`, and `Replace results and run` in one action row below the evidence
-and original-test context. Back to Setup and replacement have no special primary
-or destructive styling in this row; replacement still requires its review.
+Completed result pages group `Copy speed report` (Speed comparison) or
+`Copy results` (fingerprint detection), its inline feedback, `Change models`,
+`Back to Setup`, and `Replace results and run` in one action row below the
+evidence and original-test context. Back to Setup and Change models have no
+special primary or destructive styling. `Replace results and run` is
+destructive-styled for Speed comparison and has no special styling for
+fingerprint detection; replacement still requires its review.
 `Back to Setup` (Alt+Left) returns without starting a test.
 `Replace results and run` (Ctrl+R) uses current Setup, not the recorded original
 settings, through the same validation and replacement review.
@@ -274,27 +300,33 @@ settings, through the same validation and replacement review.
 if none are available. Repeat actions and Setup edits are unavailable while a test,
 replacement decision, or close review is active.
 
-Both result pages put the selected finding before the model table, with further
-detail and expandable technical evidence in the lower reading scroller. Provenance,
-the session-only notice, and actions follow the result panes. The two-pane layout
-preserves the table's measured header and first two rows (or the available rows
-when fewer exist), and the panes share horizontal scrolling. Disclosures stay open
-when explicitly expanded. Speed's selected-model detail leads with the model name
-and shows each run's first-text latency, total duration, and tokens/s without
-opening technical details; its measurement caveat appears only with results.
-When no run succeeds, Speed uses reported HTTP status to give one recovery action:
-check key/access for 401 or 403, wait for rate limiting (429), retry later for a
-server error, check Base URL and Protocol for 404, or review Protocol and test
-settings for 400. Without a recognized status, it points to the address,
-connection, and errors; applicable Responses protocol-switch guidance remains.
-Tabs keep the names `Setup`, `Fingerprint detection`, and `Speed comparison`;
+Both result pages put the selected finding or speed summary before the model
+table, with further detail and expandable evidence in the lower reading scroller.
+Provenance, the session-only notice, and actions follow the result panes; Speed
+comparison places separators before its queue history and provenance when
+results exist. The two-pane layout preserves the table's measured header and first
+two rows (or the available rows when fewer exist), the shared horizontal
+scrolling, and the lower pane's measured minimum height. Disclosures stay open
+when explicitly expanded. Speed's selected-model detail leads with the model
+name, gives a plain interpretation and per-run outcomes (grouping repeated
+failures by reason), and keeps raw measurements, per-run status/HTTP, errors,
+and generated response and reasoning text inside the collapsed `Advanced details`
+disclosure; `What the timings mean` explains the columns in plain language, and
+the measurement caveat appears only with results. When no run succeeds, Speed
+uses reported HTTP status to give one plain recovery action naming `Replace
+results and run`: check key/access for 401 or 403, wait for rate limiting (429),
+retry later for a server error, check Base URL and Protocol for 404, or review
+Protocol and test settings for 400. Without a recognized status, it points to
+the connection address and network and the errors in `Advanced details`;
+applicable Responses protocol-switch guidance names the same action. Tabs keep
+the names `Setup`, `Fingerprint results`, and `Speed comparison results`;
 progress and queue history show execution state instead of changing tab names.
 
-`Copy results` (Ctrl+Shift+C) copies a workflow's frozen session report to the
-clipboard once its evidence is no longer running. Reports cover the original
-model scope and non-sensitive settings, available measurements or fingerprint
-evidence, and their limitations. Full prompts, generated answers/reasoning, raw
-endpoint metadata, and API keys are excluded.
+`Copy speed report` / `Copy results` (Ctrl+Shift+C) copies a workflow's frozen
+session report to the clipboard once its evidence is no longer running. Reports
+cover the original model scope and non-sensitive settings, available
+measurements or fingerprint evidence, and their limitations. Full prompts,
+generated answers/reasoning, extra service details, and API keys are excluded.
 Setup edits do not change a report's original settings. Copying shows a brief inline
 confirmation or failure message. Clipboard failure leaves the results intact;
 copying never writes a file or restores results on restart.

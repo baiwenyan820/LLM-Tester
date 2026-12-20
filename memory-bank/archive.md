@@ -4,6 +4,7 @@ Rotated history from `activeContext.md`. NOT read at session start — open only
 investigating a specific past decision.
 
 ## 2026-12-19
+- Added background release checks, installed-library details, verified explicit package updates with rollback, busy guards, accepted-close waiting, and focused updater/UI regressions. Preserved credentials, profiles, session-only results, and detector settings.
 - Kept 401/403 failures local to each model/run while preserving Stop/cancellation and all speed repetitions.
 
 ## 2026-12-18
