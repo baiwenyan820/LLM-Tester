@@ -58,7 +58,7 @@ COLUMNS: tuple[tuple[str, int, str], ...] = (
     ("Run results", 20, "How many runs worked out of the number planned."),
     ("Starts answering", 18, "Typical wait until the model begins its reply, in seconds. Lower is faster."),
     ("Total time", 14, "Typical time until the reply finishes, in seconds. Lower is faster."),
-    ("Answer speed", 14, "Typical pieces of text counted by the service per second. Higher is faster; — means unavailable."),
+    ("Answer speed", 17, "Typical pieces of text counted by the service per second. Higher is faster; — means unavailable."),
 )
 FINGERPRINT_COLUMN_WIDTHS = (16, 11, 20, 22, 12)
 
@@ -85,6 +85,9 @@ def _format_seconds(total_ms: float | None) -> str:
 def _format_tps(value: float | None) -> str:
     return DASH if value is None else f"{value:.1f}"
 
+def _plain_tps(value: float | None) -> str:
+    return DASH if value is None else f"about {value:.0f} pieces/s"
+
 
 def _format_tokens(value: float | None) -> str:
     return DASH if value is None else f"{value:.0f}"
@@ -106,7 +109,7 @@ def _count_text(count: int, noun: str) -> str:
 
 
 def _human_run_status(status: str) -> str:
-    return {"ok": "Succeeded", "error": "Failed", "cancelled": "Cancelled"}.get(status, "Failed")
+    return {"ok": "Worked", "error": "Failed", "cancelled": "Cancelled"}.get(status, "Failed")
 
 def _plain_speed_failure(result: StreamResult) -> str:
     status = result.http_status
@@ -151,12 +154,12 @@ def _speed_run_breakdown(summary: ModelSummary, planned: int, failed: int, not_r
     if planned == 0:
         return "No runs planned"
     if summary.ok == planned and failed == 0 and stopped == 0:
-        return "the run succeeded" if planned == 1 else f"all {planned} runs succeeded"
+        return "the run worked" if planned == 1 else f"all {planned} runs worked"
     if summary.ok == 0 and failed == planned and stopped == 0:
         return "the run failed" if planned == 1 else f"all {planned} runs failed"
     if summary.attempted == 0 and not_run > 0:
         return "not run"
-    parts = [f"{summary.ok} of {planned} runs succeeded"]
+    parts = [f"{summary.ok} of {planned} runs worked"]
     if failed:
         parts.append(f"{failed} failed")
     if stopped:
@@ -986,35 +989,48 @@ class MainWindow(Gtk.ApplicationWindow):
         self._speed_advanced.set_child(self._speed_technical_label)
         self._speed_advanced.connect("notify::expanded", lambda *_: self._fit_result_panes("latency"))
         reading.append(self._speed_advanced)
-        self._speed_help = Gtk.Expander(label="What the timings mean")
-        self._speed_help.set_child(self._caption(
+        self._speed_help = Gtk.MenuButton(label="What the timings mean")
+        self._speed_help.set_always_show_arrow(True)
+        help_label = self._caption(
             "• Starts answering: how long until the model begins its reply. Lower is faster.\n"
             "• Total time: how long until the reply finishes. Lower is faster.\n"
-            "• Answer speed: how many tokens (pieces of text counted by the service) arrived per second. "
+            "• Answer speed: how many pieces of text (called tokens by the service) arrived per second. "
             "Higher is faster; — means unavailable.\n"
             "• \"Typical\" means the middle result (median) of successful runs.\n"
             "• Measured on this computer; includes network delays. Speed does not measure answer quality."
-        ))
-        self._speed_help.connect(
-            "notify::expanded", lambda *_: GLib.idle_add(self._fit_result_panes, "latency")
         )
+        help_popover = Gtk.Popover()
+        help_popover.set_child(help_label)
+        self._speed_help.set_popover(help_popover)
         self._speed_reading_scroll = Gtk.ScrolledWindow()
         self._speed_reading_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self._speed_reading_scroll.set_vexpand(True)
-        self._speed_reading_scroll.set_min_content_height(64)
-        self._speed_reading_scroll.set_has_frame(True)
+        self._speed_reading_scroll.set_min_content_height(0)
+        self._speed_reading_scroll.set_vexpand(False)
+        self._speed_reading_scroll.set_has_frame(False)
         self._speed_reading_scroll.set_overlay_scrolling(False)
+        self._speed_reading_scroll.set_propagate_natural_height(True)
+        self._speed_reading_scroll.set_max_content_height(240)
         self._speed_reading_scroll.set_child(reading)
 
         detail_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        detail_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
         detail_box.append(self._speed_finding_heading)
         detail_box.append(self._speed_interpretation)
         detail_box.append(self._speed_reading_scroll)
+        self._speed_detail_expander = Gtk.Expander(label="Model details")
+        detail_label_widget = self._speed_detail_expander.get_label_widget()
+        detail_label_widget.set_wrap(True)
+        detail_label_widget.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self._speed_detail_expander.set_expanded(False)
+        self._speed_detail_expander.set_visible(False)
+        self._speed_detail_expander.set_margin_top(8)
+        self._speed_detail_expander.connect(
+            "notify::expanded", lambda *_: GLib.idle_add(self._fit_result_panes, "latency")
+        )
+        self._speed_detail_expander.set_child(detail_box)
         content.append(self._speed_overview)
         content.append(self._speed_table_note)
         content.append(self._speed_help)
-        self._result_panes("latency", content, header_grid, results_scroll, detail_box)
+        self._result_panes("latency", content, header_grid, results_scroll, self._speed_detail_expander)
         self._speed_queue_separator = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
         self._speed_queue_separator.set_visible(False)
         content.append(self._speed_queue_separator)
@@ -1274,7 +1290,7 @@ class MainWindow(Gtk.ApplicationWindow):
         detections = {result.model: result for result in self._detection_results} if mode == "fingerprints" else {}
         records_by_model = ({model: [record for record in self._records if record.model == model]
                              for model in self._waiting_states[mode]} if mode == "latency" else {})
-        counts = {"Finished": 0, "Finished with errors": 0, "Stopped": 0, "Not run": 0}
+        counts = {"Finished": 0, "Finished with errors": 0, "Finished with failures": 0, "Failed": 0, "Stopped": 0, "Not run": 0}
         stopped_errors = 0
         for model, current in self._waiting_states[mode].items():
             started = current.startswith("Running")
@@ -1311,28 +1327,33 @@ class MainWindow(Gtk.ApplicationWindow):
                     stopped_runs = sum(record.result.status == "cancelled" for record in records)
                     completed = latest.run_index == self._speed_runs and latest.result.status != "cancelled"
                     if completed and ok == self._speed_runs and failed == 0 and stopped_runs == 0:
-                        state = ("The run succeeded." if self._speed_runs == 1
-                                 else f"All {self._speed_runs} runs succeeded.")
+                        state = ("The run worked." if self._speed_runs == 1
+                                 else f"All {self._speed_runs} runs worked.")
                         key = "Finished"
                     elif completed and ok == 0 and failed == self._speed_runs:
                         state = ("The run failed." if self._speed_runs == 1
                                  else f"All {self._speed_runs} runs failed.")
-                        key = "Finished with errors"
+                        key = "Failed"
                         errored = True
                     elif completed and ok > 0:
-                        parts = [f"{ok} of {self._speed_runs} runs succeeded"]
+                        parts = [f"{ok} of {self._speed_runs} runs worked"]
                         if failed:
                             parts.append(f"{failed} failed")
                         if stopped_runs:
                             parts.append(f"{stopped_runs} stopped")
                         state = "; ".join(parts) + "."
-                        key = "Finished with errors" if failed else "Finished"
+                        key = "Finished with failures" if failed else "Finished"
                         errored = failed > 0
                     else:
-                        text = f"Stopped after {latest.run_index} of {self._speed_runs} runs"
+                        parts = [f"{ok} of {self._speed_runs} runs worked"]
                         if failed:
-                            text += f"; {failed} failed"
-                        state = text + "."
+                            parts.append(f"{failed} failed")
+                        if stopped_runs:
+                            parts.append(f"{stopped_runs} stopped")
+                        not_run = max(0, self._speed_runs - latest.run_index)
+                        if not_run:
+                            parts.append(f"{not_run} not run")
+                        state = "Stopped: " + "; ".join(parts) + "."
                         key = "Stopped"
                         errored = failed > 0
             self._update_waiting_model(mode, model, state)
@@ -1340,24 +1361,28 @@ class MainWindow(Gtk.ApplicationWindow):
             if key == "Stopped" and errored:
                 stopped_errors += 1
         parts = []
-        for key in ("Finished", "Finished with errors", "Stopped", "Not run"):
+        keys = (("Finished", "Finished with failures", "Failed", "Stopped", "Not run")
+                if mode == "latency" else
+                ("Finished", "Finished with errors", "Stopped", "Not run"))
+        for key in keys:
             if not counts[key]:
                 continue
             if mode == "latency":
                 count = counts[key]
                 if key == "Finished":
                     part = f"{count} finished"
-                elif key == "Finished with errors":
-                    part = (f"{count} finished with an error" if count == 1
-                            else f"{count} finished with errors")
+                elif key == "Finished with failures":
+                    part = f"{count} finished with failed runs"
+                elif key == "Failed":
+                    part = f"{count} failed"
                 elif key == "Stopped":
                     if not stopped_errors:
                         part = f"{count} stopped"
                     elif stopped_errors == count:
-                        part = (f"{count} stopped after an error" if count == 1
-                                else f"{count} stopped after errors")
+                        part = ("1 stopped after a failed run" if count == 1
+                                else f"{count} stopped after failed runs")
                     else:
-                        part = f"{count} stopped ({stopped_errors} with errors)"
+                        part = f"{count} stopped ({stopped_errors} with failed runs)"
                 else:
                     part = f"{count} not run"
             else:
@@ -1811,6 +1836,17 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._active_theme_name() in ("Breeze", "Breeze-Dark"):
             parts.append(f".{self._window_css_class} scrollbar.vertical slider {{ min-width: 8px; }}")
             parts.append(f".{self._window_css_class} scrollbar.horizontal slider {{ min-height: 8px; }}")
+        error = self._theme_color("error_color")
+        if error is not None:
+            foreground = _selection_foreground(error, (1.0, 1.0, 1.0), ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))) or (1.0, 1.0, 1.0)
+            bg = tuple(round(value * 255) for value in error)
+            fg = tuple(round(value * 255) for value in foreground)
+            parts.append(
+                f".{self._window_css_class} button.destructive-action {{ "
+                f"background-image: none; "
+                f"background-color: rgb({bg[0]}, {bg[1]}, {bg[2]}); "
+                f"color: rgb({fg[0]}, {fg[1]}, {fg[2]}); }}"
+            )
         self._selection_provider.load_from_string("\n".join(parts))
 
     def _cleanup_selection_contrast(self, *_: Any) -> None:
@@ -1866,17 +1902,42 @@ class MainWindow(Gtk.ApplicationWindow):
         header_height = paned.header_widget.measure(Gtk.Orientation.VERTICAL, width)[1]
         row_heights = [row.measure(Gtk.Orientation.VERTICAL, width)[1] for row in measured_rows]
         lower = paned.get_end_child()
-        lower_minimum = max(64, lower.measure(Gtk.Orientation.VERTICAL, width)[0]) if lower is not None else 64
+        if mode == "latency":
+            lower_minimum = max(1, lower.measure(Gtk.Orientation.VERTICAL, width)[0]) if lower is not None else 1
+        else:
+            lower_minimum = max(64, lower.measure(Gtk.Orientation.VERTICAL, width)[0]) if lower is not None else 64
         table_minimum = sum(row_heights[:2]) + (8 if row_heights else 0)
         minimum = header_height + table_minimum
         for scroller, height in ((paned.header_scroll, header_height), (paned.results_scroll, table_minimum)):
             if scroller.get_min_content_height() != height:
                 scroller.set_min_content_height(height)
-        position = header_height + sum(row_heights) + (8 if row_heights else 0)
-        if paned.get_height() > 0:
-            position = max(minimum, min(position, paned.get_height() - lower_minimum))
+        desired = header_height + sum(row_heights) + (8 if row_heights else 0)
+        if mode == "latency":
+            expander = getattr(self, "_speed_detail_expander", None)
+            expanded = expander is not None and expander.get_expanded()
+            if paned.get_height() > 0:
+                available = paned.get_height() - lower_minimum
+                fitted_desired = header_height
+                for count in range(1, len(row_heights) + 1):
+                    candidate = header_height + sum(row_heights[:count]) + 8
+                    if candidate > available:
+                        break
+                    fitted_desired = candidate
+                if not expanded:
+                    position = max(minimum, available)
+                elif available >= minimum:
+                    position = max(minimum, min(fitted_desired, available))
+                else:
+                    position = minimum
+            else:
+                position = max(minimum, desired)
+        else:
+            position = desired
+            if paned.get_height() > 0:
+                position = max(minimum, min(position, paned.get_height() - lower_minimum))
         if paned.get_position() != position:
             paned.set_position(position)
+        paned.queue_allocate()
 
     def _setup_workflow(self, mode: str) -> None:
         if self._bank_update_active or self._bank_close_pending or self._queue_active or self._replacement_pending:
@@ -3077,7 +3138,6 @@ class MainWindow(Gtk.ApplicationWindow):
         dialog.add_css_class(self._window_css_class)
         dialog.set_transient_for(self)
         dialog.set_modal(True)
-        dialog.set_default_size(680, 600)
         dialog.trigger = trigger
         dialog.return_page = ({"latency": "results", "fingerprints": "fingerprints"}[mode]
                               if trigger is self._result_actions[mode][0] else "setup")
@@ -3117,9 +3177,9 @@ class MainWindow(Gtk.ApplicationWindow):
                               or any("\n" in str(value) or len(str(value)) > 100 for value in (before, after)))
                 changes.append((name, "Changed" if long_value else _format_setting_value(before),
                                 "Changed — see complete current and original settings below." if long_value else _format_setting_value(after)))
-            review = "" if changes else "Settings are identical to the original test."
-        fields.append(self._section_label("Changes from the original test"))
+            review = "" if changes else "Setup matches the original test."
         if changes:
+            fields.append(self._section_label("Changes from the original test"))
             dialog.current_preview = Gtk.Grid(column_spacing=16, row_spacing=12)
             dialog.current_preview.set_margin_top(4)
             dialog.current_preview.set_margin_bottom(4)
@@ -3169,6 +3229,8 @@ class MainWindow(Gtk.ApplicationWindow):
         footer.append(dialog.replace_button)
         outer.append(footer)
         dialog.set_child(outer)
+        natural = outer.measure(Gtk.Orientation.VERTICAL, 680)[0]
+        dialog.set_default_size(680, min(600, max(320, natural)))
         dialog.set_default_widget(dialog.cancel_button)
         dialog.cancel_button.connect("clicked", lambda *_: self._finish_replacement(dialog, False))
         dialog.replace_button.connect("clicked", lambda *_: self._finish_replacement(dialog, True))
@@ -3345,13 +3407,13 @@ class MainWindow(Gtk.ApplicationWindow):
     def _speed_overview_text(self, summaries: Sequence[ModelSummary]) -> str:
         starter = self._fastest_starter(summaries)
         finisher = self._fastest_finisher(summaries)
-        parts = []
+        lines = []
         if starter is not None:
-            parts.append(f"Fastest to start: {starter.model} ({_plain_seconds(starter.ttft_ms, 2)}).")
+            lines.append(f"Fastest to start: {starter.model} ({_plain_seconds(starter.ttft_ms, 2)}).")
         if finisher is not None:
-            parts.append(f"Fastest to finish: {finisher.model} ({_plain_seconds(finisher.total_ms, 1)}).")
-        if not parts:
-            parts.append("No model finished successfully.")
+            lines.append(f"Fastest to finish: {finisher.model} ({_plain_seconds(finisher.total_ms, 1)}).")
+        if not lines:
+            lines.append("No model finished successfully.")
         if any(summary.attempted > 0 for summary in summaries):
             attention = []
             for summary in summaries:
@@ -3362,10 +3424,12 @@ class MainWindow(Gtk.ApplicationWindow):
                     continue
                 attention.append(f"{summary.model} — {_speed_run_breakdown(summary, planned, failed, not_run)}")
             if attention:
-                parts.append("Needs attention: " + "; ".join(attention) + ".")
-        return " ".join(parts)
+                lines.append("Needs attention: " + "; ".join(attention) + ".")
+        return "\n".join(lines)
 
-    def _make_result_row(self, summary: ModelSummary, *, is_fastest: bool = False) -> Gtk.ListBoxRow:
+    def _make_result_row(
+        self, summary: ModelSummary, *, is_fastest: bool = False, is_starter: bool = False
+    ) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow()
         row.model_name = summary.model
         row.summary = summary
@@ -3379,7 +3443,7 @@ class MainWindow(Gtk.ApplicationWindow):
         stopped = max(0, summary.attempted - summary.ok - failed)
         starts = _plain_seconds(summary.ttft_ms, 2)
         total = _plain_seconds(summary.total_ms, 1)
-        speed = DASH if summary.tps is None else f"{_format_tps(summary.tps)} tokens/s"
+        speed = _plain_tps(summary.tps)
         time_unavailable = "Not available because no runs succeeded."
         values = (summary.model, runs, starts, total, speed)
         for column, value in enumerate(values):
@@ -3400,9 +3464,21 @@ class MainWindow(Gtk.ApplicationWindow):
                 label.set_tooltip_text(summary.model)
             elif column in (2, 3) and (summary.ttft_ms if column == 2 else summary.total_ms) is None:
                 label.set_tooltip_text(time_unavailable)
-            elif column == 4 and summary.tps is None:
-                label.set_tooltip_text(time_unavailable if summary.ok == 0
-                                       else "Not available because the service did not report token counts.")
+            elif column == 4:
+                if summary.tps is not None:
+                    label.set_tooltip_text(
+                        f"{_format_tps(summary.tps)} tokens/s — typical pieces of text counted by the "
+                        "service per second. Higher is faster."
+                    )
+                elif summary.ok == 0:
+                    label.set_tooltip_text(time_unavailable)
+                else:
+                    label.set_tooltip_text(
+                        "Not available because the service did not report how much text it counted."
+                    )
+            if column == 2 and is_starter:
+                label.add_css_class("heading")
+                label.set_tooltip_text("Fastest starter: lowest typical time to start answering among models with successful runs.")
             if column == 3 and is_fastest:
                 label.add_css_class("heading")
                 label.set_tooltip_text("Fastest finisher: lowest typical total time among models with successful runs.")
@@ -3415,6 +3491,7 @@ class MainWindow(Gtk.ApplicationWindow):
             f"Answer speed: {speed} (higher is faster); "
             f"Successful runs: {summary.ok} of {effective_planned} planned; "
             f"Attempted: {summary.attempted}; Failed: {failed}; Stopped: {stopped}; Not run: {not_run}"
+            + ("; Fastest starter" if is_starter else "")
             + ("; Fastest finisher" if is_fastest else "")
         )
         row.update_property([Gtk.AccessibleProperty.LABEL], [accessible])
@@ -3430,8 +3507,11 @@ class MainWindow(Gtk.ApplicationWindow):
         self._result_rows = {}
         summaries = summarize(self._records, self._selected_models)
         fastest = self._fastest_finisher(summaries)
+        fastest_starter = self._fastest_starter(summaries)
         for summary in summaries:
-            row = self._make_result_row(summary, is_fastest=summary is fastest)
+            row = self._make_result_row(
+                summary, is_fastest=summary is fastest, is_starter=summary is fastest_starter
+            )
             self._result_rows[summary.model] = row
             self._results_list.append(row)
         self._speed_overview.set_text(
@@ -3447,8 +3527,12 @@ class MainWindow(Gtk.ApplicationWindow):
             self._speed_technical_label.set_text("")
             self._speed_finding_heading.set_text("")
             self._speed_interpretation.set_text("")
+            self._speed_detail_expander.get_label_widget().set_text("Model details")
+            self._speed_detail_expander.set_expanded(False)
+            self._speed_detail_expander.set_visible(False)
             self._fit_result_panes("latency")
             return
+        self._speed_detail_expander.set_visible(True)
         target = self._result_rows.get(previous) if previous is not None else None
         if target is None:
             target = next(iter(self._result_rows.values()))
@@ -3461,6 +3545,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if row is None:
             self._speed_finding_heading.set_text("")
             self._speed_interpretation.set_text("")
+            self._speed_detail_expander.get_label_widget().set_text("Model details")
             return
         self._selected_model = row.model_name
         self._render_detail(row.model_name)
@@ -3476,10 +3561,10 @@ class MainWindow(Gtk.ApplicationWindow):
             return ("Next: the service reported a server error. Retry later; if it keeps failing, "
                     "check the connection, then choose Replace results and run.")
         if 404 in statuses:
-            return ("Next: the service did not find the request path (404). Check the Base URL and "
+            return ("Next: the service did not find the request path. Check the Base URL and "
                     "Protocol in Setup, then choose Replace results and run.")
         if 400 in statuses:
-            return ("Next: the service rejected the request (400). Review Protocol and the test "
+            return ("Next: the service rejected the request. Review Protocol and the test "
                     "settings in Setup, then choose Replace results and run.")
         return ("Next: the request failed before a response arrived. Check the connection address and "
                 "network, review the errors in Advanced details, then choose Replace results and run.")
@@ -3490,6 +3575,9 @@ class MainWindow(Gtk.ApplicationWindow):
         records = [item for item in self._records if item.model == model]
         technical: list[str] = []
         self._speed_finding_heading.set_text(model if summary is not None else "")
+        self._speed_detail_expander.get_label_widget().set_text(
+            f"Details for {model}" if summary is not None else "Model details"
+        )
         interpretation = ""
         if summary is not None:
             planned, failed, not_run = self._speed_run_counts(summary)
@@ -3503,7 +3591,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 lead = _sentence_text(_speed_run_breakdown(summary, planned, failed, not_run))
                 start_text = "unavailable" if summary.ttft_ms is None else _plain_seconds(summary.ttft_ms, 2)
                 total_text = "unavailable" if summary.total_ms is None else _plain_seconds(summary.total_ms, 1)
-                speed_text = "unavailable" if summary.tps is None else f"{_format_tps(summary.tps)} tokens/s"
+                speed_text = "unavailable" if summary.tps is None else _plain_tps(summary.tps)
                 interpretation = (
                     f"{lead} Typical start: {start_text}; total time: {total_text}; "
                     f"answer speed: {speed_text}. Speed does not measure answer quality."
@@ -3737,7 +3825,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 message = "Stopped. Completed runs and partial responses are kept below."
             else:
                 ok_count = sum(record.result.status == "ok" for record in self._records)
-                message = (f"Finished: {ok_count} of {_count_text(len(self._records), 'run')} succeeded. "
+                message = (f"Finished: {ok_count} of {_count_text(len(self._records), 'run')} worked. "
                            "Select a model to review its results.")
             self._run_status.set_text(message)
             self._progress.set_visible(False)
@@ -4016,7 +4104,6 @@ class MainWindow(Gtk.ApplicationWindow):
         dialog.set_transient_for(self)
         dialog.set_modal(True)
         dialog.set_destroy_with_parent(True)
-        dialog.set_default_size(520, 320)
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         for side in ("top", "bottom", "start", "end"):
             getattr(outer, f"set_margin_{side}")(12)
@@ -4044,6 +4131,8 @@ class MainWindow(Gtk.ApplicationWindow):
         footer.append(dialog.discard_button)
         outer.append(footer)
         dialog.set_child(outer)
+        natural = outer.measure(Gtk.Orientation.VERTICAL, 520)[0]
+        dialog.set_default_size(520, min(420, max(240, natural)))
         dialog.set_default_widget(dialog.keep_button)
         dialog.keep_button.connect("clicked", lambda *_: self._finish_close_review(dialog, False))
         dialog.discard_button.connect("clicked", lambda *_: self._finish_close_review(dialog, True))
