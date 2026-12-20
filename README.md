@@ -211,47 +211,58 @@ for endpoints that accept requests without a key. Initial detector installation
 remains manual; library updates are explicit and separate from detection.
 
 While either test runs, a per-model queue shows waiting and running states
-alongside textual progress (`2 of 5 models` or `3 of 10 runs`). When the queue
-stops, its disclosure collapses to a summary; fingerprint detection keeps
-`Finished`, `Finished with errors`, `Stopped`, and `Not run` counts, while Speed
-comparison uses compact plain counts such as
-`1 finished · 1 with errors · 1 stopped (1 with errors) · 1 not run`. Opening
-`Queue history` keeps each model's terminal detail, including models not run
-after an interruption. Speed comparison's terminal states use plain wording
-such as `The run succeeded.`, `All 2 runs failed.`,
-`1 of 2 runs succeeded; 1 failed.`, `Stopped after 1 of 3 runs.`, and
-`Error before a result was recorded.` Completed results and evidence remain
-available. These are execution outcomes, independent of evidence status and
-probability.
+alongside textual progress (`2 of 5 models` or `3 of 10 runs`). Fingerprint
+detection places its `Model queue` / `Queue history` disclosure directly below
+the status line, next to a taller progress bar with its count beside it (for
+example, `1 of 2 models finished`). Running status reads plainly, such as
+`Testing beta-model — round 1 of 2 · 14s`, and terminal status distinguishes
+stopped, failed, and finished work. When the queue stops, its disclosure
+collapses to a summary using compact plain counts such as
+`Queue history — 1 finished · 1 finished with errors · 1 stopped (1 with errors) · 1 not run`.
+Opening `Queue history` keeps each model's terminal detail, including models not
+run after an interruption; fingerprint rows use plain outcomes such as
+`Finished · 2/2 rounds ranked.`, `Stopped · 1/2 rounds ranked.`, and
+`Finished with errors · 1/2 rounds ranked · the service is limiting requests.`,
+while missing results read `Not run`, `Stopped · no result returned.`, or
+`Finished with errors · no result returned.`. Speed comparison uses the same
+compact count style and plain outcomes such as `The run succeeded.`,
+`All 2 runs failed.`, `1 of 2 runs succeeded; 1 failed.`,
+`Stopped after 1 of 3 runs.`, and `Error before a result was recorded.`
+Completed results and evidence remain available. These are execution outcomes,
+independent of evidence status and probability.
 
-The model row shows the latest scored round's top candidate, an `Evidence` column,
-and separate `Ranked rounds` and `Probability within library` columns. A complete
-ranking is labelled `Round 1 complete`, even when fewer requested rounds scored.
+The fingerprint table columns are `Model`, `Rounds`, `Latest match`, `Result`,
+and `Match in library`. `Rounds` shows how many rounds produced a ranking out
+of the requested rounds. `Latest match` shows the first candidate in the latest
+ranked round; each round is ranked separately and the table shows the latest
+round with a ranking, not a combined result. `Result` uses plain outcome labels:
+`Complete`, `Partial`, `Uncalibrated`, `Not usable yet`, and `No ranking`.
 Complete describes that scored round, not completion of every requested round.
-Other evidence statuses are Partial ranking, Uncalibrated ranking,
-No identified reply, and No ranking; they are not
-probabilities. Failed and Stopped describe execution outcomes, so retained
-scored evidence can remain available after a later failure or stop.
+For `Not usable yet`, the match cell shows `—` rather than leaking a candidate.
+`Match in library` shows the calibrated closed-set percentage only when
+available; otherwise it shows `—`. Failed and Stopped are execution outcomes, so
+retained scored evidence can remain available after a later failure or stop.
 
-The selected finding leads with the model and top library candidate, or explains
-that there is no usable identity evidence or candidate ranking. `Probability within
-the fingerprint library` is available only for calibrated complete rankings.
-The reading separates `Found:` (the latest ranked round and its evidence status),
-`Limits:` (library-relative evidence, not verified endpoint identity), and `Next:`
-(one next action) in three separate visible blocks. Fewer scored rounds than
-requested remain explicit. Stopped or failed work keeps completed evidence;
-reported HTTP errors give status-specific recovery, while unknown causes point
-to the errors for diagnosis. With no ranking, check the endpoint, Protocol, and
-usable replies before retrying. More rounds offer another attempt at usable
-evidence, not identity confirmation or a combined, stronger result. Partial rankings
-point to sample errors, uncalibrated rankings remain leads without probability,
-and replies unlike normal model output point back to the endpoint and Protocol.
-`How to interpret fingerprint rankings` keeps the calibration explanation available.
-Sample and round failures remain visible. The collapsed `Technical details`
-disclosure contains raw detector terminology, scores, and every round's returned
-candidate ranking. Failures, including HTTP 401 and 403, are recorded for the
-current model and the next selected model continues. Speed comparison also keeps
-every scheduled repetition after a failed request. A finished queue means all
+The selected-model card leads with a plain answer and one caveat. A calibrated
+complete ranking reads, for example, `Likely Alpha-First — 75% within the
+installed library` with the caveat that this is within the installed library
+only and does not verify the endpoint's identity. Partial or uncalibrated
+rankings read `Possible match: ...` without a percentage, explaining whether
+replies were invalid or the round was uncalibrated. No usable match reads
+`No usable model match`; failures and stops read `No result — ...` or
+`Detection was stopped before a model could be identified`. A `What went wrong`
+block appears only when there are failures and lists plain causes without raw
+HTTP codes or error prose; a stop with no failure leaves it hidden. The collapsed `How this result is calculated`
+disclosure contains three short help bullets, the state-specific reason no
+percentage is shown when applicable, and the detailed `Found`, cross-round
+consistency, `Limits`, and `Next` lines. Only calibrated complete rankings show
+a percentage; other states are not probabilities. Fewer scored rounds than
+requested remain explicit. Stopped or failed work keeps completed evidence.
+Raw detector terminology, scores, HTTP statuses, errors, and every round's
+returned candidate ranking stay in the collapsed `Technical details`
+disclosure. Failures, including HTTP 401 and 403, are recorded for the current
+model and the next selected model continues. Speed comparison also keeps every
+scheduled repetition after a failed request. A finished queue means all
 attempts finished, not that all succeeded. If a key is invalid for every model,
 each scheduled request will fail; use Stop to end the queue early.
 
@@ -264,13 +275,12 @@ produced a calibrated ranking; it is not general accuracy or identity certainty.
 
 Each workflow keeps its own results and immutable original test settings for
 the current session. Its result page leads with the selected finding or speed
-summary and table, then gives an `Original test:` summary; Speed comparison
-shows the originating profile name (or endpoint when unnamed) and appends
-` · Responses` only when the Responses protocol was used, while fingerprint
-detection keeps its profile, safe endpoint, and protocol summary. A collapsed
-`Original test settings` disclosure holds the original selected models and
-measurement or detection settings, including the full speed prompt.
-Later Setup or profile edits do not relabel old results.
+summary and table, then gives a shared `Original test:` summary: the profile name
+(or endpoint when unnamed), appending ` · Responses` only when the Responses
+protocol was used. A collapsed `Original test settings` disclosure holds the
+original selected models and measurement or detection settings, including the
+full speed prompt; fingerprint settings keep the connection, endpoint, and
+protocol there. Later Setup or profile edits do not relabel old results.
 These settings contain no API key; endpoint user information, query, and
 fragment are omitted. Results and their original settings disappear when the
 app closes and are not restored. Profiles and the editable last configuration
@@ -287,12 +297,11 @@ review keeps results and original settings; acceptance clears only that workflow
 after the new test passes validation. Other workflows remain intact.
 
 Completed result pages group `Copy speed report` (Speed comparison) or
-`Copy results` (fingerprint detection), its inline feedback, `Change models`,
-`Back to Setup`, and `Replace results and run` in one action row below the
-evidence and original-test context. Back to Setup and Change models have no
-special primary or destructive styling. `Replace results and run` is
-destructive-styled for Speed comparison and has no special styling for
-fingerprint detection; replacement still requires its review.
+`Copy fingerprint report` (fingerprint detection), its inline feedback,
+`Change models`, `Back to Setup`, and `Replace results and run` in one action
+row below the evidence and original-test context. Back to Setup and Change
+models have no special primary or destructive styling. `Replace results and run`
+is destructive-styled in both workflows; replacement still requires its review.
 `Back to Setup` (Alt+Left) returns without starting a test.
 `Replace results and run` (Ctrl+R) uses current Setup, not the recorded original
 settings, through the same validation and replacement review.
@@ -300,33 +309,36 @@ settings, through the same validation and replacement review.
 if none are available. Repeat actions and Setup edits are unavailable while a test,
 replacement decision, or close review is active.
 
-Both result pages put the selected finding or speed summary before the model
-table, with further detail and expandable evidence in the lower reading scroller.
-Provenance, the session-only notice, and actions follow the result panes; Speed
-comparison places separators before its queue history and provenance when
-results exist. The two-pane layout preserves the table's measured header and first
-two rows (or the available rows when fewer exist), the shared horizontal
-scrolling, and the lower pane's measured minimum height. Disclosures stay open
-when explicitly expanded. Speed's selected-model detail leads with the model
-name, gives a plain interpretation and per-run outcomes (grouping repeated
-failures by reason), and keeps raw measurements, per-run status/HTTP, errors,
-and generated response and reasoning text inside the collapsed `Advanced details`
-disclosure; `What the timings mean` explains the columns in plain language, and
-the measurement caveat appears only with results. When no run succeeds, Speed
-uses reported HTTP status to give one plain recovery action naming `Replace
-results and run`: check key/access for 401 or 403, wait for rate limiting (429),
-retry later for a server error, check Base URL and Protocol for 404, or review
+Fingerprint results use a content-sized, page-scrolling layout rather than a
+fixed split pane: the answer card, comparison table, collapsed `Technical
+details`, provenance, session-only notice, and actions follow one another in
+the page scroller. Expanding help or technical details grows the page and
+scrolls instead of squeezing the table, and the table keeps whole rows reachable
+at supported window sizes. Speed comparison retains its two-pane layout with
+measured header and first rows, shared horizontal scrolling, and a lower reading
+scroller. Speed's selected-model detail leads with the model name, gives a
+plain interpretation and per-run outcomes (grouping repeated failures by
+reason), and keeps raw measurements, per-run status/HTTP, errors, and generated
+response and reasoning text inside the collapsed `Advanced details` disclosure;
+`What the timings mean` explains the columns in plain language, and the
+measurement caveat appears only with results. When no run succeeds, Speed uses
+reported HTTP status to give one plain recovery action naming `Replace results
+and run`: check key/access for 401 or 403, wait for rate limiting (429), retry
+later for a server error, check Base URL and Protocol for 404, or review
 Protocol and test settings for 400. Without a recognized status, it points to
 the connection address and network and the errors in `Advanced details`;
 applicable Responses protocol-switch guidance names the same action. Tabs keep
 the names `Setup`, `Fingerprint results`, and `Speed comparison results`;
 progress and queue history show execution state instead of changing tab names.
 
-`Copy speed report` / `Copy results` (Ctrl+Shift+C) copies a workflow's frozen
-session report to the clipboard once its evidence is no longer running. Reports
-cover the original model scope and non-sensitive settings, available
-measurements or fingerprint evidence, and their limitations. Full prompts,
-generated answers/reasoning, extra service details, and API keys are excluded.
+`Copy speed report` / `Copy fingerprint report` (Ctrl+Shift+C) copies a
+workflow's frozen session report to the clipboard once its evidence is no
+longer running. Reports cover the original model scope and non-sensitive
+settings, available measurements or fingerprint evidence, and their limitations.
+Full prompts, generated answers/reasoning, extra service details, and API keys
+are excluded. Fingerprint report fields retain canonical evidence vocabulary
+such as `Rounds scored: 1/2`, `Evidence: Complete ranking`, and
+`Probability within library`, independent of the plain UI labels.
 Setup edits do not change a report's original settings. Copying shows a brief inline
 confirmation or failure message. Clipboard failure leaves the results intact;
 copying never writes a file or restores results on restart.
@@ -336,8 +348,8 @@ before closing. Closing with results or a running test opens a review, rather th
 immediately discarding evidence. `Keep open` is the default; Escape or closing the
 review also keeps the app open. `Close and discard` accepts the loss and stops any
 running test. When idle, the review offers `Copy fingerprint report` and/or
-`Copy speed report` for workflows with results, using the same privacy exclusions
-and showing copy feedback. Copying is unavailable while a test runs: keep the
-window open, stop the test, then copy. With neither results nor active work, closing
-needs no review. If saving profiles or settings fails, the window stays open and
-the evidence remains available.
+`Copy speed report` as normal secondary buttons in a horizontal row for workflows
+with results, using the same privacy exclusions and showing copy feedback. Copying
+is unavailable while a test runs: keep the window open, stop the test, then copy.
+With neither results nor active work, closing needs no review. If saving profiles
+or settings fails, the window stays open and the evidence remains available.

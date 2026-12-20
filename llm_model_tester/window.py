@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import queue
+import re
 import threading
 import time
 import urllib.parse
@@ -20,6 +21,7 @@ from gi.repository import Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from .api import CHAT_COMPLETIONS, RESPONSES, DiscoveredModel, StreamResult, fetch_models, measure_stream
 from .fingerprint import (
+    STALL_ERROR_PREFIX,
     DetectionConfig,
     DetectionProgress,
     FingerprintSession,
@@ -27,6 +29,7 @@ from .fingerprint import (
     InstalledBank,
     ModelDetection,
     UpdateProgress,
+    _status_prefix,
     detector_problem,
 )
 from .profiles import (
@@ -60,7 +63,7 @@ COLUMNS: tuple[tuple[str, int, str], ...] = (
     ("Total time", 14, "Typical time until the reply finishes, in seconds. Lower is faster."),
     ("Answer speed", 17, "Typical pieces of text counted by the service per second. Higher is faster; — means unavailable."),
 )
-FINGERPRINT_COLUMN_WIDTHS = (16, 11, 20, 22, 12)
+FINGERPRINT_COLUMN_WIDTHS = (18, 10, 20, 15, 16)
 
 PROTOCOL_OPTIONS: tuple[tuple[str, str], ...] = (
     (CHAT_COMPLETIONS, "Chat Completions"),
@@ -110,6 +113,42 @@ def _count_text(count: int, noun: str) -> str:
 
 def _human_run_status(status: str) -> str:
     return {"ok": "Worked", "error": "Failed", "cancelled": "Cancelled"}.get(status, "Failed")
+
+def _plain_detection_cause(
+    statuses: frozenset[int], *, cancelled: bool, stalled: bool, has_error: bool
+) -> tuple[str, ...]:
+    causes: list[str] = []
+    if statuses & {401, 403}:
+        causes.append("the service rejected the API key or its permissions")
+    if 429 in statuses:
+        causes.append("the service is limiting requests")
+    if any(status >= 500 for status in statuses):
+        causes.append("the service reported a server error")
+    if 404 in statuses:
+        causes.append("the service did not find the request path")
+    if 400 in statuses:
+        causes.append("the service rejected the request")
+    if stalled:
+        causes.append("the endpoint stopped responding before the reply finished")
+    if cancelled:
+        causes.append("detection was stopped; completed replies are kept")
+    if has_error or (statuses and not causes):
+        causes.append("some detection work failed without a reported cause")
+    return tuple(dict.fromkeys(causes))
+
+
+def _plain_detection_status(result: ModelDetection) -> tuple[str, ...]:
+    unknown_error = any(
+        _status_prefix(text) is None and not text.startswith(STALL_ERROR_PREFIX)
+        for text in result.error_texts
+    )
+    return _plain_detection_cause(
+        result.http_statuses,
+        cancelled=result.cancelled,
+        stalled=result.stalled,
+        has_error=unknown_error,
+    )
+
 
 def _plain_speed_failure(result: StreamResult) -> str:
     status = result.http_status
@@ -288,6 +327,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._detection_results: list[ModelDetection] = []
         self._selected_detection_model: str | None = None
         self._detection_rows: dict[str, Gtk.ListBoxRow] = {}
+        self._fp_auto_selecting = False
         self._fingerprint_session: FingerprintSession | None = None
         self._model_rows: list[Gtk.ListBoxRow] = []
         self._model_checkboxes: list[Gtk.CheckButton] = []
@@ -1069,24 +1109,66 @@ class MainWindow(Gtk.ApplicationWindow):
         page.set_margin_start(12)
         page.set_margin_end(12)
         self._fp_progress = Gtk.ProgressBar()
+        self._fp_progress.add_css_class("fingerprint-progress")
         self._fp_progress.set_show_text(False)
+        self._fp_progress.set_hexpand(True)
         self._fp_progress.set_visible(False)
         self._fp_progress.update_property([Gtk.AccessibleProperty.LABEL], ["Fingerprint detection progress"])
         self._fp_progress_count = self._caption("")
+        self._fp_progress_count.set_valign(Gtk.Align.CENTER)
         self._fp_progress_count.set_visible(False)
         self._fp_progress_bindings = [
             self._fp_progress.bind_property("text", self._fp_progress_count, "label", GObject.BindingFlags.SYNC_CREATE),
             self._fp_progress.bind_property("visible", self._fp_progress_count, "visible", GObject.BindingFlags.SYNC_CREATE),
         ]
+        self._fp_progress_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._fp_progress_row.append(self._fp_progress)
+        self._fp_progress_row.append(self._fp_progress_count)
         self._fp_status = self._caption("")
         self._fp_status.set_focusable(True)
-        page.append(self._fp_progress_count)
-        page.append(self._fp_progress)
+        self._fp_queue_slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        page.append(self._fp_progress_row)
         page.append(self._fp_status)
+        page.append(self._fp_queue_slot)
+        self._fp_content_stack, self._fp_setup_button, self._fp_waiting = self._result_empty_state(
+            page, "fingerprints", "No fingerprint results yet",
+            "Find out which model an endpoint likely uses by comparing its replies with the installed library.",
+            "Set up fingerprint detection"
+        )
+        self._fp_queue_slot.append(self._queue_disclosures["fingerprints"])
+
         self._fp_finding_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self._fp_finding_heading = self._section_label("")
-        self._fp_finding_heading.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self._fp_finding_probability = self._caption("")
+        self._fp_finding_box.add_css_class("card")
+        for side in ("top", "bottom", "start", "end"):
+            getattr(self._fp_finding_box, f"set_margin_{side}")(8)
+        self._fp_answer = self._section_label("")
+        self._fp_answer.set_wrap(True)
+        self._fp_answer.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self._fp_answer.set_selectable(True)
+        self._fp_caveat = self._caption("")
+        self._fp_caveat.set_selectable(True)
+        self._fp_problem_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self._fp_problem_box.set_visible(False)
+        self._fp_problem_heading = self._section_label("What went wrong")
+        self._fp_failures = self._caption("")
+        self._fp_failures.set_selectable(True)
+        self._fp_failures.set_focusable(True)
+        self._fp_failures.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self._fp_failures.set_visible(False)
+        self._fp_problem_box.append(self._fp_problem_heading)
+        self._fp_problem_box.append(self._fp_failures)
+
+        self._fp_details_expander = Gtk.Expander(label="How this result is calculated")
+        self._fp_details_expander.set_expanded(False)
+        details_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self._fp_help_label = self._caption(
+            "• This compares replies with the installed library only; it does not verify the endpoint's identity.\n"
+            "• 75% means the library ranks the top match as about 75% likely among its models — not a guarantee or general accuracy.\n"
+            "• A percentage needs three valid replies in one calibrated round."
+        )
+        self._fp_probability_reason = self._caption("")
+        self._fp_probability_reason.set_selectable(True)
+        self._fp_probability_reason.set_visible(False)
         self._fp_found = self._caption("")
         self._fp_consistency = self._caption("")
         self._fp_consistency.set_tooltip_text(
@@ -1095,58 +1177,65 @@ class MainWindow(Gtk.ApplicationWindow):
         )
         self._fp_limits = self._caption("")
         self._fp_next = self._caption("")
-        for widget in (self._fp_finding_heading, self._fp_finding_probability,
+        for widget in (self._fp_help_label, self._fp_probability_reason,
                        self._fp_found, self._fp_consistency, self._fp_limits, self._fp_next):
             widget.set_wrap(True)
             widget.set_selectable(True)
-            self._fp_finding_box.append(widget)
+            details_box.append(widget)
         for widget in (self._fp_found, self._fp_consistency, self._fp_limits, self._fp_next):
             widget.set_focusable(True)
-        self._fp_calibration_expander = Gtk.Expander(label="How to interpret fingerprint rankings")
-        self._fp_calibration_expander.set_child(self._caption(
-            "Rankings compare replies with the installed fingerprint library of known model fingerprints; "
-            "they do not verify the endpoint's identity. A probability needs three valid samples and "
-            "a calibrated ranking. Calibration converts a candidate's score into a probability among "
-            "the models in that library, not among all possible models. "
-            "A round is ranked when it produces a candidate list; the table's Ranked rounds count "
-            "those rounds, while requested rounds are how many were asked for."))
+        self._fp_details_expander.set_child(details_box)
+
+        self._fp_finding_box.append(self._fp_answer)
+        self._fp_finding_box.append(self._fp_caveat)
+        self._fp_finding_box.append(self._fp_problem_box)
+        self._fp_finding_box.append(self._fp_details_expander)
         self._fp_finding_box.set_visible(False)
-        self._fp_content_stack, self._fp_setup_button, self._fp_waiting = self._result_empty_state(
-            page, "fingerprints", "No fingerprint results yet",
-            "Compare number sequences with the installed fingerprint library to investigate which model "
-            "an endpoint might serve.",
-            "Set up fingerprint detection"
-        )
+
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         content.append(self._fp_finding_box)
-        self._result_contents["fingerprints"] = content
-        self._fp_content_stack.add_named(content, "content")
         header = Gtk.Grid(column_spacing=8)
         header.set_margin_start(6)
         header.set_margin_end(6)
-        for column, title in enumerate((
-            "Model", "Ranked rounds", "Latest candidate", "Evidence", "Probability\nwithin library"
+        fp_tooltips = (
+            "Endpoint model being tested.",
+            "Rounds that produced a ranking / requested rounds. A ranking can be complete, partial, or uncalibrated.",
+            "First candidate in the latest ranked round. Each round is ranked separately; the table shows the latest round with a ranking, not a combined result.",
+            "Whether the latest ranked round is complete, partial, uncalibrated, or not usable.",
+            "Match probability within the installed fingerprint library; unavailable without three valid samples and a calibrated ranking. Calibration converts a candidate's score into a probability among the models in that library, not among all possible models.",
+        )
+        for column, (title, tooltip) in enumerate(zip(
+            ("Model", "Rounds", "Latest match", "Result", "Match in library"), fp_tooltips
         )):
             label = Gtk.Label(label=title, xalign=0 if column == 0 else 1)
             label.set_width_chars(FINGERPRINT_COLUMN_WIDTHS[column])
             label.set_hexpand(column == 0)
-            tooltips = ("Endpoint model being tested.",
-                        "Rounds that produced a ranking / requested rounds. A ranking can be complete, partial, or uncalibrated.",
-                        "First candidate in the latest ranked round. Each round is ranked separately; the table shows the latest round with a ranking, not a combined result.",
-                        "Whether the latest ranked round is complete, partial, uncalibrated, or not usable.",
-                        "Probability within the fingerprint library; unavailable without three valid samples and a calibrated ranking. Calibration converts a candidate's score into a probability among the models in that library, not among all possible models.")
-            label.set_tooltip_text(tooltips[column])
+            label.set_tooltip_text(tooltip)
             if column == 4:
-                label.update_property([Gtk.AccessibleProperty.LABEL], ["Probability within the fingerprint library"])
+                label.update_property([Gtk.AccessibleProperty.LABEL], ["Match in library"])
             header.attach(label, column, 0, 1, 1)
         self._fp_list = Gtk.ListBox()
         self._fp_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self._fp_list.connect("row-selected", self._on_detection_selected)
         self._fp_list.update_property([Gtk.AccessibleProperty.LABEL], ["Fingerprint detection results"])
-        results_scroll = Gtk.ScrolledWindow()
-        results_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        results_scroll.set_vexpand(True)
+        adjustment = Gtk.Adjustment()
+        header_scroll = Gtk.ScrolledWindow(hadjustment=adjustment)
+        header_scroll.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
+        header_scroll.set_has_frame(False)
+        header_scroll.set_child(header)
+        results_scroll = Gtk.ScrolledWindow(hadjustment=adjustment)
+        results_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        results_scroll.set_vexpand(False)
+        results_scroll.set_propagate_natural_height(True)
+        results_scroll.set_overlay_scrolling(False)
         results_scroll.set_child(self._fp_list)
+        table = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        table.append(header_scroll)
+        table.append(results_scroll)
+        self._fp_header_scroll = header_scroll
+        self._fp_results_scroll = results_scroll
+        content.append(table)
+
         detail = Gtk.TextView()
         detail.set_editable(False)
         detail.set_cursor_visible(False)
@@ -1158,21 +1247,29 @@ class MainWindow(Gtk.ApplicationWindow):
         detail.set_right_margin(8)
         self._fp_detail_buffer = detail.get_buffer()
         detail.update_property([Gtk.AccessibleProperty.LABEL], ["Fingerprint detection details"])
-        detail_scroll = Gtk.ScrolledWindow(vexpand=True)
-        detail_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        detail_scroll.set_min_content_height(64)
-        detail_scroll.set_has_frame(False)
-        self._fp_failures = self._caption("")
-        self._fp_failures.set_focusable(True)
-        self._fp_failures.set_visible(False)
-        self._fp_finding_box.append(self._fp_failures)
-        self._fp_finding_box.append(self._fp_calibration_expander)
+        self._fp_detail_scroll = Gtk.ScrolledWindow()
+        self._fp_detail_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._fp_detail_scroll.set_propagate_natural_height(True)
+        self._fp_detail_scroll.set_max_content_height(240)
+        self._fp_detail_scroll.set_min_content_height(0)
+        self._fp_detail_scroll.set_has_frame(False)
+        self._fp_detail_scroll.set_overlay_scrolling(False)
+        self._fp_detail_scroll.set_vexpand(False)
+        self._fp_detail_scroll.set_child(detail)
         self._fp_technical = Gtk.Expander(label="Technical details")
-        self._fp_technical.set_child(detail)
-        self._fp_technical.connect("notify::expanded", lambda *_: self._fit_result_panes("fingerprints"))
-        detail_scroll.set_child(self._fp_technical)
-        self._result_panes("fingerprints", content, header, results_scroll, detail_scroll)
-        self._result_context(page, "fingerprints")
+        self._fp_technical.set_expanded(False)
+        self._fp_technical.set_child(self._fp_detail_scroll)
+        content.append(self._fp_technical)
+        self._result_context(content, "fingerprints")
+        self._result_contents["fingerprints"] = content
+        self._fp_page_scroll = Gtk.ScrolledWindow()
+        self._fp_page_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._fp_page_scroll.set_overlay_scrolling(False)
+        self._fp_page_scroll.set_has_frame(False)
+        self._fp_page_scroll.set_vexpand(True)
+        self._fp_page_scroll.set_hexpand(True)
+        self._fp_page_scroll.set_child(content)
+        self._fp_content_stack.add_named(self._fp_page_scroll, "content")
         self._fp_content_stack.set_visible_child_name("empty")
         self._stack.add_titled(page, "fingerprints", RESULT_TITLES["fingerprints"])
 
@@ -1197,7 +1294,7 @@ class MainWindow(Gtk.ApplicationWindow):
         waiting.set_valign(Gtk.Align.CENTER)
         message = ("Waiting for the first run to finish. Completed runs and partial responses are kept if you stop."
                    if mode == "latency" else
-                   "Waiting for the first model to finish. Each round sends three prompts; completed evidence is kept if you stop.")
+                   "Results appear as each model finishes. You can stop anytime and keep what has completed.")
         heading = self._section_label("Waiting for the first result")
         explanation = self._caption(message)
         waiting.append(heading)
@@ -1220,7 +1317,8 @@ class MainWindow(Gtk.ApplicationWindow):
         disclosure.set_child(scroll)
         disclosure.set_visible(False)
         disclosure.update_property([Gtk.AccessibleProperty.LABEL], ["Model queue"])
-        waiting.append(disclosure)
+        if mode == "latency":
+            waiting.append(disclosure)
         self._queue_disclosures[mode] = disclosure
         self._waiting_queues[mode] = queue
         self._waiting_rows[mode] = {}
@@ -1277,13 +1375,16 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _fingerprint_outcome(self, result: ModelDetection) -> tuple[str, bool]:
         round_errored = any(round_.error or round_.sample_errors for round_ in result.rounds)
-        progress = f"{result.scored_rounds}/{result.requested_rounds} rounds produced a ranking."
+        rounds = f"{result.scored_rounds}/{result.requested_rounds} rounds ranked"
         if result.cancelled:
-            return f"Stopped · {progress} Detection stopped; completed rounds are retained.", round_errored
+            return f"Stopped · {rounds}.", round_errored
         errored = bool(result.error or round_errored)
         if errored:
-            return f"Finished with errors · {progress} {result.error or 'Errors recorded; see results.'}", errored
-        return f"Finished · {progress}", False
+            causes = _plain_detection_status(result)
+            cause = _sentence_text(causes[0]) if causes else ""
+            suffix = f" · {cause}" if cause else ""
+            return f"Finished with errors · {rounds}{suffix}", errored
+        return f"Finished · {rounds}.", False
 
     def _finish_waiting_queue(self, mode: str, reason: str) -> None:
         latest_runs = {record.model: record for record in self._records} if mode == "latency" else {}
@@ -1298,9 +1399,12 @@ class MainWindow(Gtk.ApplicationWindow):
             if mode == "fingerprints":
                 result = detections.get(model)
                 if result is None:
-                    state = ("Finished with errors · No result returned; see status above."
-                             if started and reason == "error" else
-                             "Stopped · No result returned; see status above." if started else "Not run")
+                    if started and reason == "error":
+                        state = "Finished with errors · no result returned."
+                    elif started:
+                        state = "Stopped · no result returned."
+                    else:
+                        state = "Not run"
                 else:
                     state, errored = self._fingerprint_outcome(result)
                 key = ("Finished with errors" if state.startswith("Finished with errors") else
@@ -1386,9 +1490,16 @@ class MainWindow(Gtk.ApplicationWindow):
                 else:
                     part = f"{count} not run"
             else:
-                part = f"{key}: {counts[key]}"
-                if key == "Stopped" and stopped_errors:
-                    part += f" ({stopped_errors} with errors)"
+                if key == "Finished":
+                    part = f"{counts[key]} finished"
+                elif key == "Finished with errors":
+                    part = f"{counts[key]} finished with errors"
+                elif key == "Stopped":
+                    part = f"{counts[key]} stopped"
+                    if stopped_errors:
+                        part += f" ({stopped_errors} with errors)"
+                else:
+                    part = f"{counts[key]} not run"
             parts.append(part)
         summary = "Queue history — " + " · ".join(parts)
         disclosure = self._queue_disclosures[mode]
@@ -1402,7 +1513,12 @@ class MainWindow(Gtk.ApplicationWindow):
         disclosure = self._queue_disclosures[mode]
         target = self._result_contents[mode] if has_results else self._waiting_boxes[mode]
         has_queue = bool(self._waiting_rows[mode])
-        if mode == "latency" and has_results:
+        if mode == "fingerprints":
+            if disclosure.get_parent() is not self._fp_queue_slot:
+                if disclosure.get_parent() is not None:
+                    disclosure.get_parent().remove(disclosure)
+                self._fp_queue_slot.append(disclosure)
+        elif mode == "latency" and has_results:
             separator = self._speed_queue_separator
             if disclosure.get_parent() is not target or disclosure.get_prev_sibling() is not separator:
                 if disclosure.get_parent() is not None:
@@ -1416,6 +1532,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 target.append(disclosure)
             if mode == "latency":
                 self._speed_queue_separator.set_visible(False)
+        if mode == "fingerprints":
+            self._fp_queue_slot.set_visible(has_queue)
         disclosure.set_visible(has_queue)
         heading, explanation = self._waiting_copy[mode]
         heading.set_text("Waiting for the first result" if active else "No results finished")
@@ -1423,10 +1541,14 @@ class MainWindow(Gtk.ApplicationWindow):
             explanation.set_text(
                 "Waiting for the first run to finish. Completed runs and partial responses are kept if you stop."
                 if mode == "latency" else
-                "Waiting for the first model to finish. Each round sends three prompts; completed evidence is kept if you stop."
+                "Results appear as each model finishes. You can stop anytime and keep what has completed."
             )
         else:
-            explanation.set_text("Open Queue history to review each model, or return to Setup to try again.")
+            explanation.set_text(
+                "Open Queue history to review each model, or return to Setup to try again."
+                if mode == "latency" else
+                "Review each model in Queue history above, or return to Setup to try again."
+            )
         stack.set_visible_child_name("content" if has_results else "waiting" if active or has_queue else "empty")
         self._session_notes[mode].set_visible(has_results)
         context_separator = self._context_separators.get(mode)
@@ -1470,12 +1592,12 @@ class MainWindow(Gtk.ApplicationWindow):
         }
         for label, action in (("Replace results and run", "run"), ("Change models", "models"), ("Back to Setup", "setup")):
             button = Gtk.Button(label=label)
-            if mode == "latency" and action == "run":
+            if action == "run":
                 button.add_css_class("destructive-action")
             button.connect("clicked", lambda _, action=action: self._result_action(mode, action))
             button.set_tooltip_text(tooltips[action])
             buttons.append(button)
-        copy = Gtk.Button(label="Copy speed report" if mode == "latency" else "Copy results")
+        copy = Gtk.Button(label="Copy speed report" if mode == "latency" else "Copy fingerprint report")
         copy.set_tooltip_text("Copy original settings and evidence; excludes prompts, generated text, extra service details, and credentials."
                               f" ({self._shortcut_label('copy-results', 'Ctrl+Shift+C')})")
         copy.connect("clicked", lambda *_: self._copy_result_report(mode))
@@ -1506,13 +1628,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self._snapshots[mode] = snapshot
         protocol = next((str(value) for name, value in settings if name == "Protocol"), "")
         summary, disclosure, detail = self._provenance[mode]
-        if mode == "latency":
-            original = snapshot.profile_name or snapshot.endpoint
-            summary_text = f"Original test: {original}" + (" · Responses" if protocol == "Responses" else "")
-        else:
-            summary_text = "Original test: " + " · ".join(
-                part for part in (snapshot.profile_name, snapshot.endpoint, protocol) if part
-            )
+        original = snapshot.profile_name or snapshot.endpoint
+        summary_text = f"Original test: {original}" + (" · Responses" if protocol == "Responses" else "")
         summary.set_text(safe(summary_text))
         summary.set_tooltip_text(summary.get_text())
         detail.set_text(safe("\n".join((f"Connection: {snapshot.profile_name}", f"Endpoint: {snapshot.endpoint}",
@@ -1629,11 +1746,8 @@ class MainWindow(Gtk.ApplicationWindow):
         bad_error = any("HTTP 400" in error or "HTTP 404" in error for error in (errors or ()))
         if not bad_status and not bad_error:
             return ""
-        if mode == "latency":
-            return (" If this endpoint does not support Responses, change Protocol to Chat Completions "
-                    "in Setup, then choose Replace results and run.")
         return (" If this endpoint does not support Responses, change Protocol to Chat Completions "
-                "in Setup, then run current setup.")
+                "in Setup, then choose Replace results and run.")
 
     def _install_setup_actions(self) -> None:
         application = self.get_application()
@@ -1829,7 +1943,8 @@ class MainWindow(Gtk.ApplicationWindow):
                            if (color := self._theme_color(name)) is not None)
         chosen = _selection_foreground(background, foreground, candidates) if background is not None and foreground is not None else None
         parts = [COMPACT_TABS_CSS,
-                 f".{self._window_css_class} entry > text > placeholder {{ opacity: 0.55; font-style: italic; }}"]
+                 f".{self._window_css_class} entry > text > placeholder {{ opacity: 0.55; font-style: italic; }}",
+                 f".{self._window_css_class} progressbar.fingerprint-progress > trough {{ min-height: 10px; }}"]
         if chosen is not None:
             red, green, blue = (round(value * 255) for value in chosen)
             parts.append(f".{self._selection_class} row:selected label {{ color: rgb({red}, {green}, {blue}); }}")
@@ -1895,46 +2010,38 @@ class MainWindow(Gtk.ApplicationWindow):
         paned = self._result_panes_by_mode.get(mode)
         if paned is None:
             return
-        rows = {"latency": self._result_rows, "fingerprints": self._detection_rows}[mode]
+        rows = self._result_rows
         measured_rows = tuple(islice(rows.values(), 4))
         widgets = (paned.header_widget, *measured_rows)
         width = max(paned.get_width(), *(widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0] for widget in widgets))
         header_height = paned.header_widget.measure(Gtk.Orientation.VERTICAL, width)[1]
         row_heights = [row.measure(Gtk.Orientation.VERTICAL, width)[1] for row in measured_rows]
         lower = paned.get_end_child()
-        if mode == "latency":
-            lower_minimum = max(1, lower.measure(Gtk.Orientation.VERTICAL, width)[0]) if lower is not None else 1
-        else:
-            lower_minimum = max(64, lower.measure(Gtk.Orientation.VERTICAL, width)[0]) if lower is not None else 64
+        lower_minimum = max(1, lower.measure(Gtk.Orientation.VERTICAL, width)[0]) if lower is not None else 1
         table_minimum = sum(row_heights[:2]) + (8 if row_heights else 0)
         minimum = header_height + table_minimum
         for scroller, height in ((paned.header_scroll, header_height), (paned.results_scroll, table_minimum)):
             if scroller.get_min_content_height() != height:
                 scroller.set_min_content_height(height)
         desired = header_height + sum(row_heights) + (8 if row_heights else 0)
-        if mode == "latency":
-            expander = getattr(self, "_speed_detail_expander", None)
-            expanded = expander is not None and expander.get_expanded()
-            if paned.get_height() > 0:
-                available = paned.get_height() - lower_minimum
-                fitted_desired = header_height
-                for count in range(1, len(row_heights) + 1):
-                    candidate = header_height + sum(row_heights[:count]) + 8
-                    if candidate > available:
-                        break
-                    fitted_desired = candidate
-                if not expanded:
-                    position = max(minimum, available)
-                elif available >= minimum:
-                    position = max(minimum, min(fitted_desired, available))
-                else:
-                    position = minimum
+        expander = getattr(self, "_speed_detail_expander", None)
+        expanded = expander is not None and expander.get_expanded()
+        if paned.get_height() > 0:
+            available = paned.get_height() - lower_minimum
+            fitted_desired = header_height
+            for count in range(1, len(row_heights) + 1):
+                candidate = header_height + sum(row_heights[:count]) + 8
+                if candidate > available:
+                    break
+                fitted_desired = candidate
+            if not expanded:
+                position = max(minimum, available)
+            elif available >= minimum:
+                position = max(minimum, min(fitted_desired, available))
             else:
-                position = max(minimum, desired)
+                position = minimum
         else:
-            position = desired
-            if paned.get_height() > 0:
-                position = max(minimum, min(position, paned.get_height() - lower_minimum))
+            position = max(minimum, desired)
         if paned.get_position() != position:
             paned.set_position(position)
         paned.queue_allocate()
@@ -1954,8 +2061,87 @@ class MainWindow(Gtk.ApplicationWindow):
     def _evidence_label(self, result: ModelDetection) -> str:
         latest = result.latest_scored_round
         if result.evidence_status == "Complete ranking" and latest is not None:
-            return f"Round {latest.index} complete"
-        return result.evidence_status
+            return "Complete"
+        return {
+            "Partial ranking": "Partial",
+            "No identified reply": "Not usable yet",
+            "Uncalibrated ranking": "Uncalibrated",
+        }.get(result.evidence_status, "No ranking")
+
+    def _probability_unavailable_reason(self, result: ModelDetection) -> str:
+        latest = result.latest_scored_round
+        if latest is None:
+            return "No percentage because no round produced a usable ranking."
+        if result.calibrated_probability is not None:
+            return ""
+        if result.evidence_status == "Partial ranking":
+            return (
+                f"No percentage because only {latest.used_outputs} of {latest.sample_count} "
+                "replies in that round were valid."
+            )
+        if result.evidence_status == "Uncalibrated ranking":
+            return "No percentage because this round was not calibrated."
+        if result.evidence_status == "No identified reply":
+            return "No percentage because the replies did not look like normal model output."
+        return "No percentage because no calibrated ranking is available."
+
+    def _answer_and_caveat(self, result: ModelDetection) -> tuple[str, str]:
+        latest = result.latest_scored_round
+        probability = result.calibrated_probability
+        if latest is not None:
+            display_name = latest.candidates[0].display_name
+            if probability is not None:
+                return (
+                    f"Likely {display_name} — {probability:.0%} within the installed library",
+                    "Within the installed library only; this does not verify the endpoint's identity.",
+                )
+            if result.evidence_status == "Partial ranking":
+                return (
+                    f"Possible match: {display_name}",
+                    "No percentage: only some replies in this round were valid. This compares only "
+                    "the installed library and does not verify identity.",
+                )
+            if result.evidence_status == "Uncalibrated ranking":
+                return (
+                    f"Possible match: {display_name}",
+                    "No percentage: this round was not calibrated. This compares only the installed "
+                    "library and does not verify identity.",
+                )
+            if result.evidence_status == "No identified reply":
+                return (
+                    "No usable model match",
+                    "The replies did not look like normal model output. This does not verify the "
+                    "endpoint's identity.",
+                )
+        causes = _plain_detection_status(result)
+        if result.http_statuses or result.stalled or result.error_texts:
+            if causes:
+                return (
+                    f"No result — {causes[0].rstrip('.')}.",
+                    "Completed evidence is kept below; see What went wrong.",
+                )
+        if result.cancelled:
+            return (
+                "Detection was stopped before a model could be identified",
+                "Completed evidence is kept below.",
+            )
+        return (
+            "No model match could be scored from these replies",
+            "Check that the endpoint returns usable replies, then try again.",
+        )
+
+    def _clear_fingerprint_finding(self) -> None:
+        self._fp_finding_box.set_visible(False)
+        self._fp_answer.set_text("")
+        self._fp_caveat.set_text("")
+        self._fp_probability_reason.set_text("")
+        self._fp_probability_reason.set_visible(False)
+        for label in (self._fp_found, self._fp_consistency, self._fp_limits, self._fp_next):
+            label.set_text("")
+        self._fp_failures.set_text("")
+        self._fp_failures.set_visible(False)
+        self._fp_problem_box.set_visible(False)
+        self._fp_detail_buffer.set_text("")
 
     def _rebuild_fingerprints(self) -> None:
         previous = self._selected_detection_model
@@ -1972,10 +2158,14 @@ class MainWindow(Gtk.ApplicationWindow):
             grid.set_margin_start(6)
             grid.set_margin_end(6)
             latest = result.latest_scored_round
+            latest_candidate = (
+                DASH if result.evidence_status == "No identified reply"
+                else latest.candidates[0].display_name if latest else DASH
+            )
             values = (
                 result.model,
                 f"{result.scored_rounds} of {result.requested_rounds}",
-                latest.candidates[0].display_name if latest else DASH,
+                latest_candidate,
                 self._evidence_label(result),
                 f"{result.calibrated_probability:.0%}" if result.calibrated_probability is not None else DASH,
             )
@@ -1984,9 +2174,17 @@ class MainWindow(Gtk.ApplicationWindow):
                 if width:
                     label.set_width_chars(width)
                 if column == 1:
-                    label.set_tooltip_text(f"{result.scored_rounds} of {_count_text(result.requested_rounds, 'requested round')} produced a ranking.")
+                    label.set_tooltip_text(
+                        f"{result.scored_rounds} of {_count_text(result.requested_rounds, 'requested round')} produced a ranking."
+                    )
                 elif column == 4:
-                    label.set_tooltip_text("Probability within the fingerprint library." if result.calibrated_probability is not None else "Unavailable: requires three valid samples and a calibrated ranking with a valid probability.")
+                    label.set_tooltip_text(
+                        "Match probability within the installed fingerprint library."
+                        if result.calibrated_probability is not None else
+                        "Unavailable: requires three valid samples and a calibrated ranking with a valid probability."
+                    )
+                elif column == 2 and result.evidence_status == "No identified reply":
+                    label.set_tooltip_text("The replies did not look like normal model output.")
                 elif value == DASH:
                     label.set_tooltip_text("No round produced a candidate ranking.")
                 if column == 3:
@@ -1998,63 +2196,65 @@ class MainWindow(Gtk.ApplicationWindow):
                     label.set_max_width_chars(width or 16)
                     if column == 0:
                         label.set_width_chars(FINGERPRINT_COLUMN_WIDTHS[0])
-                    label.set_tooltip_text(value if value != DASH else "No round produced a candidate ranking.")
+                    if not (column == 2 and result.evidence_status == "No identified reply"):
+                        label.set_tooltip_text(value if value != DASH else "No round produced a candidate ranking.")
                 label.set_hexpand(column == 0)
                 grid.attach(label, column, 0, 1, 1)
             row.set_child(grid)
-            row.update_property([Gtk.AccessibleProperty.LABEL], [f"Model: {result.model}; Rounds: {result.scored_rounds} of {result.requested_rounds} produced a ranking; Latest candidate: {values[2]}; Evidence: {self._evidence_label(result)}; Probability within the fingerprint library: {values[4] if values[4] != DASH else 'unavailable'}"])
+            result_probability = f"{result.calibrated_probability:.0%}" if result.calibrated_probability is not None else "unavailable"
+            row.update_property([Gtk.AccessibleProperty.LABEL], [
+                f"Model: {result.model}; Rounds: {result.scored_rounds} of {result.requested_rounds} produced a ranking; "
+                f"Latest match: {values[2]}; Result: {values[3]}; Match in library: {result_probability}"
+            ])
             self._detection_rows[result.model] = row
             self._fp_list.append(row)
         active = self._queue_active and self._test_type_value() == "fingerprints"
         self._show_result_state("fingerprints", bool(self._detection_rows), active)
         if not self._detection_rows:
             self._selected_detection_model = None
-            self._fp_finding_box.set_visible(False)
-            self._fp_detail_buffer.set_text("")
-            for label in (self._fp_found, self._fp_consistency, self._fp_limits, self._fp_next):
-                label.set_text("")
-            self._fp_failures.set_text("")
-            self._fp_failures.set_visible(False)
-            self._fit_result_panes("fingerprints")
+            self._clear_fingerprint_finding()
             return
         target = self._detection_rows.get(previous) if previous else None
-        self._fp_list.select_row(target or next(iter(self._detection_rows.values())))
-        self._fit_result_panes("fingerprints")
+        self._fp_auto_selecting = True
+        try:
+            self._fp_list.select_row(target or next(iter(self._detection_rows.values())))
+        finally:
+            self._fp_auto_selecting = False
 
     def _on_detection_selected(
         self, _list_box: Gtk.ListBox, row: Gtk.ListBoxRow | None
     ) -> None:
         if row is None:
-            self._fp_finding_box.set_visible(False)
-            for label in (self._fp_found, self._fp_consistency, self._fp_limits, self._fp_next):
-                label.set_text("")
-            self._fp_failures.set_text("")
-            self._fp_failures.set_visible(False)
+            self._clear_fingerprint_finding()
             return
         self._selected_detection_model = row.model_name
         result = next(item for item in self._detection_results if item.model == row.model_name)
-        latest = result.latest_scored_round
-        finding = ("No usable identity evidence" if result.evidence_status == "No identified reply" else
-                   "No candidate ranking" if latest is None else f"Top library candidate: {latest.candidates[0].display_name}")
-        self._fp_finding_heading.set_text(f"{result.model} — {finding}")
-        probability = result.calibrated_probability
-        self._fp_finding_probability.set_text(
-            "Probability within the fingerprint library: " +
-            (f"{probability:.0%}" if probability is not None else
-             "unavailable. It needs three valid samples and a calibrated ranking.")
-        )
+        ans = self._answer_and_caveat(result)
+        answer, caveat = ans
+        self._fp_answer.set_text(answer)
+        self._fp_caveat.set_text(caveat)
         self._fp_finding_box.set_visible(True)
+        reason = self._probability_unavailable_reason(result)
+        self._fp_probability_reason.set_text(reason)
+        self._fp_probability_reason.set_visible(bool(reason))
         found, limits, next_step = self._detection_reading(result)
         self._fp_found.set_text(found)
         self._fp_consistency.set_text(self._cross_round_consistency(result))
         self._fp_limits.set_text(limits)
         self._fp_next.set_text(next_step)
-        lines = [f"Model: {result.model}", f"Fingerprint library: {result.bank_models if result.bank_models is not None else DASH} models."]
-        failures = []
+        causes = _plain_detection_status(result)
+        if result.cancelled and not (result.http_statuses or result.stalled or result.error_texts):
+            causes = ()
+        problems = "\n".join(_sentence_text(clause) for clause in causes)
+        self._fp_failures.set_text(problems)
+        self._fp_failures.set_visible(bool(problems))
+        self._fp_problem_box.set_visible(bool(problems))
+        lines: list[str] = [f"Model: {result.model}",
+                            f"Fingerprint library: {result.bank_models if result.bank_models is not None else DASH} models."]
         if result.error:
-            failures.append(f"Error: {result.error}")
+            lines.append(f"Error: {result.error}")
         if result.cancelled:
-            failures.append("Detection was stopped; completed rounds are retained.")
+            lines.append("Detection was stopped; completed rounds are retained.")
         for round_result in result.rounds:
             lines.extend((
                 "",
@@ -2070,14 +2270,14 @@ class MainWindow(Gtk.ApplicationWindow):
                     f"{rank}. {candidate.display_name} ({candidate.family_name}) — {value}"
                 )
             if round_result.error:
-                failures.append(f"Round {round_result.index}: {round_result.error}")
+                lines.append(f"Round {round_result.index}: {round_result.error}")
             for index, error in round_result.sample_errors:
-                failures.append(f"Round {round_result.index}, sample {index}: {error}")
+                lines.append(f"Round {round_result.index}, sample {index}: {error}")
         if not result.rounds:
             lines.append("No rounds were returned.")
         self._fp_detail_buffer.set_text("\n".join(lines))
-        self._fp_failures.set_text("\n".join(failures))
-        self._fp_failures.set_visible(bool(failures))
+        if not self._fp_auto_selecting and self._fp_finding_box.get_mapped():
+            self._announce_status(f"{answer}. {caveat}" if caveat else answer)
 
     def _detection_found(self, result: ModelDetection) -> str:
         latest = result.latest_scored_round
@@ -2105,50 +2305,51 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _detection_recovery(self, statuses: frozenset[int]) -> str:
         if statuses & {401, 403}:
-            return ("Next: the endpoint rejected the API key or its permissions (401 or 403). "
-                    "Check the key and access in Setup, then run current setup again.")
+            return ("Next: the service rejected the API key or its permissions. Check the key and access "
+                    "in Setup, then choose Replace results and run.")
         if 429 in statuses:
-            return "Next: the endpoint is rate limiting (429). Wait, then run current setup again."
+            return "Next: the service is limiting requests. Wait, then choose Replace results and run."
         if any(status >= 500 for status in statuses):
-            return ("Next: the endpoint reported a server error. Retry later; if it keeps failing, "
-                    "check the endpoint.")
+            return ("Next: the service reported a server error. Retry later; if it keeps failing, check the "
+                    "connection, then choose Replace results and run.")
         if 404 in statuses:
-            return ("Next: the endpoint did not find the request path (404). Check the Base URL and "
-                    "Protocol in Setup, then run current setup again.")
+            return ("Next: the service did not find the request path. Check the Base URL and Protocol in "
+                    "Setup, then choose Replace results and run.")
         if 400 in statuses:
-            return ("Next: the endpoint rejected the request (400). Review Protocol and the round "
-                    "settings, then try again.")
-        return ("Next: the endpoint returned an HTTP error. Review the errors below, then check the "
-                "endpoint and Protocol in Setup.")
+            return ("Next: the service rejected the request. Review Protocol and the round settings, then "
+                    "choose Replace results and run.")
+        return ("Next: the request failed. Review the errors in Technical details, then check the "
+                "endpoint and Protocol in Setup, then choose Replace results and run.")
 
     def _detection_next(self, result: ModelDetection) -> str:
         latest = result.latest_scored_round
         status = result.evidence_status
         if result.cancelled:
-            return ("Next: detection was stopped and completed rounds are kept; run current setup "
-                    "again to finish the remaining rounds.")
+            return ("Next: detection was stopped and completed rounds are kept; choose Replace results "
+                    "and run to finish the remaining rounds.")
         statuses = result.http_statuses
         if statuses:
             return self._detection_recovery(statuses) + self._responses_retry_hint(
                 "fingerprints", statuses=set(statuses)
             )
         if result.stalled:
-            return ("Next: the endpoint stalled before the reply finished. Check the endpoint "
-                    "or raise Stop if no data arrives (s) in Setup, then run current setup again.")
+            return ("Next: the endpoint stopped responding before the reply finished. Check the endpoint "
+                    "or raise Stop if no data arrives (s) in Setup, then choose Replace results and run.")
         if result.error_texts:
-            return ("Next: some detection work failed and the cause was not reported. Review the "
-                    "errors below; if they name a cause, fix it before running current setup again.")
+            return ("Next: some detection work failed without a reported cause. Review What went wrong, "
+                    "fix the cause, then choose Replace results and run.")
         if status == "Partial ranking" and latest is not None:
-            return (f"Next: only {latest.used_outputs} of {latest.sample_count} samples in that round "
-                    "were valid; review the sample errors, then run current setup again.")
+            return (f"Next: only {latest.used_outputs} of {latest.sample_count} replies in that round "
+                    "were valid; review What went wrong or Technical details, then choose Replace results "
+                    "and run.")
         if status == "No identified reply":
-            return "Next: check the endpoint and Protocol in Setup, then run current setup again."
+            return "Next: check the endpoint and Protocol in Setup, then choose Replace results and run."
         if status == "Uncalibrated ranking":
             return "Next: treat this as a lead only, not a probability."
         if latest is None:
             return ("Next: check the endpoint and Protocol, confirm the model returns usable replies, "
-                    "then run current setup again. More rounds add another attempt at usable evidence; "
-                    "they do not confirm identity or combine into a stronger result.")
+                    "then choose Replace results and run. More rounds add another attempt at usable "
+                    "evidence; they do not confirm identity or combine into a stronger result.")
         return "Next: treat this as a lead, not proof of identity."
 
     def _cross_round_consistency(self, result: ModelDetection) -> str:
@@ -2181,10 +2382,12 @@ class MainWindow(Gtk.ApplicationWindow):
         if self._detection_started is None:
             return
         elapsed = int(time.monotonic() - self._detection_started)
-        queue = (f"{self._detection_completed} of {_count_text(self._detection_total, 'model')} finished"
-                 if self._detection_total else "")
-        parts = (queue, self._detection_target, f"{elapsed}s", self._detection_activity)
-        self._fp_status.set_text(" · ".join(part for part in parts if part))
+        if self._detection_target:
+            self._fp_status.set_text(
+                f"Testing {self._detection_target} — {self._detection_activity} · {elapsed}s"
+            )
+        else:
+            self._fp_status.set_text("Starting fingerprint detection…")
 
     def _detection_tick(self) -> bool:
         if self._bank_disposed:
@@ -2199,26 +2402,33 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fp_progress.set_fraction(
             self._detection_completed / progress.total if progress.total else 0.0
         )
-        self._fp_progress.set_text(f"{self._detection_completed} of {_count_text(progress.total, 'model')}")
+        self._fp_progress.set_text(
+            f"{self._detection_completed} of {_count_text(progress.total, 'model')} finished"
+        )
         if progress.kind == "model_started":
             self._detection_target = progress.model or ""
-            self._detection_activity = f"detecting {_count_text(progress.rounds, 'round')}"
+            self._detection_activity = "starting"
             self._update_waiting_model("fingerprints", progress.model, f"Running · {self._detection_activity}")
             self._set_detection_status()
         elif progress.kind == "model_progress":
-            self._detection_activity = progress.message
-            self._update_waiting_model("fingerprints", progress.model, f"Running · {progress.message}")
+            message = progress.message.strip()
+            match = re.match(r"^Round (\d+)/(\d+):", message)
+            activity = f"round {match.group(1)} of {match.group(2)}" if match else message.lower()
+            self._detection_activity = activity
+            self._update_waiting_model("fingerprints", progress.model, f"Running · {activity}")
             self._set_detection_status()
         elif progress.kind == "model_finished":
             result = progress.result
             if result is not None:
                 self._detection_results.append(result)
                 self._rebuild_fingerprints()
-                detail = f"{result.scored_rounds}/{_count_text(result.requested_rounds, 'round')} produced a ranking."
-                if result.error or result.cancelled:
-                    detail += " " + (result.error or "Stopped.")
+                activity = f"{result.scored_rounds} of {result.requested_rounds} rounds ranked"
+                if result.error or result.cancelled or result.error_texts:
+                    causes = _plain_detection_status(result)
+                    if causes:
+                        activity += f" · {causes[0]}"
                 self._detection_target = result.model
-                self._detection_activity = detail
+                self._detection_activity = activity
                 outcome, _ = self._fingerprint_outcome(result)
                 self._update_waiting_model("fingerprints", result.model, outcome)
                 self._set_detection_status()
@@ -2228,9 +2438,12 @@ class MainWindow(Gtk.ApplicationWindow):
             self._finish_waiting_queue("fingerprints", progress.reason)
             self._update_controls()
             if progress.reason == "stopped":
-                message = "Stopped. Completed evidence is retained below."
+                message = "Stopped. Completed results are kept below."
             elif progress.reason == "error":
-                message = f"Detection failed: {progress.message}. Completed evidence is kept below. Review the selected model's errors, then run current setup again."
+                message = (
+                    "Detection failed. Completed evidence is kept below; review What went wrong, "
+                    "then choose Replace results and run."
+                )
             else:
                 message = f"Finished: {_count_text(progress.completed, 'model')}."
             self._fp_status.set_text(message)
@@ -3324,7 +3537,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._selected_detection_model = None
         self._fp_detail_buffer.set_text("")
         self._fp_progress.set_fraction(0.0)
-        self._fp_progress.set_text(f"0 of {_count_text(len(models), 'model')}")
+        self._fp_progress.set_text(f"0 of {_count_text(len(models), 'model')} finished")
         self._reset_waiting_queue("fingerprints", models)
         self._fp_progress.set_visible(True)
         self._detection_started = time.monotonic()
@@ -4117,11 +4330,14 @@ class MainWindow(Gtk.ApplicationWindow):
         def copy_report(_button: Gtk.Button, mode: str) -> None:
             self._copy_result_report(mode)
             dialog.feedback.set_text(self._copy_feedback[mode].get_text())
+        copy_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.START)
         for mode in modes:
             button = Gtk.Button(label="Copy fingerprint report" if mode == "fingerprints" else "Copy speed report")
             button.connect("clicked", copy_report, mode)
             dialog.copy_buttons[mode] = button
-            outer.append(button)
+            copy_row.append(button)
+        if modes:
+            outer.append(copy_row)
         outer.append(dialog.feedback)
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
         dialog.keep_button = Gtk.Button(label="Keep open")

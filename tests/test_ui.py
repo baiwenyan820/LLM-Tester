@@ -1653,8 +1653,7 @@ class EmptyStateTests(UITestCase):
             self.assertIsNotNone(
                 self.find_label(
                     fp_empty,
-                    "Compare number sequences with the installed fingerprint library to investigate which model "
-                    "an endpoint might serve.",
+                    "Find out which model an endpoint likely uses by comparing its replies with the installed library.",
                 )
             )
             self.assertEqual(
@@ -1751,7 +1750,7 @@ class EmptyStateTests(UITestCase):
         self.assertEqual(win._fp_content_stack.get_visible_child_name(), "waiting")
         self.assertIsNotNone(self.find_label(
             win._fp_content_stack.get_child_by_name("waiting"),
-            "Waiting for the first model to finish. Each round sends three prompts; completed evidence is kept if you stop."))
+            "Results appear as each model finishes. You can stop anytime and keep what has completed."))
 
         win._queue_active = False
         win._detection_results = [parsed()]
@@ -2104,8 +2103,12 @@ class InterpretationTests(UITestCase):
     def test_table_labels_use_plain_language_and_keep_reports_canonical(self) -> None:
         win = self.ready_window(mode="fingerprints")
         content = win._fp_content_stack.get_child_by_name("content")
-        self.assertIsNotNone(self.find_label(content, "Ranked rounds"))
-        self.assertIsNotNone(self.find_label(content, "Evidence"))
+        self.assertIsNone(self.find_label(content, "Ranked rounds"))
+        self.assertIsNone(self.find_label(content, "Evidence"))
+        header_labels = [label.get_text() for label in self.descendants(content)
+                         if isinstance(label, Gtk.Label)]
+        for title in ("Model", "Rounds", "Latest match", "Result", "Match in library"):
+            self.assertIn(title, header_labels)
         self.assertIsNone(self.find_label(content, "Rounds scored"))
         self.assertIsNone(self.find_label(content, "Evidence status"))
         win._capture_snapshot("fingerprints", "https://first.test/v1", ["selected-model"],
@@ -2121,17 +2124,17 @@ class InterpretationTests(UITestCase):
         win._rebuild_fingerprints()
         grid = win._fp_list.get_row_at_index(0).get_child()
         self.assertEqual(grid.get_child_at(1, 0).get_text(), "1 of 2")
-        self.assertEqual(grid.get_child_at(3, 0).get_text(), "Round 1 complete")
+        self.assertEqual(grid.get_child_at(3, 0).get_text(), "Complete")
         self.assertTrue(grid.get_child_at(3, 0).get_wrap())
         self.assertEqual(grid.get_child_at(3, 0).get_ellipsize(), Pango.EllipsizeMode.NONE)
         header = win._fp_content_stack.get_child_by_name("content")
-        self.assertIsNotNone(self.find_label(header, "Ranked rounds"))
+        self.assertIsNotNone(self.find_label(header, "Rounds"))
 
     def test_single_requested_round_omits_the_scored_fraction(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed(requested_rounds=1)
         self.assertEqual(result.evidence_status, "Complete ranking")
-        self.assertEqual(win._evidence_label(result), "Round 1 complete")
+        self.assertEqual(win._evidence_label(result), "Complete")
         found, limits, next_step = win._detection_reading(result)
         self.assertEqual(found, "Found: round 1 produced a complete ranking.")
         self.assertEqual(next_step, "Next: treat this as a lead, not proof of identity.")
@@ -2140,12 +2143,12 @@ class InterpretationTests(UITestCase):
     def test_responses_detection_failure_offers_protocol_switch(self) -> None:
         win = self.ready_window(mode="fingerprints")
         hint = ("If this endpoint does not support Responses, change Protocol to "
-                "Chat Completions in Setup, then run current setup.")
+                "Chat Completions in Setup, then choose Replace results and run.")
         for status, recovery in (
-            (400, "Next: the endpoint rejected the request (400). Review Protocol and the round "
-                  "settings, then try again."),
-            (404, "Next: the endpoint did not find the request path (404). Check the Base URL and "
-                  "Protocol in Setup, then run current setup again."),
+            (400, "Next: the service rejected the request. Review Protocol and the round "
+                  "settings, then choose Replace results and run."),
+            (404, "Next: the service did not find the request path. Check the Base URL and "
+                  "Protocol in Setup, then choose Replace results and run."),
         ):
             round_ = scored_round()
             round_["samples"][0]["error"] = f"HTTP {status}"
@@ -2161,25 +2164,25 @@ class InterpretationTests(UITestCase):
     def test_detection_recovery_uses_exact_http_statuses_and_precedence(self) -> None:
         win = self.ready_window(mode="fingerprints")
         authentication = (
-            "Next: the endpoint rejected the API key or its permissions (401 or 403). "
-            "Check the key and access in Setup, then run current setup again."
+            "Next: the service rejected the API key or its permissions. "
+            "Check the key and access in Setup, then choose Replace results and run."
         )
         server_error = (
-            "Next: the endpoint reported a server error. Retry later; if it keeps failing, "
-            "check the endpoint."
+            "Next: the service reported a server error. Retry later; if it keeps failing, "
+            "check the connection, then choose Replace results and run."
         )
         expected_by_status = {
             401: authentication,
             403: authentication,
-            429: "Next: the endpoint is rate limiting (429). Wait, then run current setup again.",
+            429: "Next: the service is limiting requests. Wait, then choose Replace results and run.",
             500: server_error,
             503: server_error,
-            404: ("Next: the endpoint did not find the request path (404). Check the Base URL and "
-                  "Protocol in Setup, then run current setup again."),
-            400: ("Next: the endpoint rejected the request (400). Review Protocol and the round "
-                  "settings, then try again."),
-            418: ("Next: the endpoint returned an HTTP error. Review the errors below, then check the "
-                  "endpoint and Protocol in Setup."),
+            404: ("Next: the service did not find the request path. Check the Base URL and "
+                  "Protocol in Setup, then choose Replace results and run."),
+            400: ("Next: the service rejected the request. Review Protocol and the round "
+                  "settings, then choose Replace results and run."),
+            418: ("Next: the request failed. Review the errors in Technical details, then check the "
+                  "endpoint and Protocol in Setup, then choose Replace results and run."),
         }
         for status, expected in expected_by_status.items():
             with self.subTest(status=status):
@@ -2211,8 +2214,8 @@ class InterpretationTests(UITestCase):
                 found, limits, next_step = win._detection_reading(parsed([round_]))
                 self.assertEqual(
                     next_step,
-                    "Next: some detection work failed and the cause was not reported. Review the "
-                    "errors below; if they name a cause, fix it before running current setup again.",
+                    "Next: some detection work failed without a reported cause. Review What went wrong, "
+                    "fix the cause, then choose Replace results and run.",
                 )
 
     def test_partial_detection_interpretation(self) -> None:
@@ -2224,19 +2227,27 @@ class InterpretationTests(UITestCase):
         found, limits, next_step = win._detection_reading(result)
         self.assertEqual(found, "Found: round 1 produced a partial ranking.")
         self.assertIn("Limits: this compares only the models", limits)
-        self.assertEqual(next_step, "Next: only 1 of 3 samples in that round were valid; review the sample errors, then run current setup again.")
+        self.assertEqual(
+            next_step,
+            "Next: only 1 of 3 replies in that round were valid; review What went wrong or Technical details, "
+            "then choose Replace results and run.",
+        )
         self.assertIn("Only 1 of 2 requested rounds produced a ranking.", limits)
         round_["analysis"]["used_outputs"] = 2
         found, limits, next_step = win._detection_reading(parsed([round_]))
-        self.assertEqual(next_step, "Next: only 2 of 3 samples in that round were valid; review the sample errors, then run current setup again.")
+        self.assertEqual(
+            next_step,
+            "Next: only 2 of 3 replies in that round were valid; review What went wrong or Technical details, "
+            "then choose Replace results and run.",
+        )
 
     def test_stall_failure_offers_actionable_recovery(self) -> None:
         win = self.ready_window(mode="fingerprints")
         result = parsed([no_score_round(1, "Response stalled: no new data for 60s (chunk stall limit).")])
         self.assertEqual(
             win._detection_reading(result)[2],
-            "Next: the endpoint stalled before the reply finished. Check the endpoint or raise "
-            "Stop if no data arrives (s) in Setup, then run current setup again.",
+            "Next: the endpoint stopped responding before the reply finished. Check the endpoint or raise "
+            "Stop if no data arrives (s) in Setup, then choose Replace results and run.",
         )
 
     def test_not_a_model_reply_interpretation(self) -> None:
@@ -2246,7 +2257,7 @@ class InterpretationTests(UITestCase):
         self.assertEqual(found, "Found: round 1 produced a ranking, but the replies did not look like normal language-model output.")
         self.assertTrue(limits.startswith("Limits: that ranking is not identity evidence;"))
         self.assertIn("Only 1 of 2 requested rounds produced a ranking.", limits)
-        self.assertEqual(next_step, "Next: check the endpoint and Protocol in Setup, then run current setup again.")
+        self.assertEqual(next_step, "Next: check the endpoint and Protocol in Setup, then choose Replace results and run.")
 
     def test_uncalibrated_interpretation_never_claims_confidence(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -2268,7 +2279,7 @@ class InterpretationTests(UITestCase):
         self.assertEqual(
             next_step,
             "Next: check the endpoint and Protocol, confirm the model returns usable replies, "
-            "then run current setup again. More rounds add another attempt at usable evidence; "
+            "then choose Replace results and run. More rounds add another attempt at usable evidence; "
             "they do not confirm identity or combine into a stronger result.",
         )
         self.assertNotIn("with more rounds", next_step)
@@ -2290,8 +2301,8 @@ class InterpretationTests(UITestCase):
         found, limits, next_step = win._detection_reading(cancelled)
         self.assertEqual(found, "Found: round 1 produced a complete ranking.")
         self.assertTrue(limits.startswith("Limits:"))
-        cancelled_next = ("Next: detection was stopped and completed rounds are kept; run current setup "
-                          "again to finish the remaining rounds.")
+        cancelled_next = ("Next: detection was stopped and completed rounds are kept; choose Replace results "
+                          "and run to finish the remaining rounds.")
         self.assertEqual(next_step, cancelled_next)
         win._capture_snapshot(
             "fingerprints", "https://first.test/v1", ["model-a"], (("Protocol", "Responses"),)
@@ -2312,10 +2323,10 @@ class InterpretationTests(UITestCase):
         self.assertEqual(limits, "Limits: without a ranked round there is no fingerprint evidence for this model.")
         self.assertEqual(
             next_step,
-            "Next: some detection work failed and the cause was not reported. Review the "
-            "errors below; if they name a cause, fix it before running current setup again.",
+            "Next: some detection work failed without a reported cause. Review What went wrong, "
+            "fix the cause, then choose Replace results and run.",
         )
-        self.assertEqual(failed_text.lower().count("review the errors below"), 1)
+        self.assertEqual(failed_text.lower().count("what went wrong"), 1)
         self.assertNotIn("calibrated probability", failed_text)
 
     def test_failed_no_score_keeps_status_outside_the_empty_stack(self) -> None:
@@ -2328,7 +2339,7 @@ class InterpretationTests(UITestCase):
         )
         self.assertEqual(
             win._fp_status.get_text(),
-            "Detection failed: boom. Completed evidence is kept below. Review the selected model's errors, then run current setup again.",
+            "Detection failed. Completed evidence is kept below; review What went wrong, then choose Replace results and run.",
         )
         self.assertTrue(win._fp_status.get_visible())
         self.assertEqual(win._fp_content_stack.get_visible_child_name(), "empty")
@@ -2343,22 +2354,34 @@ class InterpretationTests(UITestCase):
         self.assertIn("score 0.100", calibrated)
         self.assertIn("raw probability 75.0%", calibrated)
         self.assertIn("raw probability 25.0%", calibrated)
-        self.assertIn("75%", win._fp_finding_probability.get_text())
+        self.assertIn("75%", win._fp_answer.get_text())
         self.assertNotIn("score 0.100", " ".join((win._fp_found.get_text(), win._fp_limits.get_text(), win._fp_next.get_text())))
+        self.assertEqual(win._fp_probability_reason.get_text(), "")
+        self.assertFalse(win._fp_probability_reason.get_visible())
 
         uncalibrated = self.render_detection(
             win, parsed([scored_round(label="Uncalibrated ranking")])
         )
         self.assertIn("score 0.100", uncalibrated)
         self.assertIn("raw probability 75.0%", uncalibrated)
-        self.assertNotIn("%", " ".join((win._fp_found.get_text(), win._fp_limits.get_text(), win._fp_next.get_text())))
+        self.assertNotIn("%", " ".join((win._fp_answer.get_text(), win._fp_caveat.get_text(),
+                                        win._fp_found.get_text(), win._fp_limits.get_text(),
+                                        win._fp_next.get_text())))
+        self.assertEqual(win._fp_probability_reason.get_text(),
+                         "No percentage because this round was not calibrated.")
+        self.assertTrue(win._fp_probability_reason.get_visible())
 
         round_ = scored_round(label="Partial sample ranking")
         round_["analysis"]["used_outputs"] = 1
         partial = self.render_detection(win, parsed([round_]))
         self.assertIn("score 0.100", partial)
         self.assertIn("raw probability 75.0%", partial)
-        self.assertNotIn("%", " ".join((win._fp_found.get_text(), win._fp_limits.get_text(), win._fp_next.get_text())))
+        self.assertNotIn("%", " ".join((win._fp_answer.get_text(), win._fp_caveat.get_text(),
+                                        win._fp_found.get_text(), win._fp_limits.get_text(),
+                                        win._fp_next.get_text())))
+        self.assertEqual(win._fp_probability_reason.get_text(),
+                         "No percentage because only 1 of 3 replies in that round were valid.")
+        self.assertTrue(win._fp_probability_reason.get_visible())
 
     def test_detection_interpretation_is_shown_once_above_raw_detail(self) -> None:
         win = self.ready_window(mode="fingerprints")
@@ -2384,27 +2407,36 @@ class InterpretationTests(UITestCase):
         self.assertFalse(win._fp_technical.get_expanded())
         self.assertIn("Fingerprint library:", detail)
         self.assertIn("Bank-First", detail)
-        self.assertIn("sample 1: response timed out", win._fp_failures.get_text())
-        self.assertIn("Round 2: connection reset", win._fp_failures.get_text())
-        self.assertIn("stopped", win._fp_failures.get_text())
+        self.assertTrue(win._fp_problem_box.get_visible())
+        self.assertEqual(win._fp_problem_heading.get_text(), "What went wrong")
         self.assertTrue(win._fp_failures.get_visible())
+        self.assertIn("Detection was stopped; completed replies are kept.", win._fp_failures.get_text())
+        self.assertIn("Some detection work failed without a reported cause.", win._fp_failures.get_text())
+        self.assertNotIn("response timed out", win._fp_failures.get_text())
+        self.assertNotIn("connection reset", win._fp_failures.get_text())
+        self.assertNotIn("HTTP", win._fp_failures.get_text())
+        self.assertIn("response timed out", detail)
+        self.assertIn("connection reset", detail)
         self.assertNotIn(win._fp_technical, self.ancestors(win._fp_failures))
+        self.assertIn(win._fp_finding_box, self.ancestors(win._fp_failures))
         for label in (win._fp_found, win._fp_consistency, win._fp_limits, win._fp_next):
             self.assertNotIn(win._fp_technical, self.ancestors(label))
+            self.assertIn(label, self.descendants(win._fp_details_expander))
 
     def test_empty_failure_area_is_hidden(self) -> None:
         win = self.ready_window(mode="fingerprints")
         self.render_detection(win, parsed())
         self.assertEqual(win._fp_failures.get_text(), "")
         self.assertFalse(win._fp_failures.get_visible())
+        self.assertFalse(win._fp_problem_box.get_visible())
 
     def test_probability_boundaries_and_malformed_values_stay_separate_from_evidence(self) -> None:
         win = self.ready_window(mode="fingerprints")
         for probability, status, displayed in (
-            (0.0, "Round 1 complete", "0%"),
-            (1.0, "Round 1 complete", "100%"),
-            (None, "Uncalibrated ranking", window.DASH),
-            ("invalid", "Uncalibrated ranking", window.DASH),
+            (0.0, "Complete", "0%"),
+            (1.0, "Complete", "100%"),
+            (None, "Uncalibrated", window.DASH),
+            ("invalid", "Uncalibrated", window.DASH),
         ):
             with self.subTest(probability=probability):
                 round_ = scored_round()
@@ -2416,9 +2448,18 @@ class InterpretationTests(UITestCase):
                 self.assertEqual(grid.get_child_at(4, 0).get_text(), displayed)
                 if displayed == window.DASH:
                     self.assertIn("Unavailable", grid.get_child_at(4, 0).get_tooltip_text())
+                    self.assertEqual(win._fp_answer.get_text(), "Possible match: Bank-First")
+                    self.assertEqual(win._fp_probability_reason.get_text(),
+                                     "No percentage because this round was not calibrated.")
+                    self.assertTrue(win._fp_probability_reason.get_visible())
                 else:
-                    self.assertIn(f"Probability within the fingerprint library: {displayed}",
-                                  win._fp_finding_probability.get_text())
+                    self.assertEqual(
+                        win._fp_answer.get_text(),
+                        f"Likely Bank-First — {displayed} within the installed library",
+                    )
+                    self.assertEqual(win._fp_probability_reason.get_text(), "")
+                    self.assertFalse(win._fp_probability_reason.get_visible())
+                    self.assertIn("Within the installed library only", win._fp_caveat.get_text())
 
     def test_speed_interpretations_cover_zero_attempts_failures_and_success(self) -> None:
         win = self.ready_window(mode="latency")
@@ -2607,17 +2648,29 @@ class InterpretationTests(UITestCase):
         win._detection_results = [parsed()]
         win._rebuild_fingerprints()
         win._on_detection_selected(win._fp_list, win._fp_list.get_row_at_index(0))
-        labels = (win._fp_found, win._fp_limits, win._fp_next)
-        for label in labels:
+        labels = (win._fp_answer, win._fp_caveat, win._fp_probability_reason,
+                  win._fp_found, win._fp_consistency, win._fp_limits, win._fp_next,
+                  win._fp_failures)
+        for label in (win._fp_answer, win._fp_caveat, win._fp_found, win._fp_consistency,
+                      win._fp_limits, win._fp_next):
             self.assertTrue(label.get_text())
+        self.assertEqual(win._fp_probability_reason.get_text(), "")
+        self.assertEqual(win._fp_failures.get_text(), "")
+        self.assertTrue(self.buffer_text(win._fp_detail_buffer))
         win._on_detection_selected(win._fp_list, None)
         for label in labels:
             self.assertEqual(label.get_text(), "")
+        self.assertEqual(self.buffer_text(win._fp_detail_buffer), "")
+        self.assertFalse(win._fp_problem_box.get_visible())
+        self.assertFalse(win._fp_finding_box.get_visible())
         self.render_detection(win, parsed())
         win._detection_results = []
         win._rebuild_fingerprints()
         for label in labels:
             self.assertEqual(label.get_text(), "")
+        self.assertEqual(self.buffer_text(win._fp_detail_buffer), "")
+        self.assertFalse(win._fp_problem_box.get_visible())
+        self.assertFalse(win._fp_finding_box.get_visible())
 
 
 @unittest.skipUnless(GTK_AVAILABLE, f"GTK 4 with a display is unavailable: {GTK_ERROR}")
@@ -2699,20 +2752,26 @@ class ProgressAndStatusTests(UITestCase):
                 self.assertEqual(win._fp_status.get_text(), "Finished: 2 models.")
                 self.assertEqual(
                     win._queue_disclosures["fingerprints"].get_label_widget().get_text(),
-                    "Queue history — Finished: 1 · Finished with errors: 1",
+                    "Queue history — 1 finished · 1 finished with errors",
                 )
                 for index, model in enumerate(calls):
                     row = win._fp_list.get_row_at_index(index)
                     self.assertEqual(row.model_name, model)
                     win._fp_list.select_row(row)
                     win._on_detection_selected(win._fp_list, row)
-                    self.assertIn(model, win._fp_finding_heading.get_text())
                     if index == 0:
-                        self.assertIn(f"HTTP {status}: denied", win._fp_failures.get_text())
+                        self.assertIn("No result — the service rejected the API key or its permissions.",
+                                      win._fp_answer.get_text())
+                        self.assertIn("The service rejected the API key or its permissions",
+                                      win._fp_failures.get_text())
                         self.assertTrue(win._fp_failures.get_visible())
                         self.assertIn("Check the key and access", win._fp_next.get_text())
+                        self.assertNotIn(f"HTTP {status}", win._fp_answer.get_text())
+                        self.assertNotIn(f"HTTP {status}", win._fp_failures.get_text())
+                        self.assertIn(f"HTTP {status}: denied", self.buffer_text(win._fp_detail_buffer))
                     else:
-                        self.assertIn("Top library candidate:", win._fp_finding_heading.get_text())
+                        self.assertIn("Likely Bank-First — 75% within the installed library",
+                                      win._fp_answer.get_text())
                         self.assertIn("round 1 produced a complete ranking", win._fp_found.get_text())
                         self.assertIn("score", self.buffer_text(win._fp_detail_buffer))
                         self.assertFalse(win._fp_failures.get_visible())
@@ -2793,7 +2852,7 @@ class ProgressAndStatusTests(UITestCase):
         )
         self.assertEqual(
             win._fp_status.get_text(),
-            "Stopped. Completed evidence is retained below.",
+            "Stopped. Completed results are kept below.",
         )
         self.assertEqual(win._detection_results, [result])
         self.assertFalse(win._fp_progress.get_visible())
@@ -2814,11 +2873,11 @@ class ProgressAndStatusTests(UITestCase):
         win._detection_target = ""
         win._detection_activity = ""
         win._set_detection_status()
-        self.assertTrue(win._fp_status.get_text().startswith("0 of 2 models finished"))
-        self.assertFalse(win._fp_progress.get_show_text())
-        self.assertEqual(win._fp_progress.get_text(), "0 of 2 models")
-        self.assertEqual(win._fp_progress_count.get_text(), "0 of 2 models")
+        self.assertEqual(win._fp_status.get_text(), "Starting fingerprint detection…")
+        self.assertEqual(win._fp_progress.get_text(), "0 of 2 models finished")
+        self.assertEqual(win._fp_progress_count.get_text(), "0 of 2 models finished")
         self.assertTrue(win._fp_progress_count.get_visible())
+        self.assertFalse(win._fp_progress.get_show_text())
 
         win._handle_detection_progress(
             DetectionProgress(
@@ -2826,8 +2885,9 @@ class ProgressAndStatusTests(UITestCase):
             )
         )
         self.assertEqual(win._fp_progress.get_fraction(), 0.0)
-        self.assertEqual(win._fp_progress.get_text(), "0 of 2 models")
-        self.assertIn("0 of 2 models finished · selected-model", win._fp_status.get_text())
+        self.assertEqual(win._fp_progress.get_text(), "0 of 2 models finished")
+        self.assertIn("selected-model", win._fp_status.get_text())
+        self.assertIn("starting", win._fp_status.get_text())
 
         win._handle_detection_progress(
             DetectionProgress(
@@ -2839,8 +2899,8 @@ class ProgressAndStatusTests(UITestCase):
             )
         )
         self.assertEqual(win._fp_progress.get_fraction(), 0.5)
-        self.assertEqual(win._fp_progress.get_text(), "1 of 2 models")
-        self.assertTrue(win._fp_status.get_text().startswith("1 of 2 models finished"))
+        self.assertEqual(win._fp_progress.get_text(), "1 of 2 models finished")
+        self.assertIn("1 of 2 rounds ranked", win._fp_status.get_text())
 
         win._handle_detection_progress(
             DetectionProgress(
@@ -2852,7 +2912,7 @@ class ProgressAndStatusTests(UITestCase):
             )
         )
         self.assertEqual(win._fp_progress.get_fraction(), 0.5)
-        self.assertEqual(win._fp_progress.get_text(), "1 of 2 models")
+        self.assertEqual(win._fp_progress.get_text(), "1 of 2 models finished")
 
         win._fingerprint_session = mock.Mock()
         with mock.patch.object(win._fp_progress, "pulse") as pulse:
@@ -2873,7 +2933,7 @@ class ProgressAndStatusTests(UITestCase):
         self.assertTrue(disclosure.get_expanded())
         self.assertTrue(disclosure.get_visible())
         self.assertIs(disclosure.get_child(), scroll)
-        self.assertIs(disclosure.get_parent(), win._fp_waiting)
+        self.assertIs(disclosure.get_parent(), win._fp_queue_slot)
         self.assertIs(win._waiting_rows["fingerprints"]["model-a"], queue.get_row_at_index(0))
         self.assertEqual([states["model-a"], states["model-b"]], ["Waiting", "Waiting"])
         row = win._waiting_rows["fingerprints"]["model-a"]
@@ -2886,8 +2946,8 @@ class ProgressAndStatusTests(UITestCase):
                 "model_started", model="model-a", rounds=2, completed=0, total=2
             )
         )
-        self.assertEqual(states["model-a"], "Running · detecting 2 rounds")
-        self.assertEqual(win._fp_progress.get_text(), "0 of 2 models")
+        self.assertEqual(states["model-a"], "Running · starting")
+        self.assertEqual(win._fp_progress.get_text(), "0 of 2 models finished")
 
         win._handle_detection_progress(
             DetectionProgress(
@@ -2910,13 +2970,13 @@ class ProgressAndStatusTests(UITestCase):
                 result=replace(parsed(), model="model-a"),
             )
         )
-        self.assertEqual(states["model-a"], "Finished · 1/2 rounds produced a ranking.")
-        self.assertEqual(win._fp_progress.get_text(), "1 of 2 models")
+        self.assertEqual(states["model-a"], "Finished · 1/2 rounds ranked.")
+        self.assertEqual(win._fp_progress.get_text(), "1 of 2 models finished")
         self.assertEqual(
             win._fp_content_stack.get_visible_child_name(), "content"
         )
         self.assertIs(disclosure.get_child(), scroll)
-        self.assertIs(disclosure.get_parent(), win._result_contents["fingerprints"])
+        self.assertIs(disclosure.get_parent(), win._fp_queue_slot)
         self.assertIsNone(disclosure.get_next_sibling())
         self.assertIs(win._result_contents["fingerprints"].get_first_child(), win._fp_finding_box)
         self.assertTrue(disclosure.get_visible())
@@ -2926,20 +2986,20 @@ class ProgressAndStatusTests(UITestCase):
                 "model_started", model="model-b", rounds=2, completed=1, total=2
             )
         )
-        self.assertEqual(states["model-b"], "Running · detecting 2 rounds")
+        self.assertEqual(states["model-b"], "Running · starting")
         with self.accessible_calls() as calls:
             win._handle_detection_progress(
                 DetectionProgress("queue_done", reason="stopped", completed=1, total=2)
             )
-        self.assertEqual(states["model-a"], "Finished · 1/2 rounds produced a ranking.")
-        self.assertEqual(states["model-b"], "Stopped · No result returned; see status above.")
+        self.assertEqual(states["model-a"], "Finished · 1/2 rounds ranked.")
+        self.assertEqual(states["model-b"], "Stopped · no result returned.")
         self.assertFalse(win._fp_progress.get_visible())
         self.assertFalse(win._queue_active)
         self.assertIs(disclosure.get_child(), scroll)
-        self.assertIs(disclosure.get_parent(), win._result_contents["fingerprints"])
+        self.assertIs(disclosure.get_parent(), win._fp_queue_slot)
         self.assertIsNone(disclosure.get_next_sibling())
         self.assertFalse(disclosure.get_expanded())
-        summary = "Queue history — Finished: 1 · Stopped: 1"
+        summary = "Queue history — 1 finished · 1 stopped"
         self.assertEqual(disclosure.get_label_widget().get_text(), summary)
         self.assertEqual(
             self.accessible_value(calls, disclosure, Gtk.AccessibleProperty.LABEL),
@@ -2962,13 +3022,13 @@ class ProgressAndStatusTests(UITestCase):
         )
         self.assertEqual(
             win._waiting_states["fingerprints"]["model-a"],
-            "Finished with errors · 0/2 rounds produced a ranking. connection reset",
+            "Finished with errors · 0/2 rounds ranked · Some detection work failed without a reported cause.",
         )
         with self.accessible_calls() as calls:
             win._handle_detection_progress(
                 DetectionProgress("queue_done", reason="error", completed=1, total=1)
             )
-        summary = "Queue history — Finished with errors: 1"
+        summary = "Queue history — 1 finished with errors"
         self.assertEqual(disclosure.get_label_widget().get_text(), summary)
         self.assertEqual(
             self.accessible_value(calls, disclosure, Gtk.AccessibleProperty.LABEL),
@@ -2993,14 +3053,14 @@ class ProgressAndStatusTests(UITestCase):
         )
         self.assertEqual(
             win._waiting_states["fingerprints"]["model-a"],
-            "Stopped · 0/2 rounds produced a ranking. Detection stopped; completed rounds are retained.",
+            "Stopped · 0/2 rounds ranked.",
         )
         win._handle_detection_progress(
             DetectionProgress("queue_done", reason="stopped", completed=1, total=1)
         )
         self.assertEqual(
             disclosure.get_label_widget().get_text(),
-            "Queue history — Stopped: 1",
+            "Queue history — 1 stopped",
         )
 
         failed_round = scored_round(index=2)
@@ -3025,7 +3085,7 @@ class ProgressAndStatusTests(UITestCase):
             win._handle_detection_progress(
                 DetectionProgress("queue_done", reason="stopped", completed=1, total=1)
             )
-        summary = "Queue history — Stopped: 1 (1 with errors)"
+        summary = "Queue history — 1 stopped (1 with errors)"
         self.assertEqual(disclosure.get_label_widget().get_text(), summary)
         self.assertEqual(
             self.accessible_value(calls, disclosure, Gtk.AccessibleProperty.LABEL),
@@ -3050,7 +3110,7 @@ class ProgressAndStatusTests(UITestCase):
         )
         self.assertFalse(win._fp_progress.get_visible())
         states = win._waiting_states["fingerprints"]
-        self.assertEqual(states["model-a"], "Stopped · No result returned; see status above.")
+        self.assertEqual(states["model-a"], "Stopped · no result returned.")
         self.assertEqual(states["model-b"], "Not run")
         self.assertEqual(win._fp_content_stack.get_visible_child_name(), "waiting")
         waiting = win._fp_content_stack.get_child_by_name("waiting")
@@ -3059,7 +3119,7 @@ class ProgressAndStatusTests(UITestCase):
         self.assertIsNotNone(
             self.find_label(
                 waiting,
-                "Open Queue history to review each model, or return to Setup to try again.",
+                "Review each model in Queue history above, or return to Setup to try again.",
             )
         )
         self.assertFalse(disclosure.get_expanded())
@@ -3078,11 +3138,11 @@ class ProgressAndStatusTests(UITestCase):
         )
         self.assertEqual(
             win._waiting_states["fingerprints"]["model-c"],
-            "Finished with errors · No result returned; see status above.",
+            "Finished with errors · no result returned.",
         )
         self.assertEqual(
             win._fp_status.get_text(),
-            "Detection failed: boom. Completed evidence is kept below. Review the selected model's errors, then run current setup again.",
+            "Detection failed. Completed evidence is kept below; review What went wrong, then choose Replace results and run.",
         )
 
     def test_speed_queue_tracks_runs_and_retains_the_completed_final_detail(self) -> None:
@@ -3471,24 +3531,19 @@ class LayoutAndAccessibilityTests(UITestCase):
 
     def test_result_panes_fit_row_counts(self) -> None:
         win = self.ready_window()
-        base = parsed()
-        for mode in ("latency", "fingerprints"):
-            for count in (0, 1, 2, 5):
-                with self.subTest(mode=mode, count=count):
-                    models = [f"model-{index}" for index in range(count)]
-                    if mode == "latency":
-                        win._selected_models = models
-                        win._records = [RunRecord(model, 1, stream_result()) for model in models]
-                        win._rebuild_results()
-                    else:
-                        win._detection_results = [replace(base, model=model) for model in models]
-                        win._rebuild_fingerprints()
-                    pane = win._result_panes_by_mode[mode]
-                    header_height = pane.header_scroll.get_min_content_height()
-                    table_height = pane.results_scroll.get_min_content_height()
-                    self.assertGreater(header_height, 0)
-                    self.assertEqual(table_height == 0, count == 0)
-                    self.assertGreaterEqual(pane.get_position(), header_height + table_height)
+        for count in (0, 1, 2, 5):
+            with self.subTest(count=count):
+                models = [f"model-{index}" for index in range(count)]
+                win._selected_models = models
+                win._records = [RunRecord(model, 1, stream_result()) for model in models]
+                win._rebuild_results()
+                pane = win._result_panes_by_mode["latency"]
+                header_height = pane.header_scroll.get_min_content_height()
+                table_height = pane.results_scroll.get_min_content_height()
+                self.assertGreater(header_height, 0)
+                self.assertEqual(table_height == 0, count == 0)
+                self.assertGreaterEqual(pane.get_position(), header_height + table_height)
+        self.assertEqual(set(win._result_panes_by_mode), {"latency"})
 
 
     def test_speed_reading_area_shares_one_scroller(self) -> None:
@@ -3563,12 +3618,21 @@ class LayoutAndAccessibilityTests(UITestCase):
             self.assertTrue(label.get_wrap())
             self.assertEqual(label.get_wrap_mode(), Pango.WrapMode.WORD_CHAR)
             self.assertTrue(label.get_selectable())
-        self.assertIsInstance(win._fp_technical.get_child(), Gtk.TextView)
-        evidence_scroll = next(widget for widget in self.ancestors(win._fp_technical)
-                               if isinstance(widget, Gtk.ScrolledWindow))
-        self.assertTrue(evidence_scroll.get_vexpand())
-        self.assertEqual(evidence_scroll.get_min_content_height(), 64)
-        self.assertFalse(evidence_scroll.get_has_frame())
+        self.assertIsInstance(win._fp_technical.get_child(), Gtk.ScrolledWindow)
+        detail_scroll = win._fp_technical.get_child()
+        self.assertIs(detail_scroll, win._fp_detail_scroll)
+        self.assertEqual(detail_scroll.get_policy(),
+                         (Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC))
+        self.assertTrue(detail_scroll.get_propagate_natural_height())
+        self.assertEqual(detail_scroll.get_max_content_height(), 240)
+        self.assertEqual(detail_scroll.get_min_content_height(), 0)
+        self.assertFalse(detail_scroll.get_has_frame())
+        self.assertFalse(detail_scroll.get_overlay_scrolling())
+        self.assertFalse(detail_scroll.get_vexpand())
+        self.assertIsInstance(self.scroll_child(detail_scroll), Gtk.TextView)
+        self.assertEqual(
+            self.scroll_child(detail_scroll).get_buffer(), win._fp_detail_buffer
+        )
 
 
     def test_speed_lower_pane_minimum_keeps_detail_header_and_scroller_visible(self) -> None:
@@ -3599,16 +3663,7 @@ class LayoutAndAccessibilityTests(UITestCase):
         self.assertLessEqual(pane.get_position(), height - expanded_minimum)
         self.assertGreaterEqual(height - pane.get_position(), expanded_minimum)
         self.assertGreaterEqual(pane.get_position(), minimum)
-
-        win._detection_results = [replace(parsed(), model="model-a")]
-        win._rebuild_fingerprints()
-        fingerprint_pane = win._result_panes_by_mode["fingerprints"]
-        fingerprint_width = max(fingerprint_pane.get_width(),
-                                fingerprint_pane.header_widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0])
-        self.assertEqual(
-            max(64, fingerprint_pane.get_end_child().measure(Gtk.Orientation.VERTICAL, fingerprint_width)[0]),
-            64,
-        )
+        self.assertEqual(set(win._result_panes_by_mode), {"latency"})
 
     def test_expanded_speed_detail_shows_all_run_lines_at_default_size(self) -> None:
         win = self.ready_window(mode="latency")
@@ -3647,21 +3702,56 @@ class LayoutAndAccessibilityTests(UITestCase):
         base = parsed()
         win._detection_results = [replace(base, model=f"model-{index}") for index in range(5)]
         win._rebuild_fingerprints()
-        pane = win._result_panes_by_mode["fingerprints"]
-        minimum = pane.header_scroll.get_min_content_height() + pane.results_scroll.get_min_content_height()
-        before = pane.get_position()
-        win._fp_technical.set_expanded(True)
-        with mock.patch.object(pane, "get_height", return_value=700):
-            win._fit_result_panes("fingerprints")
-        self.assertEqual(pane.get_position(), before)
-        with mock.patch.object(pane, "get_height", return_value=minimum + 10):
-            win._fit_result_panes("fingerprints")
-        self.assertEqual(pane.get_position(), minimum)
-        content = win._fp_content_stack.get_child_by_name("content")
+        self.assertNotIn("fingerprints", win._result_panes_by_mode)
+        page = win._fp_content_stack.get_child_by_name("content")
+        self.assertIsInstance(page, Gtk.ScrolledWindow)
+        self.assertIs(page, win._fp_page_scroll)
+        self.assertEqual(page.get_policy(), (Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC))
+        self.assertFalse(page.get_overlay_scrolling())
+        self.assertFalse(page.get_has_frame())
+        self.assertTrue(page.get_vexpand())
+        self.assertTrue(page.get_hexpand())
+        content = win._result_contents["fingerprints"]
+        self.assertIs(self.scroll_child(page), content)
         self.assertIs(content.get_first_child(), win._fp_finding_box)
-        self.assertIs(win._fp_finding_box.get_next_sibling(), pane)
+        table = win._fp_finding_box.get_next_sibling()
+        self.assertIsNotNone(table)
+        self.assertIs(table.get_first_child(), win._fp_header_scroll)
+        self.assertIs(table.get_next_sibling(), win._fp_technical)
+        self.assertIs(win._fp_technical.get_next_sibling(), win._provenance["fingerprints"][0])
         for label in (win._fp_found, win._fp_limits, win._fp_next):
-            self.assertNotIn(pane, self.ancestors(label))
+            self.assertIn(label, self.descendants(win._fp_details_expander))
+        self.assertEqual(
+            win._fp_results_scroll.get_policy(),
+            (Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER),
+        )
+        self.assertFalse(win._fp_results_scroll.get_vexpand())
+        self.assertTrue(win._fp_results_scroll.get_propagate_natural_height())
+        self.assertFalse(win._fp_results_scroll.get_overlay_scrolling())
+
+        win._stack.set_visible_child_name("fingerprints")
+        win.set_default_size(1000, 760)
+        win.present()
+        self.pump_until(lambda: win._fp_page_scroll.get_height() > 0, "page allocation")
+        collapsed_natural = content.measure(Gtk.Orientation.VERTICAL, -1)[1]
+        table_height = win._fp_results_scroll.get_height()
+        win._fp_details_expander.set_expanded(True)
+        self.pump_until(
+            lambda: content.measure(Gtk.Orientation.VERTICAL, -1)[1] > collapsed_natural,
+            "expanded details natural height",
+        )
+        self.assertEqual(win._fp_results_scroll.get_height(), table_height)
+        expanded_natural = content.measure(Gtk.Orientation.VERTICAL, -1)[1]
+        win._fp_technical.set_expanded(True)
+        self.pump_until(
+            lambda: content.measure(Gtk.Orientation.VERTICAL, -1)[1] > expanded_natural,
+            "expanded technical natural height",
+        )
+        self.assertEqual(win._fp_results_scroll.get_height(), table_height)
+        self.assertGreaterEqual(
+            content.measure(Gtk.Orientation.VERTICAL, -1)[1], expanded_natural
+        )
+        win.destroy()
 
 
     def test_reduced_width_panes_share_horizontal_adjustment(self) -> None:
@@ -3670,45 +3760,67 @@ class LayoutAndAccessibilityTests(UITestCase):
             _app, win = self.make_window()
             win.set_default_size(820, 600)
             self.assertEqual(win.get_default_size(), (820, 600))
-            for listbox in (win._results_list, win._fp_list):
-                paned = listbox.get_ancestor(Gtk.Paned)
-                self.assertIsNotNone(paned)
-                self.assertFalse(paned.get_shrink_start_child())
-                self.assertTrue(paned.get_shrink_end_child())
-                self.assertTrue(paned.get_resize_start_child())
-                self.assertTrue(paned.get_resize_end_child())
-                upper = paned.get_start_child()
-                lower = paned.get_end_child()
-                self.assertIsNotNone(upper)
-                self.assertIsNotNone(lower)
-                scrollers = [
-                    widget
-                    for widget in self.descendants(upper)
-                    if isinstance(widget, Gtk.ScrolledWindow)
-                ]
-                header_scroll = next(
-                    item
-                    for item in scrollers
-                    if not isinstance(self.scroll_child(item), Gtk.ListBox)
-                )
-                list_scroll = next(
-                    item
-                    for item in scrollers
-                    if isinstance(self.scroll_child(item), Gtk.ListBox)
-                )
-                self.assertIs(
-                    header_scroll.get_hadjustment(), list_scroll.get_hadjustment()
-                )
-                self.assertEqual(
-                    header_scroll.get_policy()[0], Gtk.PolicyType.EXTERNAL
-                )
-                self.assertEqual(
-                    list_scroll.get_policy()[0], Gtk.PolicyType.AUTOMATIC
-                )
-                self.assertFalse(list_scroll.get_overlay_scrolling())
-                self.assertEqual(
-                    header_scroll.get_policy()[1], Gtk.PolicyType.NEVER
-                )
+            paned = win._results_list.get_ancestor(Gtk.Paned)
+            self.assertIsNotNone(paned)
+            self.assertFalse(paned.get_shrink_start_child())
+            self.assertTrue(paned.get_shrink_end_child())
+            self.assertTrue(paned.get_resize_start_child())
+            self.assertTrue(paned.get_resize_end_child())
+            upper = paned.get_start_child()
+            lower = paned.get_end_child()
+            self.assertIsNotNone(upper)
+            self.assertIsNotNone(lower)
+            scrollers = [
+                widget
+                for widget in self.descendants(upper)
+                if isinstance(widget, Gtk.ScrolledWindow)
+            ]
+            header_scroll = next(
+                item
+                for item in scrollers
+                if not isinstance(self.scroll_child(item), Gtk.ListBox)
+            )
+            list_scroll = next(
+                item
+                for item in scrollers
+                if isinstance(self.scroll_child(item), Gtk.ListBox)
+            )
+            self.assertIs(
+                header_scroll.get_hadjustment(), list_scroll.get_hadjustment()
+            )
+            self.assertEqual(
+                header_scroll.get_policy()[0], Gtk.PolicyType.EXTERNAL
+            )
+            self.assertEqual(
+                list_scroll.get_policy()[0], Gtk.PolicyType.AUTOMATIC
+            )
+            self.assertFalse(list_scroll.get_overlay_scrolling())
+            self.assertEqual(
+                header_scroll.get_policy()[1], Gtk.PolicyType.NEVER
+            )
+
+            self.assertIsNone(win._fp_list.get_ancestor(Gtk.Paned))
+            self.assertIs(
+                win._fp_header_scroll.get_hadjustment(),
+                win._fp_results_scroll.get_hadjustment(),
+            )
+            self.assertEqual(
+                win._fp_header_scroll.get_policy(),
+                (Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER),
+            )
+            self.assertFalse(win._fp_header_scroll.get_has_frame())
+            self.assertEqual(
+                win._fp_results_scroll.get_policy(),
+                (Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER),
+            )
+            self.assertFalse(win._fp_results_scroll.get_vexpand())
+            self.assertTrue(win._fp_results_scroll.get_propagate_natural_height())
+            self.assertFalse(win._fp_results_scroll.get_overlay_scrolling())
+            self.assertEqual(
+                win._fp_page_scroll.get_policy(),
+                (Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC),
+            )
+            self.assertTrue(win.has_css_class(win._window_css_class))
             win.destroy()
 
 
@@ -3774,6 +3886,11 @@ class LayoutAndAccessibilityTests(UITestCase):
                 win._fp_status,
             ):
                 self.assertTrue(widget.get_focusable())
+            for widget in (win._fp_answer, win._fp_caveat, win._fp_probability_reason):
+                self.assertTrue(widget.get_wrap())
+                self.assertTrue(widget.get_selectable())
+            self.assertTrue(win._fp_answer.get_wrap())
+            self.assertEqual(win._fp_answer.get_wrap_mode(), Pango.WrapMode.WORD_CHAR)
             win.destroy()
 
     def test_native_labels_remain_associated_with_their_inputs(self) -> None:
@@ -3847,6 +3964,9 @@ class LayoutAndAccessibilityTests(UITestCase):
                 win._run_status,
                 win._fp_status,
                 win._speed_interpretation,
+                win._fp_answer,
+                win._fp_caveat,
+                win._fp_probability_reason,
                 win._fp_found,
                 win._fp_limits,
                 win._fp_next,
@@ -3870,28 +3990,32 @@ class LayoutAndAccessibilityTests(UITestCase):
             win = self.ready_window(mode="fingerprints")
         content = win._fp_content_stack.get_child_by_name("content")
         self.assertEqual(
-            self.find_label(content, "Ranked rounds").get_tooltip_text(),
+            self.find_label(content, "Model").get_tooltip_text(),
+            "Endpoint model being tested.",
+        )
+        self.assertEqual(
+            self.find_label(content, "Rounds").get_tooltip_text(),
             "Rounds that produced a ranking / requested rounds. A ranking can be complete, partial, or uncalibrated.",
         )
         self.assertEqual(
-            self.find_label(content, "Latest candidate").get_tooltip_text(),
+            self.find_label(content, "Latest match").get_tooltip_text(),
             "First candidate in the latest ranked round. Each round is ranked separately; the table shows the latest round with a ranking, not a combined result.",
         )
         self.assertEqual(
-            self.find_label(content, "Evidence").get_tooltip_text(),
+            self.find_label(content, "Result").get_tooltip_text(),
             "Whether the latest ranked round is complete, partial, uncalibrated, or not usable.",
         )
-        probability_header = self.find_label(content, "Probability\nwithin library")
+        probability_header = self.find_label(content, "Match in library")
         self.assertIsNotNone(probability_header)
         self.assertEqual(
             probability_header.get_tooltip_text(),
-            "Probability within the fingerprint library; unavailable without three valid samples and a calibrated ranking. Calibration converts a candidate's score into a probability among the models in that library, not among all possible models.",
+            "Match probability within the installed fingerprint library; unavailable without three valid samples and a calibrated ranking. Calibration converts a candidate's score into a probability among the models in that library, not among all possible models.",
         )
         self.assertEqual(
             self.accessible_value(
                 calls, probability_header, Gtk.AccessibleProperty.LABEL
             ),
-            "Probability within the fingerprint library",
+            "Match in library",
         )
 
         long_model = "m" * 160
@@ -4020,8 +4144,9 @@ class LayoutAndAccessibilityTests(UITestCase):
                      "Stopped: 0", "Not run: 0", "; Fastest starter", "; Fastest finisher"):
             self.assertIn(text, speed)
         fingerprint = self.accessible_value(calls, win._fp_list.get_row_at_index(0), Gtk.AccessibleProperty.LABEL)
-        for text in ("selected-model", candidate, "Rounds: 1 of 2 produced a ranking",
-                     "Evidence: Round 1 complete", "Probability within the fingerprint library: 75%"):
+        for text in ("Model: selected-model", f"Latest match: {candidate}",
+                     "Rounds: 1 of 2 produced a ranking", "Result: Complete",
+                     "Match in library: 75%"):
             self.assertIn(text, fingerprint)
 
     def test_empty_state_buttons_are_centered_native_actions(self) -> None:
@@ -4058,17 +4183,39 @@ class LayoutAndAccessibilityTests(UITestCase):
                     win._stack.set_visible_child_name(page_name)
                     win.set_default_size(width, height)
                     win.present()
-                    pane = win._result_panes_by_mode[mode]
-                    self.pump_until(lambda: pane.get_height() > 0 and pane.results_scroll.get_height() > 0, "result allocation")
-                    win._fit_result_panes(mode)
-                    self.pump_until(lambda: pane.results_scroll.get_height() >= pane.results_scroll.get_min_content_height(), "minimum table allocation")
-                    self.assertEqual((win.get_width(), win.get_height()), (width, height))
-                    self.assertGreaterEqual(pane.header_scroll.get_height(), pane.header_scroll.get_min_content_height())
-                    for row in list(rows.values())[:2]:
-                        valid, bounds = row.compute_bounds(pane.results_scroll)
-                        self.assertTrue(valid)
-                        self.assertGreaterEqual(bounds.get_y(), 0)
-                        self.assertLessEqual(bounds.get_y() + bounds.get_height(), pane.results_scroll.get_height())
+                    if mode == "fingerprints":
+                        self.pump_until(
+                            lambda: win._fp_page_scroll.get_height() > 0
+                            and win._fp_results_scroll.get_height() > 0,
+                            "fingerprint page allocation",
+                        )
+                        self.assertEqual((win.get_width(), win.get_height()), (width, height))
+                        self.assertTrue(win._fp_header_scroll.get_mapped())
+                        list_height = win._fp_list.measure(Gtk.Orientation.VERTICAL, -1)[1]
+                        self.assertGreaterEqual(win._fp_results_scroll.get_height(), list_height)
+                        self.assertGreaterEqual(
+                            win._fp_page_scroll.get_vadjustment().get_upper(),
+                            win._fp_page_scroll.get_height(),
+                        )
+                        for row in list(rows.values())[:2]:
+                            valid, bounds = row.compute_bounds(win._fp_list)
+                            self.assertTrue(valid)
+                            self.assertGreater(bounds.get_height(), 0)
+                            self.assertLessEqual(
+                                bounds.get_y() + bounds.get_height(), list_height
+                            )
+                    else:
+                        pane = win._result_panes_by_mode[mode]
+                        self.pump_until(lambda: pane.get_height() > 0 and pane.results_scroll.get_height() > 0, "result allocation")
+                        win._fit_result_panes(mode)
+                        self.pump_until(lambda: pane.results_scroll.get_height() >= pane.results_scroll.get_min_content_height(), "minimum table allocation")
+                        self.assertEqual((win.get_width(), win.get_height()), (width, height))
+                        self.assertGreaterEqual(pane.header_scroll.get_height(), pane.header_scroll.get_min_content_height())
+                        for row in list(rows.values())[:2]:
+                            valid, bounds = row.compute_bounds(pane.results_scroll)
+                            self.assertTrue(valid)
+                            self.assertGreaterEqual(bounds.get_y(), 0)
+                            self.assertLessEqual(bounds.get_y() + bounds.get_height(), pane.results_scroll.get_height())
                     win.destroy()
 
 
@@ -4166,6 +4313,15 @@ class ProvenanceAndActionTests(UITestCase):
         self.assertIn(
             "Rounds: 2", win._provenance["fingerprints"][2].get_text()
         )
+        self.assertEqual(win._provenance["fingerprints"][0].get_text(), "Original test: First")
+        win._capture_snapshot(
+            "fingerprints", "https://first.test/v1", ["model-a"], (("Protocol", "Responses"),)
+        )
+        self.assertEqual(
+            win._provenance["fingerprints"][0].get_text(),
+            "Original test: First · Responses",
+        )
+        self.assertIn("Endpoint: https://first.test/v1", win._provenance["fingerprints"][2].get_text())
         win._queue_active = False
         win._rounds_spin.set_value(7)
         win._selected_models.append("later-model")
@@ -4435,24 +4591,32 @@ class SelectionContrastTests(UITestCase):
             f".{win._window_css_class} entry > text > placeholder "
             "{ opacity: 0.55; font-style: italic; }"
         )
+        progress = (
+            f".{win._window_css_class} progressbar.fingerprint-progress > trough "
+            "{ min-height: 10px; }"
+        )
         with mock.patch.object(win, "_theme_color", side_effect=colors.get), \
                 mock.patch.object(win, "_active_theme_name", return_value="Adwaita"), \
                 mock.patch.object(win._selection_provider, "load_from_string") as load:
             win._refresh_selection_contrast()
             css = load.call_args.args[0]
-            self.assertEqual(css, f"{window.COMPACT_TABS_CSS}\n{placeholder}\n.{win._selection_class} row:selected label {{ color: rgb(0, 0, 0); }}")
+            self.assertEqual(
+                css,
+                f"{window.COMPACT_TABS_CSS}\n{placeholder}\n{progress}\n"
+                f".{win._selection_class} row:selected label {{ color: rgb(0, 0, 0); }}",
+            )
             for listbox in (win._results_list, win._fp_list):
                 self.assertTrue(listbox.has_css_class(win._selection_class))
             colors["theme_selected_bg_color"] = tuple(value / 255 for value in (21, 83, 158))
             win._refresh_selection_contrast()
-            load.assert_called_with(f"{window.COMPACT_TABS_CSS}\n{placeholder}")
+            load.assert_called_with(f"{window.COMPACT_TABS_CSS}\n{placeholder}\n{progress}")
             colors["theme_selected_bg_color"] = None
             win._refresh_selection_contrast()
-            load.assert_called_with(f"{window.COMPACT_TABS_CSS}\n{placeholder}")
+            load.assert_called_with(f"{window.COMPACT_TABS_CSS}\n{placeholder}\n{progress}")
             colors["theme_selected_bg_color"] = (0.0, 0.0, 0.0)
             colors["theme_selected_fg_color"] = None
             win._refresh_selection_contrast()
-            load.assert_called_with(f"{window.COMPACT_TABS_CSS}\n{placeholder}")
+            load.assert_called_with(f"{window.COMPACT_TABS_CSS}\n{placeholder}\n{progress}")
 
 
 
@@ -4462,6 +4626,7 @@ class SelectionContrastTests(UITestCase):
         expected = (
             f"{window.COMPACT_TABS_CSS}\n"
             f".{win._window_css_class} entry > text > placeholder {{ opacity: 0.55; font-style: italic; }}\n"
+            f".{win._window_css_class} progressbar.fingerprint-progress > trough {{ min-height: 10px; }}\n"
             f".{win._window_css_class} scrollbar.vertical slider {{ min-width: 8px; }}\n"
             f".{win._window_css_class} scrollbar.horizontal slider {{ min-height: 8px; }}"
         )
@@ -4987,6 +5152,14 @@ class CloseReviewTests(UITestCase):
         self.assertEqual(dialog.copy_buttons["latency"].get_label(), "Copy speed report")
         self.assertEqual(dialog.copy_buttons["fingerprints"].get_label(), "Copy fingerprint report")
         self.assertTrue(all(button.get_sensitive() for button in dialog.copy_buttons.values()))
+        copy_row = dialog.copy_buttons["latency"].get_parent()
+        self.assertIs(copy_row, dialog.copy_buttons["fingerprints"].get_parent())
+        self.assertEqual(copy_row.get_orientation(), Gtk.Orientation.HORIZONTAL)
+        self.assertEqual(copy_row.get_halign(), Gtk.Align.START)
+        self.assertEqual(copy_row.get_spacing(), 8)
+        for button in dialog.copy_buttons.values():
+            self.assertFalse(button.get_hexpand())
+            self.assertEqual(button.get_halign(), Gtk.Align.FILL)
         for text in ("Your connections and settings are saved.", "cannot be recovered after closing.",
                      "Copy a report first", "prompts, generated text, extra service details, and keys."):
             self.assertIn(text, dialog.warning.get_text())
@@ -5134,15 +5307,42 @@ class FingerprintFindingTests(UITestCase):
         win = self.ready_window(mode="fingerprints")
         self.assertFalse(win._fp_finding_box.get_visible())
         self.render_detection(win, parsed())
-        self.assertEqual(win._fp_finding_heading.get_text(), "selected-model — Top library candidate: Bank-First")
-        self.assertEqual(win._fp_finding_probability.get_text(), "Probability within the fingerprint library: 75%")
-        self.assertFalse(win._fp_calibration_expander.get_expanded())
+        self.assertEqual(
+            win._fp_answer.get_text(),
+            "Likely Bank-First — 75% within the installed library",
+        )
+        self.assertEqual(
+            win._fp_caveat.get_text(),
+            "Within the installed library only; this does not verify the endpoint's identity.",
+        )
         self.assertTrue(win._fp_finding_box.get_visible())
+        self.assertTrue(win._fp_answer.get_visible())
+        self.assertTrue(win._fp_answer.get_wrap())
+        self.assertEqual(win._fp_answer.get_wrap_mode(), Pango.WrapMode.WORD_CHAR)
+        self.assertTrue(win._fp_answer.get_selectable())
+        self.assertTrue(win._fp_caveat.get_visible())
+        self.assertTrue(win._fp_caveat.get_selectable())
+        self.assertFalse(win._fp_details_expander.get_expanded())
+        self.assertEqual(win._fp_details_expander.get_label(), "How this result is calculated")
+        self.assertEqual(
+            win._fp_help_label.get_text(),
+            "• This compares replies with the installed library only; it does not verify the endpoint's identity.\n"
+            "• 75% means the library ranks the top match as about 75% likely among its models — not a guarantee or general accuracy.\n"
+            "• A percentage needs three valid replies in one calibrated round.",
+        )
+        self.assertEqual(win._fp_probability_reason.get_text(), "")
+        self.assertFalse(win._fp_probability_reason.get_visible())
+        self.assertFalse(win._fp_problem_box.get_visible())
+        self.assertFalse(win._fp_failures.get_visible())
+        self.assertFalse(hasattr(win, "_fp_calibration_expander"))
+        details = win._fp_details_expander.get_child()
         for label in (win._fp_found, win._fp_consistency, win._fp_limits, win._fp_next):
             self.assertTrue(label.get_focusable())
             self.assertTrue(label.get_visible())
             self.assertTrue(label.get_wrap())
             self.assertTrue(label.get_selectable())
+            self.assertIn(label, self.descendants(details))
+            self.assertNotIn(win._fp_technical, self.ancestors(label))
         self.assertEqual(win._fp_found.get_text(), "Found: round 1 produced a complete ranking.")
         self.assertEqual(
             win._fp_consistency.get_text(),
@@ -5154,20 +5354,28 @@ class FingerprintFindingTests(UITestCase):
         )
         self.assertNotIn("Bank-First", win._fp_found.get_text())
         self.assertNotIn("75%", win._fp_found.get_text())
-        self.assertEqual(win._evidence_label(parsed()), "Round 1 complete")
+        self.assertEqual(win._evidence_label(parsed()), "Complete")
         complete = parsed([scored_round(1), scored_round(2)])
         found, limits, next_step = win._detection_reading(complete)
         self.assertNotIn("requested rounds produced", limits)
+        self.assertIs(win._fp_finding_box.get_first_child(), win._fp_answer)
+        self.assertIs(win._fp_answer.get_next_sibling(), win._fp_caveat)
+        self.assertIs(win._fp_caveat.get_next_sibling(), win._fp_problem_box)
+        self.assertIs(win._fp_problem_box.get_next_sibling(), win._fp_details_expander)
+        details = win._fp_details_expander.get_child()
+        self.assertIs(details.get_first_child(), win._fp_help_label)
+        self.assertIs(win._fp_help_label.get_next_sibling(), win._fp_probability_reason)
+        self.assertIs(win._fp_probability_reason.get_next_sibling(), win._fp_found)
         self.assertIs(win._fp_found.get_next_sibling(), win._fp_consistency)
         self.assertIs(win._fp_consistency.get_next_sibling(), win._fp_limits)
         self.assertIs(win._fp_limits.get_next_sibling(), win._fp_next)
-        self.assertIs(win._fp_next.get_next_sibling(), win._fp_failures)
-        self.assertIs(win._fp_failures.get_next_sibling(), win._fp_calibration_expander)
-        self.assertIs(win._fp_failures.get_parent(), win._fp_finding_box)
-        self.assertNotIn(win._result_panes_by_mode["fingerprints"], self.ancestors(win._fp_next))
+        self.assertIsNone(win._fp_next.get_next_sibling())
+        self.assertNotIn("fingerprints", win._result_panes_by_mode)
         win._on_detection_selected(win._fp_list, None)
         self.assertFalse(win._fp_finding_box.get_visible())
         self.assertEqual(win._fp_consistency.get_text(), "")
+        self.assertEqual(win._fp_answer.get_text(), "")
+        self.assertEqual(win._fp_caveat.get_text(), "")
 
     def test_cross_round_consistency_wording(self):
         win = self.ready_window(mode="fingerprints")
@@ -5194,22 +5402,100 @@ class FingerprintFindingTests(UITestCase):
         win = self.ready_window(mode="fingerprints")
         partial = scored_round(label="Partial sample ranking")
         partial["analysis"]["used_outputs"] = 1
-        for result, heading in (
-            (parsed([partial]), "Top library candidate: Bank-First"),
-            (parsed([scored_round(label="Uncalibrated ranking")]), "Top library candidate: Bank-First"),
-            (parsed([scored_round(label="Not like a language model reply")]), "No usable identity evidence"),
-            (parsed([]), "No candidate ranking"),
-        ):
+        cases = (
+            (parsed([partial]),
+             "Possible match: Bank-First",
+             "No percentage: only some replies in this round were valid. This compares only "
+             "the installed library and does not verify identity.",
+             "No percentage because only 1 of 3 replies in that round were valid."),
+            (parsed([scored_round(label="Uncalibrated ranking")]),
+             "Possible match: Bank-First",
+             "No percentage: this round was not calibrated. This compares only the installed "
+             "library and does not verify identity.",
+             "No percentage because this round was not calibrated."),
+            (parsed([scored_round(label="Not like a language model reply")]),
+             "No usable model match",
+             "The replies did not look like normal model output. This does not verify the "
+             "endpoint's identity.",
+             "No percentage because the replies did not look like normal model output."),
+            (parsed([]),
+             "No model match could be scored from these replies",
+             "Check that the endpoint returns usable replies, then try again.",
+             "No percentage because no round produced a usable ranking."),
+        )
+        for result, answer, caveat, reason in cases:
             with self.subTest(status=result.evidence_status):
                 self.render_detection(win, result)
-                self.assertEqual(win._fp_finding_heading.get_text(), "selected-model — " + heading)
-                self.assertEqual(
-                    win._fp_finding_probability.get_text(),
-                    "Probability within the fingerprint library: unavailable. It needs three valid samples and a calibrated ranking.",
+                self.assertEqual(win._fp_answer.get_text(), answer)
+                self.assertEqual(win._fp_caveat.get_text(), caveat)
+                self.assertEqual(win._fp_probability_reason.get_text(), reason)
+                self.assertTrue(win._fp_probability_reason.get_visible())
+                self.assertNotIn(
+                    "%",
+                    " ".join((
+                        win._fp_answer.get_text(),
+                        win._fp_caveat.get_text(),
+                        win._fp_found.get_text(),
+                        win._fp_limits.get_text(),
+                        win._fp_next.get_text(),
+                    )),
                 )
-                self.assertNotIn("%", " ".join((win._fp_found.get_text(), win._fp_limits.get_text(), win._fp_next.get_text())))
                 if result.evidence_status == "No identified reply":
-                    self.assertNotIn("Bank-First", win._fp_finding_heading.get_text())
+                    self.assertNotIn("Bank-First", win._fp_answer.get_text())
+                    row = win._fp_list.get_row_at_index(0).get_child()
+                    self.assertEqual(row.get_child_at(2, 0).get_text(), window.DASH)
+                    self.assertEqual(row.get_child_at(3, 0).get_text(), "Not usable yet")
+
+    def test_failure_answer_plain_cause_and_raw_error_only_in_technical_details(self):
+        win = self.ready_window(mode="fingerprints")
+        result = parsed([no_score_round(1, "HTTP 401: denied")], cancelled=True)
+        detail = self.render_detection(win, result)
+        self.assertEqual(
+            win._fp_answer.get_text(),
+            "No result — the service rejected the API key or its permissions.",
+        )
+        self.assertEqual(
+            win._fp_caveat.get_text(),
+            "Completed evidence is kept below; see What went wrong.",
+        )
+        self.assertEqual(win._fp_problem_heading.get_text(), "What went wrong")
+        self.assertEqual(
+            win._fp_failures.get_text(),
+            "The service rejected the API key or its permissions.\n"
+            "Detection was stopped; completed replies are kept.",
+        )
+        self.assertNotIn("HTTP 401", win._fp_answer.get_text())
+        self.assertNotIn("HTTP 401", win._fp_failures.get_text())
+        self.assertNotIn("HTTP 401", win._fp_caveat.get_text())
+        self.assertIn("HTTP 401: denied", detail)
+        self.assertIn("Detection was stopped; completed rounds are retained.", detail)
+        self.assertTrue(win._fp_problem_box.get_visible())
+        self.assertTrue(win._fp_failures.get_visible())
+        self.assertNotIn(win._fp_technical, self.ancestors(win._fp_failures))
+        self.assertIn(win._fp_finding_box, self.ancestors(win._fp_failures))
+        self.assertNotIn(win._fp_details_expander, self.ancestors(win._fp_failures))
+
+    def test_stopped_without_result_and_no_ranking_answers(self):
+        win = self.ready_window(mode="fingerprints")
+        stopped = parsed([], cancelled=True)
+        self.render_detection(win, stopped)
+        self.assertEqual(win._fp_answer.get_text(),
+                         "Detection was stopped before a model could be identified")
+        self.assertEqual(win._fp_caveat.get_text(), "Completed evidence is kept below.")
+        self.assertFalse(win._fp_problem_box.get_visible())
+        self.assertFalse(win._fp_failures.get_visible())
+        self.assertEqual(win._fp_failures.get_text(), "")
+        unknown = replace(parsed([]), error="socket closed")
+        self.render_detection(win, unknown)
+        self.assertEqual(
+            win._fp_answer.get_text(),
+            "No result — some detection work failed without a reported cause.",
+        )
+        self.assertIn("Some detection work failed without a reported cause.",
+                      win._fp_failures.get_text())
+        self.assertIn("Error: socket closed", self.buffer_text(win._fp_detail_buffer))
+        self.assertNotIn("socket closed", win._fp_failures.get_text())
+        self.assertNotIn("socket closed", win._fp_answer.get_text())
 
 
 
@@ -5647,10 +5933,10 @@ class RemainingCritiqueRegressionTests(UITestCase):
         win._rebuild_results()
         for mode, buttons in win._result_actions.items():
             run, change, back, copy = buttons
-            copy_label = "Copy speed report" if mode == "latency" else "Copy results"
+            copy_label = "Copy speed report" if mode == "latency" else "Copy fingerprint report"
             self.assertEqual([button.get_label() for button in buttons],
                              ["Replace results and run", "Change models", "Back to Setup", copy_label])
-            self.assertEqual(run.has_css_class("destructive-action"), mode == "latency")
+            self.assertTrue(run.has_css_class("destructive-action"))
             error_color = win._theme_color("error_color")
             if error_color is not None:
                 self.assertIn("button.destructive-action", win._selection_provider.to_string())
@@ -5668,20 +5954,31 @@ class RemainingCritiqueRegressionTests(UITestCase):
             self.assertIs(row.get_first_child(), copy)
             self.assertIs(copy.get_next_sibling(), win._copy_feedback[mode])
             self.assertIs(win._copy_feedback[mode].get_next_sibling(), change)
-            page = win._stack.get_child_by_name("results" if mode == "latency" else "fingerprints")
-            children = []
-            child = page.get_first_child()
-            while child is not None:
-                children.append(child)
-                child = child.get_next_sibling()
-            stack = win._results_content_stack if mode == "latency" else win._fp_content_stack
-            self.assertLess(children.index(stack), children.index(win._provenance[mode][0]))
-            self.assertLess(children.index(win._provenance[mode][0]), children.index(row))
-            self.assertIs(win._session_notes[mode].get_next_sibling(), row)
             if mode == "latency":
+                page = win._stack.get_child_by_name("results")
+                children = []
+                child = page.get_first_child()
+                while child is not None:
+                    children.append(child)
+                    child = child.get_next_sibling()
+                stack = win._results_content_stack
+                self.assertLess(children.index(stack), children.index(win._provenance[mode][0]))
+                self.assertLess(children.index(win._provenance[mode][0]), children.index(row))
+                self.assertIs(win._session_notes[mode].get_next_sibling(), row)
                 separator = win._context_separators[mode]
                 self.assertTrue(separator.get_visible())
                 self.assertIs(separator.get_next_sibling(), win._provenance[mode][0])
+            else:
+                content = win._result_contents["fingerprints"]
+                self.assertIs(row.get_parent(), content)
+                self.assertIs(win._session_notes[mode].get_next_sibling(), row)
+                order = []
+                child = content.get_first_child()
+                while child is not None:
+                    order.append(child)
+                    child = child.get_next_sibling()
+                self.assertLess(order.index(win._fp_technical), order.index(win._provenance[mode][0]))
+                self.assertLess(order.index(win._provenance[mode][0]), order.index(row))
         win._stack.set_visible_child_name("results")
         win.set_default_size(820, 600)
         win.present()

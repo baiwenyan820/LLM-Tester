@@ -4,6 +4,7 @@ Rotated history from `activeContext.md`. NOT read at session start — open only
 investigating a specific past decision.
 
 ## 2026-12-20
+- Overhauled GTK4 Setup with the three-step accordion, saved connections, plain-language copy, Test settings summaries, persistent scrollbars, status/validation feedback, shortcuts, regression tests, and README/glossary updates; no commit created.
 - Made the manual fingerprint check available at idle, removed update-pending gating, and updated status/README copy; kept read-only startup checks and busy/close guards.
 
 ## 2026-12-19
