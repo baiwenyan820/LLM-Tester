@@ -216,13 +216,14 @@ detection places its `Model queue` / `Queue history` disclosure directly below
 the status line, next to a taller progress bar with its count beside it (for
 example, `1 of 2 models finished`). Running status reads plainly, such as
 `Testing beta-model — round 1 of 2 · 14s`, and terminal status distinguishes
-stopped, failed, and finished work. When the queue stops, its disclosure
+stopped, failed, and finished work. Completed status also names errors, for
+example `Finished: 5 models · 1 finished with errors.` When the queue stops, its disclosure
 collapses to a summary using compact plain counts such as
 `Queue history — 1 finished · 1 finished with errors · 1 stopped (1 with errors) · 1 not run`.
 Opening `Queue history` keeps each model's terminal detail, including models not
 run after an interruption; fingerprint rows use plain outcomes such as
-`Finished · 2/2 rounds ranked.`, `Stopped · 1/2 rounds ranked.`, and
-`Finished with errors · 1/2 rounds ranked · the service is limiting requests.`,
+`Finished · 2 of 2 rounds ranked.`, `Stopped · 1 of 2 rounds ranked.`, and
+`Finished with errors · 1 of 2 rounds ranked · the service is limiting requests.`,
 while missing results read `Not run`, `Stopped · no result returned.`, or
 `Finished with errors · no result returned.`. Speed comparison uses the same
 compact count style and plain outcomes such as `The run succeeded.`,
@@ -243,21 +244,31 @@ For `Not usable yet`, the match cell shows `—` rather than leaking a candidate
 available; otherwise it shows `—`. Failed and Stopped are execution outcomes, so
 retained scored evidence can remain available after a later failure or stop.
 
-The selected-model card leads with a plain answer and one caveat. A calibrated
-complete ranking reads, for example, `Likely Alpha-First — 75% within the
-installed library` with the caveat that this is within the installed library
-only and does not verify the endpoint's identity. Partial or uncalibrated
-rankings read `Possible match: ...` without a percentage, explaining whether
-replies were invalid or the round was uncalibrated. No usable match reads
-`No usable model match`; failures and stops read `No result — ...` or
-`Detection was stopped before a model could be identified`. A `What went wrong`
-block appears only when there are failures and lists plain causes without raw
-HTTP codes or error prose; a stop with no failure leaves it hidden. The collapsed `How this result is calculated`
-disclosure contains three short help bullets, the state-specific reason no
-percentage is shown when applicable, and the detailed `Found`, cross-round
-consistency, `Limits`, and `Next` lines. Only calibrated complete rankings show
-a percentage; other states are not probabilities. Fewer scored rounds than
-requested remain explicit. Stopped or failed work keeps completed evidence.
+The selected-model card starts with `Model: <name>`, then leads with a plain
+answer and one caveat. A calibrated complete ranking reads, for example,
+`Likely Alpha-First — 75% within the installed library` with the caveat that
+this is within the installed library only and does not verify the endpoint's
+identity. Partial or uncalibrated rankings read `Possible match: ...` without a
+percentage; the uncalibrated caveat says the library could not calculate one
+from this round's scores. No usable match reads `No usable model match`. A
+failure with no ranked round reads `No result this time` with a caveat naming
+the action, such as `Nothing was ranked for this model. Wait, then choose
+Replace results and run.`; a stopped model with no ranked round reads
+`Detection was stopped before a model could be identified` with a caveat
+telling the user to choose Replace results and run to try again. Failed cards
+never claim completed evidence is kept when nothing was ranked. A `What went
+wrong` block appears only when there are failures and lists each plain cause
+once without raw HTTP codes or error prose; a stop with no failure leaves it
+hidden. The collapsed `How this result is calculated` disclosure contains
+three help bullets defining the percentage, the need for all three usable
+replies in a calibratable round, and the table labels `Partial` and
+`Uncalibrated`, plus the state-specific reason no percentage is shown when
+applicable, and the detailed `Found`, cross-round consistency, `Limits`, and
+`Next` lines. When no round ranked, the caveat carries the next step and the
+duplicate `Next` line stays hidden. Only calibrated complete rankings show a
+percentage; other states are not probabilities. Fewer scored rounds than
+requested remain explicit. Stopped or failed work keeps completed evidence
+only when a round actually ranked.
 Raw detector terminology, scores, HTTP statuses, errors, and every round's
 returned candidate ranking stay in the collapsed `Technical details`
 disclosure. Failures, including HTTP 401 and 403, are recorded for the current

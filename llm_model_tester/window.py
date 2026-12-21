@@ -1141,6 +1141,9 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fp_finding_box.add_css_class("card")
         for side in ("top", "bottom", "start", "end"):
             getattr(self._fp_finding_box, f"set_margin_{side}")(8)
+        self._fp_model = self._caption("")
+        self._fp_model.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self._fp_model.set_selectable(True)
         self._fp_answer = self._section_label("")
         self._fp_answer.set_wrap(True)
         self._fp_answer.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
@@ -1162,9 +1165,9 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fp_details_expander.set_expanded(False)
         details_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self._fp_help_label = self._caption(
-            "• This compares replies with the installed library only; it does not verify the endpoint's identity.\n"
-            "• 75% means the library ranks the top match as about 75% likely among its models — not a guarantee or general accuracy.\n"
-            "• A percentage needs three valid replies in one calibrated round."
+            "• Compares replies from one round with the models in the installed fingerprint library.\n"
+            "• A percentage is the library's estimate for the top match among its models, not general accuracy.\n"
+            "• A percentage appears only when all three replies in a round were usable and the library can calibrate that round. Partial means some replies were unusable; Uncalibrated means the round could not be calibrated."
         )
         self._fp_probability_reason = self._caption("")
         self._fp_probability_reason.set_selectable(True)
@@ -1186,6 +1189,7 @@ class MainWindow(Gtk.ApplicationWindow):
             widget.set_focusable(True)
         self._fp_details_expander.set_child(details_box)
 
+        self._fp_finding_box.append(self._fp_model)
         self._fp_finding_box.append(self._fp_answer)
         self._fp_finding_box.append(self._fp_caveat)
         self._fp_finding_box.append(self._fp_problem_box)
@@ -1291,7 +1295,7 @@ class MainWindow(Gtk.ApplicationWindow):
         empty.append(button)
         stack.add_named(empty, "empty")
         waiting = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        waiting.set_valign(Gtk.Align.CENTER)
+        waiting.set_valign(Gtk.Align.START if mode == "fingerprints" else Gtk.Align.CENTER)
         message = ("Waiting for the first run to finish. Completed runs and partial responses are kept if you stop."
                    if mode == "latency" else
                    "Results appear as each model finishes. You can stop anytime and keep what has completed.")
@@ -1373,9 +1377,12 @@ class MainWindow(Gtk.ApplicationWindow):
         row.get_child().get_last_child().set_text(state)
         row.update_property([Gtk.AccessibleProperty.LABEL], [f"{model}: {state}"])
 
+    def _rounds_ranked_text(self, result: ModelDetection) -> str:
+        return f"{result.scored_rounds} of {_count_text(result.requested_rounds, 'round')} ranked"
+
     def _fingerprint_outcome(self, result: ModelDetection) -> tuple[str, bool]:
         round_errored = any(round_.error or round_.sample_errors for round_ in result.rounds)
-        rounds = f"{result.scored_rounds}/{result.requested_rounds} rounds ranked"
+        rounds = self._rounds_ranked_text(result)
         if result.cancelled:
             return f"Stopped · {rounds}.", round_errored
         errored = bool(result.error or round_errored)
@@ -2080,7 +2087,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 "replies in that round were valid."
             )
         if result.evidence_status == "Uncalibrated ranking":
-            return "No percentage because this round was not calibrated."
+            return "No percentage because the library could not calculate one from this round's scores."
         if result.evidence_status == "No identified reply":
             return "No percentage because the replies did not look like normal model output."
         return "No percentage because no calibrated ranking is available."
@@ -2104,8 +2111,8 @@ class MainWindow(Gtk.ApplicationWindow):
             if result.evidence_status == "Uncalibrated ranking":
                 return (
                     f"Possible match: {display_name}",
-                    "No percentage: this round was not calibrated. This compares only the installed "
-                    "library and does not verify identity.",
+                    "No percentage: the library could not calculate one from this round's scores. "
+                    "This compares only the installed library and does not verify identity.",
                 )
             if result.evidence_status == "No identified reply":
                 return (
@@ -2114,16 +2121,22 @@ class MainWindow(Gtk.ApplicationWindow):
                     "endpoint's identity.",
                 )
         causes = _plain_detection_status(result)
-        if result.http_statuses or result.stalled or result.error_texts:
-            if causes:
-                return (
-                    f"No result — {causes[0].rstrip('.')}.",
-                    "Completed evidence is kept below; see What went wrong.",
+        if (result.http_statuses or result.stalled or result.error_texts) and causes:
+            if result.http_statuses:
+                action = self._detection_recovery_action(result.http_statuses)
+                action += self._responses_retry_hint(
+                    "fingerprints", statuses=set(result.http_statuses)
                 )
+            elif result.stalled:
+                action = ("Check the endpoint or raise Stop if no data arrives (s) in Setup, "
+                          "then choose Replace results and run.")
+            else:
+                action = "Review Technical details, fix the cause, then choose Replace results and run."
+            return "No result this time", f"Nothing was ranked for this model. {action}"
         if result.cancelled:
             return (
                 "Detection was stopped before a model could be identified",
-                "Completed evidence is kept below.",
+                "Nothing was ranked for this model. Choose Replace results and run to try again.",
             )
         return (
             "No model match could be scored from these replies",
@@ -2132,12 +2145,14 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _clear_fingerprint_finding(self) -> None:
         self._fp_finding_box.set_visible(False)
+        self._fp_model.set_text("")
         self._fp_answer.set_text("")
         self._fp_caveat.set_text("")
         self._fp_probability_reason.set_text("")
         self._fp_probability_reason.set_visible(False)
         for label in (self._fp_found, self._fp_consistency, self._fp_limits, self._fp_next):
             label.set_text("")
+        self._fp_next.set_visible(True)
         self._fp_failures.set_text("")
         self._fp_failures.set_visible(False)
         self._fp_problem_box.set_visible(False)
@@ -2231,6 +2246,7 @@ class MainWindow(Gtk.ApplicationWindow):
         result = next(item for item in self._detection_results if item.model == row.model_name)
         ans = self._answer_and_caveat(result)
         answer, caveat = ans
+        self._fp_model.set_text(f"Model: {result.model}")
         self._fp_answer.set_text(answer)
         self._fp_caveat.set_text(caveat)
         self._fp_finding_box.set_visible(True)
@@ -2241,7 +2257,9 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fp_found.set_text(found)
         self._fp_consistency.set_text(self._cross_round_consistency(result))
         self._fp_limits.set_text(limits)
-        self._fp_next.set_text(next_step)
+        ranked = result.latest_scored_round is not None
+        self._fp_next.set_text(next_step if ranked else "")
+        self._fp_next.set_visible(ranked)
         causes = _plain_detection_status(result)
         if result.cancelled and not (result.http_statuses or result.stalled or result.error_texts):
             causes = ()
@@ -2277,7 +2295,9 @@ class MainWindow(Gtk.ApplicationWindow):
             lines.append("No rounds were returned.")
         self._fp_detail_buffer.set_text("\n".join(lines))
         if not self._fp_auto_selecting and self._fp_finding_box.get_mapped():
-            self._announce_status(f"{answer}. {caveat}" if caveat else answer)
+            self._announce_status(
+                f"{result.model}: {answer}. {caveat}" if caveat else f"{result.model}: {answer}"
+            )
 
     def _detection_found(self, result: ModelDetection) -> str:
         latest = result.latest_scored_round
@@ -2286,40 +2306,51 @@ class MainWindow(Gtk.ApplicationWindow):
                     f"{_count_text(result.requested_rounds, 'requested round')}.")
         label = {
             "Complete ranking": "a complete ranking",
-            "Partial ranking": "a partial ranking",
+            "Partial ranking": "a ranking from some usable replies",
+            "Uncalibrated ranking": "a ranking without a percentage",
             "No identified reply": "a ranking, but the replies did not look like normal language-model output",
-        }.get(result.evidence_status, "an uncalibrated ranking")
+        }.get(result.evidence_status, "a ranking without a percentage")
         return f"Found: round {latest.index} produced {label}."
 
     def _detection_limits(self, result: ModelDetection) -> str:
         latest = result.latest_scored_round
         if latest is None:
             return "Limits: without a ranked round there is no fingerprint evidence for this model."
-        limits = ("Limits: that ranking is not identity evidence; it compares only the models in the fingerprint library and does not verify the endpoint's identity."
-                  if result.evidence_status == "No identified reply" else
-                  "Limits: this compares only the models in the fingerprint library and does not verify the endpoint's identity.")
+        limits = "Limits: this result covers only models in the fingerprint library."
         if result.scored_rounds < result.requested_rounds:
             limits += (f" Only {result.scored_rounds} of "
                        f"{_count_text(result.requested_rounds, 'requested round')} produced a ranking.")
         return limits
 
+    def _detection_recovery_action(self, statuses: frozenset[int]) -> str:
+        if statuses & {401, 403}:
+            return "Check the key and access in Setup, then choose Replace results and run."
+        if 429 in statuses:
+            return "Wait, then choose Replace results and run."
+        if any(status >= 500 for status in statuses):
+            return ("Retry later; if it keeps failing, check the connection, then choose Replace results "
+                    "and run.")
+        if 404 in statuses:
+            return "Check the Base URL and Protocol in Setup, then choose Replace results and run."
+        if 400 in statuses:
+            return "Review Protocol and the round settings, then choose Replace results and run."
+        return ("Review the errors in Technical details, then check the endpoint and Protocol in Setup, "
+                "then choose Replace results and run.")
+
     def _detection_recovery(self, statuses: frozenset[int]) -> str:
         if statuses & {401, 403}:
-            return ("Next: the service rejected the API key or its permissions. Check the key and access "
-                    "in Setup, then choose Replace results and run.")
-        if 429 in statuses:
-            return "Next: the service is limiting requests. Wait, then choose Replace results and run."
-        if any(status >= 500 for status in statuses):
-            return ("Next: the service reported a server error. Retry later; if it keeps failing, check the "
-                    "connection, then choose Replace results and run.")
-        if 404 in statuses:
-            return ("Next: the service did not find the request path. Check the Base URL and Protocol in "
-                    "Setup, then choose Replace results and run.")
-        if 400 in statuses:
-            return ("Next: the service rejected the request. Review Protocol and the round settings, then "
-                    "choose Replace results and run.")
-        return ("Next: the request failed. Review the errors in Technical details, then check the "
-                "endpoint and Protocol in Setup, then choose Replace results and run.")
+            cause = "the service rejected the API key or its permissions"
+        elif 429 in statuses:
+            cause = "the service is limiting requests"
+        elif any(status >= 500 for status in statuses):
+            cause = "the service reported a server error"
+        elif 404 in statuses:
+            cause = "the service did not find the request path"
+        elif 400 in statuses:
+            cause = "the service rejected the request"
+        else:
+            cause = "the request failed"
+        return f"Next: {cause}. {self._detection_recovery_action(statuses)}"
 
     def _detection_next(self, result: ModelDetection) -> str:
         latest = result.latest_scored_round
@@ -2422,7 +2453,7 @@ class MainWindow(Gtk.ApplicationWindow):
             if result is not None:
                 self._detection_results.append(result)
                 self._rebuild_fingerprints()
-                activity = f"{result.scored_rounds} of {result.requested_rounds} rounds ranked"
+                activity = self._rounds_ranked_text(result)
                 if result.error or result.cancelled or result.error_texts:
                     causes = _plain_detection_status(result)
                     if causes:
@@ -2446,6 +2477,13 @@ class MainWindow(Gtk.ApplicationWindow):
                 )
             else:
                 message = f"Finished: {_count_text(progress.completed, 'model')}."
+                errors = sum(
+                    1 for state in self._waiting_states["fingerprints"].values()
+                    if state.startswith("Finished with errors")
+                )
+                if errors:
+                    message = (f"Finished: {_count_text(progress.completed, 'model')} · "
+                               f"{errors} finished with errors.")
             self._fp_status.set_text(message)
             self._detection_started = None
             self._detection_activity = ""
@@ -3391,6 +3429,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 changes.append((name, "Changed" if long_value else _format_setting_value(before),
                                 "Changed — see complete current and original settings below." if long_value else _format_setting_value(after)))
             review = "" if changes else "Setup matches the original test."
+        preview_labels: list[Gtk.Label] = []
         if changes:
             fields.append(self._section_label("Changes from the original test"))
             dialog.current_preview = Gtk.Grid(column_spacing=16, row_spacing=12)
@@ -3403,6 +3442,9 @@ class MainWindow(Gtk.ApplicationWindow):
                     label.set_width_chars(1)
                     label.set_hexpand(True)
                     label.set_selectable(row_index > 0 and values[0] not in hidden)
+                    if label.get_selectable():
+                        preview_labels.append(label)
+                        label.select_region(0, 0)
                     if row_index == 0:
                         label.add_css_class("heading")
                     dialog.current_preview.attach(label, column, row_index, 1, 1)
@@ -3456,6 +3498,18 @@ class MainWindow(Gtk.ApplicationWindow):
         self._replacement_pending = True
         self._update_controls()
         dialog.present()
+        for label in preview_labels:
+            label.select_region(0, 0)
+
+        def clear_preview_selection() -> bool:
+            if self._replacement_dialog is not dialog:
+                return GLib.SOURCE_REMOVE
+            for label in preview_labels:
+                if label.get_parent() is not None:
+                    label.select_region(0, 0)
+            return GLib.SOURCE_REMOVE
+
+        GLib.idle_add(clear_preview_selection)
         dialog.cancel_button.grab_focus()
 
     def _finish_replacement(self, dialog: Gtk.Window, accepted: bool) -> None:

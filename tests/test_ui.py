@@ -1726,6 +1726,12 @@ class EmptyStateTests(UITestCase):
         win._rebuild_results()
         win._rebuild_fingerprints()
         self.assertEqual(win._results_content_stack.get_visible_child_name(), "waiting")
+        self.assertEqual(win._results_waiting.get_valign(), Gtk.Align.CENTER)
+        self.assertEqual(win._fp_waiting.get_valign(), Gtk.Align.START)
+        self.assertEqual(
+            win._results_content_stack.get_child_by_name("empty").get_valign(),
+            Gtk.Align.CENTER,
+        )
         self.assertEqual(win._stack.get_page(win._stack.get_child_by_name("results")).get_title(), "Speed comparison results")
         self.assertIsNotNone(self.find_label(
             win._results_content_stack.get_child_by_name("waiting"),
@@ -2097,7 +2103,7 @@ class InterpretationTests(UITestCase):
         self.assertNotIn("Bank-First", found)
         self.assertNotIn("75%", found)
         self.assertIn("Only 1 of 2 requested rounds produced a ranking.", limits)
-        self.assertIn("Limits: this compares only the models in the fingerprint library and does not verify the endpoint's identity.", limits)
+        self.assertIn("Limits: this result covers only models in the fingerprint library.", limits)
         self.assertEqual(next_step, "Next: treat this as a lead, not proof of identity.")
 
     def test_table_labels_use_plain_language_and_keep_reports_canonical(self) -> None:
@@ -2225,8 +2231,8 @@ class InterpretationTests(UITestCase):
         result = parsed([round_])
         self.assertEqual(result.evidence_status, "Partial ranking")
         found, limits, next_step = win._detection_reading(result)
-        self.assertEqual(found, "Found: round 1 produced a partial ranking.")
-        self.assertIn("Limits: this compares only the models", limits)
+        self.assertEqual(found, "Found: round 1 produced a ranking from some usable replies.")
+        self.assertIn("Limits: this result covers only models in the fingerprint library.", limits)
         self.assertEqual(
             next_step,
             "Next: only 1 of 3 replies in that round were valid; review What went wrong or Technical details, "
@@ -2255,7 +2261,7 @@ class InterpretationTests(UITestCase):
         result = parsed([scored_round(label="Not like a language model reply")])
         found, limits, next_step = win._detection_reading(result)
         self.assertEqual(found, "Found: round 1 produced a ranking, but the replies did not look like normal language-model output.")
-        self.assertTrue(limits.startswith("Limits: that ranking is not identity evidence;"))
+        self.assertTrue(limits.startswith("Limits: this result covers only models in the fingerprint library."))
         self.assertIn("Only 1 of 2 requested rounds produced a ranking.", limits)
         self.assertEqual(next_step, "Next: check the endpoint and Protocol in Setup, then choose Replace results and run.")
 
@@ -2263,8 +2269,8 @@ class InterpretationTests(UITestCase):
         win = self.ready_window(mode="fingerprints")
         result = parsed([scored_round(label="Uncalibrated ranking")])
         found, limits, next_step = win._detection_reading(result)
-        self.assertEqual(found, "Found: round 1 produced an uncalibrated ranking.")
-        self.assertIn("Limits: this compares only the models", limits)
+        self.assertEqual(found, "Found: round 1 produced a ranking without a percentage.")
+        self.assertIn("Limits: this result covers only models in the fingerprint library.", limits)
         self.assertIn("Only 1 of 2 requested rounds produced a ranking.", limits)
         self.assertEqual(next_step, "Next: treat this as a lead only, not a probability.")
         self.assertNotIn("%", " ".join((found, limits, next_step)))
@@ -2291,7 +2297,7 @@ class InterpretationTests(UITestCase):
         self.assertEqual(result.calibrated_probability, 0.75)
         found, limits, next_step = win._detection_reading(result)
         self.assertEqual(found, "Found: round 1 produced a complete ranking.")
-        self.assertIn("Limits: this compares only the models", limits)
+        self.assertIn("Limits: this result covers only models in the fingerprint library.", limits)
         self.assertIn("Only 1 of 2 requested rounds produced a ranking.", limits)
         self.assertEqual(next_step, "Next: treat this as a lead, not proof of identity.")
 
@@ -2368,7 +2374,7 @@ class InterpretationTests(UITestCase):
                                         win._fp_found.get_text(), win._fp_limits.get_text(),
                                         win._fp_next.get_text())))
         self.assertEqual(win._fp_probability_reason.get_text(),
-                         "No percentage because this round was not calibrated.")
+                         "No percentage because the library could not calculate one from this round's scores.")
         self.assertTrue(win._fp_probability_reason.get_visible())
 
         round_ = scored_round(label="Partial sample ranking")
@@ -2450,7 +2456,7 @@ class InterpretationTests(UITestCase):
                     self.assertIn("Unavailable", grid.get_child_at(4, 0).get_tooltip_text())
                     self.assertEqual(win._fp_answer.get_text(), "Possible match: Bank-First")
                     self.assertEqual(win._fp_probability_reason.get_text(),
-                                     "No percentage because this round was not calibrated.")
+                                     "No percentage because the library could not calculate one from this round's scores.")
                     self.assertTrue(win._fp_probability_reason.get_visible())
                 else:
                     self.assertEqual(
@@ -2648,11 +2654,12 @@ class InterpretationTests(UITestCase):
         win._detection_results = [parsed()]
         win._rebuild_fingerprints()
         win._on_detection_selected(win._fp_list, win._fp_list.get_row_at_index(0))
-        labels = (win._fp_answer, win._fp_caveat, win._fp_probability_reason,
+        labels = (win._fp_model, win._fp_answer, win._fp_caveat, win._fp_probability_reason,
                   win._fp_found, win._fp_consistency, win._fp_limits, win._fp_next,
                   win._fp_failures)
-        for label in (win._fp_answer, win._fp_caveat, win._fp_found, win._fp_consistency,
-                      win._fp_limits, win._fp_next):
+        self.assertEqual(win._fp_model.get_text(), "Model: selected-model")
+        for label in (win._fp_model, win._fp_answer, win._fp_caveat, win._fp_found,
+                      win._fp_consistency, win._fp_limits, win._fp_next):
             self.assertTrue(label.get_text())
         self.assertEqual(win._fp_probability_reason.get_text(), "")
         self.assertEqual(win._fp_failures.get_text(), "")
@@ -2749,10 +2756,22 @@ class ProgressAndStatusTests(UITestCase):
                 self.assertFalse(win._queue_active)
                 self.assertFalse(win._fp_progress.get_visible())
                 self.assertEqual(win._fp_progress.get_fraction(), 1.0)
-                self.assertEqual(win._fp_status.get_text(), "Finished: 2 models.")
+                self.assertEqual(
+                    win._fp_status.get_text(),
+                    "Finished: 2 models · 1 finished with errors.",
+                )
                 self.assertEqual(
                     win._queue_disclosures["fingerprints"].get_label_widget().get_text(),
                     "Queue history — 1 finished · 1 finished with errors",
+                )
+                self.assertEqual(
+                    win._waiting_rows["fingerprints"]["model-a"].get_child().get_last_child().get_text(),
+                    "Finished with errors · 0 of 2 rounds ranked · "
+                    "The service rejected the API key or its permissions.",
+                )
+                self.assertEqual(
+                    win._waiting_rows["fingerprints"]["model-b"].get_child().get_last_child().get_text(),
+                    "Finished · 1 of 2 rounds ranked.",
                 )
                 for index, model in enumerate(calls):
                     row = win._fp_list.get_row_at_index(index)
@@ -2760,12 +2779,15 @@ class ProgressAndStatusTests(UITestCase):
                     win._fp_list.select_row(row)
                     win._on_detection_selected(win._fp_list, row)
                     if index == 0:
-                        self.assertIn("No result — the service rejected the API key or its permissions.",
-                                      win._fp_answer.get_text())
+                        self.assertEqual(win._fp_model.get_text(), "Model: model-a")
+                        self.assertEqual(win._fp_answer.get_text(), "No result this time")
                         self.assertIn("The service rejected the API key or its permissions",
                                       win._fp_failures.get_text())
                         self.assertTrue(win._fp_failures.get_visible())
-                        self.assertIn("Check the key and access", win._fp_next.get_text())
+                        self.assertIn("Check the key and access", win._fp_caveat.get_text())
+                        self.assertNotIn("Completed evidence is kept", win._fp_caveat.get_text())
+                        self.assertEqual(win._fp_next.get_text(), "")
+                        self.assertFalse(win._fp_next.get_visible())
                         self.assertNotIn(f"HTTP {status}", win._fp_answer.get_text())
                         self.assertNotIn(f"HTTP {status}", win._fp_failures.get_text())
                         self.assertIn(f"HTTP {status}: denied", self.buffer_text(win._fp_detail_buffer))
@@ -2970,7 +2992,7 @@ class ProgressAndStatusTests(UITestCase):
                 result=replace(parsed(), model="model-a"),
             )
         )
-        self.assertEqual(states["model-a"], "Finished · 1/2 rounds ranked.")
+        self.assertEqual(states["model-a"], "Finished · 1 of 2 rounds ranked.")
         self.assertEqual(win._fp_progress.get_text(), "1 of 2 models finished")
         self.assertEqual(
             win._fp_content_stack.get_visible_child_name(), "content"
@@ -2991,7 +3013,7 @@ class ProgressAndStatusTests(UITestCase):
             win._handle_detection_progress(
                 DetectionProgress("queue_done", reason="stopped", completed=1, total=2)
             )
-        self.assertEqual(states["model-a"], "Finished · 1/2 rounds ranked.")
+        self.assertEqual(states["model-a"], "Finished · 1 of 2 rounds ranked.")
         self.assertEqual(states["model-b"], "Stopped · no result returned.")
         self.assertFalse(win._fp_progress.get_visible())
         self.assertFalse(win._queue_active)
@@ -3022,7 +3044,7 @@ class ProgressAndStatusTests(UITestCase):
         )
         self.assertEqual(
             win._waiting_states["fingerprints"]["model-a"],
-            "Finished with errors · 0/2 rounds ranked · Some detection work failed without a reported cause.",
+            "Finished with errors · 0 of 2 rounds ranked · Some detection work failed without a reported cause.",
         )
         with self.accessible_calls() as calls:
             win._handle_detection_progress(
@@ -3053,7 +3075,7 @@ class ProgressAndStatusTests(UITestCase):
         )
         self.assertEqual(
             win._waiting_states["fingerprints"]["model-a"],
-            "Stopped · 0/2 rounds ranked.",
+            "Stopped · 0 of 2 rounds ranked.",
         )
         win._handle_detection_progress(
             DetectionProgress("queue_done", reason="stopped", completed=1, total=1)
@@ -5325,11 +5347,18 @@ class FingerprintFindingTests(UITestCase):
         self.assertFalse(win._fp_details_expander.get_expanded())
         self.assertEqual(win._fp_details_expander.get_label(), "How this result is calculated")
         self.assertEqual(
-            win._fp_help_label.get_text(),
-            "• This compares replies with the installed library only; it does not verify the endpoint's identity.\n"
-            "• 75% means the library ranks the top match as about 75% likely among its models — not a guarantee or general accuracy.\n"
-            "• A percentage needs three valid replies in one calibrated round.",
+            win._fp_model.get_text(),
+            "Model: selected-model",
         )
+        self.assertTrue(win._fp_model.get_selectable())
+        self.assertEqual(win._fp_model.get_wrap_mode(), Pango.WrapMode.WORD_CHAR)
+        self.assertEqual(
+            win._fp_help_label.get_text(),
+            "• Compares replies from one round with the models in the installed fingerprint library.\n"
+            "• A percentage is the library's estimate for the top match among its models, not general accuracy.\n"
+            "• A percentage appears only when all three replies in a round were usable and the library can calibrate that round. Partial means some replies were unusable; Uncalibrated means the round could not be calibrated.",
+        )
+        self.assertNotIn("75%", win._fp_help_label.get_text())
         self.assertEqual(win._fp_probability_reason.get_text(), "")
         self.assertFalse(win._fp_probability_reason.get_visible())
         self.assertFalse(win._fp_problem_box.get_visible())
@@ -5358,7 +5387,8 @@ class FingerprintFindingTests(UITestCase):
         complete = parsed([scored_round(1), scored_round(2)])
         found, limits, next_step = win._detection_reading(complete)
         self.assertNotIn("requested rounds produced", limits)
-        self.assertIs(win._fp_finding_box.get_first_child(), win._fp_answer)
+        self.assertIs(win._fp_finding_box.get_first_child(), win._fp_model)
+        self.assertIs(win._fp_model.get_next_sibling(), win._fp_answer)
         self.assertIs(win._fp_answer.get_next_sibling(), win._fp_caveat)
         self.assertIs(win._fp_caveat.get_next_sibling(), win._fp_problem_box)
         self.assertIs(win._fp_problem_box.get_next_sibling(), win._fp_details_expander)
@@ -5374,8 +5404,10 @@ class FingerprintFindingTests(UITestCase):
         win._on_detection_selected(win._fp_list, None)
         self.assertFalse(win._fp_finding_box.get_visible())
         self.assertEqual(win._fp_consistency.get_text(), "")
+        self.assertEqual(win._fp_model.get_text(), "")
         self.assertEqual(win._fp_answer.get_text(), "")
         self.assertEqual(win._fp_caveat.get_text(), "")
+        self.assertTrue(win._fp_next.get_visible())
 
     def test_cross_round_consistency_wording(self):
         win = self.ready_window(mode="fingerprints")
@@ -5410,9 +5442,9 @@ class FingerprintFindingTests(UITestCase):
              "No percentage because only 1 of 3 replies in that round were valid."),
             (parsed([scored_round(label="Uncalibrated ranking")]),
              "Possible match: Bank-First",
-             "No percentage: this round was not calibrated. This compares only the installed "
-             "library and does not verify identity.",
-             "No percentage because this round was not calibrated."),
+             "No percentage: the library could not calculate one from this round's scores. "
+             "This compares only the installed library and does not verify identity.",
+             "No percentage because the library could not calculate one from this round's scores."),
             (parsed([scored_round(label="Not like a language model reply")]),
              "No usable model match",
              "The replies did not look like normal model output. This does not verify the "
@@ -5450,13 +5482,12 @@ class FingerprintFindingTests(UITestCase):
         win = self.ready_window(mode="fingerprints")
         result = parsed([no_score_round(1, "HTTP 401: denied")], cancelled=True)
         detail = self.render_detection(win, result)
-        self.assertEqual(
-            win._fp_answer.get_text(),
-            "No result — the service rejected the API key or its permissions.",
-        )
+        self.assertEqual(win._fp_model.get_text(), "Model: selected-model")
+        self.assertEqual(win._fp_answer.get_text(), "No result this time")
         self.assertEqual(
             win._fp_caveat.get_text(),
-            "Completed evidence is kept below; see What went wrong.",
+            "Nothing was ranked for this model. Check the key and access in Setup, "
+            "then choose Replace results and run.",
         )
         self.assertEqual(win._fp_problem_heading.get_text(), "What went wrong")
         self.assertEqual(
@@ -5464,9 +5495,14 @@ class FingerprintFindingTests(UITestCase):
             "The service rejected the API key or its permissions.\n"
             "Detection was stopped; completed replies are kept.",
         )
+        self.assertEqual(win._fp_failures.get_text().count("The service rejected"), 1)
+        self.assertEqual(win._fp_next.get_text(), "")
+        self.assertFalse(win._fp_next.get_visible())
         self.assertNotIn("HTTP 401", win._fp_answer.get_text())
         self.assertNotIn("HTTP 401", win._fp_failures.get_text())
         self.assertNotIn("HTTP 401", win._fp_caveat.get_text())
+        self.assertNotIn("see What went wrong", win._fp_caveat.get_text())
+        self.assertNotIn("Completed evidence is kept", win._fp_caveat.get_text())
         self.assertIn("HTTP 401: denied", detail)
         self.assertIn("Detection was stopped; completed rounds are retained.", detail)
         self.assertTrue(win._fp_problem_box.get_visible())
@@ -5481,21 +5517,101 @@ class FingerprintFindingTests(UITestCase):
         self.render_detection(win, stopped)
         self.assertEqual(win._fp_answer.get_text(),
                          "Detection was stopped before a model could be identified")
-        self.assertEqual(win._fp_caveat.get_text(), "Completed evidence is kept below.")
+        self.assertEqual(
+            win._fp_caveat.get_text(),
+            "Nothing was ranked for this model. Choose Replace results and run to try again.",
+        )
+        self.assertNotIn("Completed evidence is kept", win._fp_caveat.get_text())
         self.assertFalse(win._fp_problem_box.get_visible())
         self.assertFalse(win._fp_failures.get_visible())
         self.assertEqual(win._fp_failures.get_text(), "")
+        self.assertEqual(win._fp_next.get_text(), "")
+        self.assertFalse(win._fp_next.get_visible())
         unknown = replace(parsed([]), error="socket closed")
         self.render_detection(win, unknown)
+        self.assertEqual(win._fp_answer.get_text(), "No result this time")
         self.assertEqual(
-            win._fp_answer.get_text(),
-            "No result — some detection work failed without a reported cause.",
+            win._fp_caveat.get_text(),
+            "Nothing was ranked for this model. Review Technical details, fix the cause, "
+            "then choose Replace results and run.",
         )
         self.assertIn("Some detection work failed without a reported cause.",
                       win._fp_failures.get_text())
         self.assertIn("Error: socket closed", self.buffer_text(win._fp_detail_buffer))
         self.assertNotIn("socket closed", win._fp_failures.get_text())
         self.assertNotIn("socket closed", win._fp_answer.get_text())
+        self.assertEqual(win._fp_next.get_text(), "")
+        self.assertFalse(win._fp_next.get_visible())
+
+    def test_rate_limited_failed_card_shows_one_cause_and_one_next_step(self):
+        win = self.ready_window(mode="fingerprints")
+        result = replace(parsed([no_score_round(1, "HTTP 429: busy")]), model="slow-model")
+        self.render_detection(win, result)
+        self.assertEqual(win._fp_model.get_text(), "Model: slow-model")
+        self.assertEqual(win._fp_answer.get_text(), "No result this time")
+        self.assertEqual(
+            win._fp_caveat.get_text(),
+            "Nothing was ranked for this model. Wait, then choose Replace results and run.",
+        )
+        self.assertEqual(
+            win._fp_failures.get_text(),
+            "The service is limiting requests.",
+        )
+        self.assertTrue(win._fp_problem_box.get_visible())
+        self.assertEqual(win._fp_next.get_text(), "")
+        self.assertFalse(win._fp_next.get_visible())
+
+    def test_responses_protocol_hint_is_included_in_failed_no_rank_caveat(self):
+        win = self.ready_window(mode="fingerprints")
+        win._capture_snapshot(
+            "fingerprints", "https://first.test/v1", ["selected-model"], (("Protocol", "Responses"),)
+        )
+        result = parsed([no_score_round(1, "HTTP 404: missing path")])
+        self.render_detection(win, result)
+        self.assertEqual(
+            win._fp_caveat.get_text(),
+            "Nothing was ranked for this model. Check the Base URL and Protocol in Setup, "
+            "then choose Replace results and run. If this endpoint does not support Responses, "
+            "change Protocol to Chat Completions in Setup, then choose Replace results and run.",
+        )
+        self.assertEqual(win._fp_next.get_text(), "")
+        self.assertFalse(win._fp_next.get_visible())
+
+    def test_long_unbroken_model_id_wraps_in_card_at_compact_width(self):
+        win = self.ready_window(mode="fingerprints")
+        model = "model-" + "x" * 140
+        result = replace(parsed([no_score_round(1, "HTTP 429: busy")]), model=model)
+        win._detection_results = [result]
+        win._rebuild_fingerprints()
+        row = win._fp_list.get_row_at_index(0)
+        win._on_detection_selected(win._fp_list, row)
+        win._stack.set_visible_child_name("fingerprints")
+        win.set_default_size(820, 600)
+        win.present()
+        self.pump_until(
+            lambda: win.get_width() == 820 and win.get_height() == 600
+            and win._fp_model.get_mapped(),
+            "compact finding allocation",
+        )
+        self.assertEqual(win._fp_model.get_text(), f"Model: {model}")
+        self.assertEqual(win._fp_model.get_wrap_mode(), Pango.WrapMode.WORD_CHAR)
+        self.assertGreater(win._fp_model.get_layout().get_line_count(), 1)
+        self.assertLessEqual(win._fp_model.get_width(), win._fp_page_scroll.get_width())
+
+    def test_selection_announcement_includes_model_name(self):
+        win = self.ready_window(mode="fingerprints")
+        result = replace(parsed(), model="named-model")
+        win._detection_results = [result]
+        win._rebuild_fingerprints()
+        row = win._fp_list.get_row_at_index(0)
+        win._fp_list.select_row(row)
+        with mock.patch.object(win._fp_finding_box, "get_mapped", return_value=True), \
+                mock.patch.object(win, "_announce_status") as announce:
+            win._on_detection_selected(win._fp_list, row)
+        announce.assert_called_once_with(
+            "named-model: Likely Bank-First — 75% within the installed library. "
+            "Within the installed library only; this does not verify the endpoint's identity."
+        )
 
 
 
@@ -5649,6 +5765,28 @@ class ReplacementReviewTests(UITestCase):
         self.assertNotIn(key, self.preview_text(dialog))
         self.assertIs(win._snapshots["latency"], original)
         self.assertEqual(dict(original.settings)["Prompt"], "Old " + key)
+        dialog.cancel_button.emit("clicked")
+
+    def test_changed_settings_preview_starts_without_selected_text(self):
+        win = self.ready_window()
+        win._records = [RunRecord("model-a", 1, stream_result())]
+        win._capture_snapshot(
+            "latency", "https://old.test/v1", ["old-model"], (("Prompt", "Old prompt"),)
+        )
+        dialog = self.open_replacement(win)
+        self.assertIsInstance(dialog.current_preview, Gtk.Grid)
+        labels = [
+            label for label in self.descendants(dialog.current_preview)
+            if isinstance(label, Gtk.Label) and label.get_selectable()
+        ]
+        self.assertTrue(labels)
+        for label in labels:
+            self.assertFalse(label.get_selection_bounds()[0])
+        self.pump_until(
+            lambda: all(not label.get_selection_bounds()[0] for label in labels),
+            "preview selection cleared",
+        )
+        self.assertIs(dialog.get_focus(), dialog.cancel_button)
         dialog.cancel_button.emit("clicked")
 
     def test_pending_review_disables_all_result_actions_until_close(self):

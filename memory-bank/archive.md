@@ -3,6 +3,9 @@
 Rotated history from `activeContext.md`. NOT read at session start — open only when
 investigating a specific past decision.
 
+## 2026-12-21
+- Applied the Setup critique fixes plan: removed misleading placeholders, added stored-key sentinel and secondary placeholder styling, humanized library status/technical details, standardized connection copy, confirmed Forget key with AlertDialog, compacted Clear filter and disabled no-op bulk actions, allowed active-step collapse, shortened default protocol summary, polished review dialog, hid Update library when current, and updated tests/visual smoke; no commit created.
+
 ## 2026-12-20
 - Overhauled GTK4 Setup with the three-step accordion, saved connections, plain-language copy, Test settings summaries, persistent scrollbars, status/validation feedback, shortcuts, regression tests, and README/glossary updates; no commit created.
 - Made the manual fingerprint check available at idle, removed update-pending gating, and updated status/README copy; kept read-only startup checks and busy/close guards.
